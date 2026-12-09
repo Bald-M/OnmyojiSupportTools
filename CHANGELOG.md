@@ -69,5 +69,6 @@
 - 应用启动时会复核内置 ADB 分发文件的 SHA-256 和固定版本；缺失、损坏或版本异常时提示重新安装或改选外部 ADB。
 - 内置 ADB server 使用应用专用端口 5038，并由 Rust 直接读取 smart-socket `server-status` 核对版本与程序路径；可回收异常退出留下的同版本自有实例，拒绝接管或停止其他 ADB。
 - 不引入 OnmyojiAutoScript 的 GPLv3 代码、游戏素材或模板。
+- 明确账号协议立场：新增决策记录 `DECISION-0001` 与条款核对记录 `docs/research/account-terms.md`，README 安全边界增加使用者自行确认协议的责任声明；协议核对议题不再阻塞实现类议题（#34）。
 
 [Unreleased]: https://github.com/Bald-M/OnmyojiSupportTools/commits/main

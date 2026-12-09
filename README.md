@@ -98,6 +98,7 @@ src-tauri/src/activity.rs 活动配置、不可逆特征识别与任务状态转
 src-tauri/src/click.rs   单点/矩形随机落点策略
 src-tauri/src/lib.rs    受控 Tauri IPC 命令
 docs/adr/               架构决策记录
+docs/agents/            代理约定与已裁决事项（decision-log.md）
 .github/                CI、Issue Form 与 PR 模板
 ```
 
@@ -116,6 +117,7 @@ docs/adr/               架构决策记录
 - 配置保存已验证的 ADB 路径、设备端点、随机点击参数和本机活动特征；活动特征是 4×4 量化色彩统计，不保存原始截图或裁剪像素。
 - 构建阶段只接收并校验固定版本的官方 ADB；应用运行时不下载 ADB，不启动 HTTP 服务，也不提供远程控制。
 - Issue 和 PR 中的截图、设备序列号、用户名路径及日志必须脱敏。
+- 使用者需自行确认其账号适用的用户协议、游戏专门规则与官方公告，并自行承担使用后果。本项目不提供规避检测、多账号托管或对外接口能力；相关结论与依据见 [决策记录 DECISION-0001](docs/agents/decision-log.md)。
 
 ## 与 OnmyojiAutoScript 的关系
 
