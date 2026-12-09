@@ -26,6 +26,16 @@ struct OperationContext {
     name: &'static str,
 }
 
+/// High-frequency polled operations write only failures so normal polling
+/// does not rotate earlier history out of the bounded log files.
+const QUIET_OPERATIONS: [&str; 1] = ["advance_activity"];
+
+fn quiet_operation() -> bool {
+    OPERATION
+        .try_with(|context| QUIET_OPERATIONS.contains(&context.name))
+        .unwrap_or(false)
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry<'a> {
@@ -407,6 +417,9 @@ pub fn record(
         "start" | "success" | "failure" | "stop" | "ended" | "info" => outcome,
         _ => "info",
     };
+    if outcome != "failure" && quiet_operation() {
+        return;
+    }
     diagnostics.write(&Entry {
         timestamp_ms: timestamp_ms(),
         session_id: &diagnostics.session_id,
@@ -430,6 +443,9 @@ pub fn adb_source(source: &'static str) {
     let Some(diagnostics) = DIAGNOSTICS.get() else {
         return;
     };
+    if quiet_operation() {
+        return;
+    }
     let context = OPERATION
         .try_with(|context| (context.trace_id.clone(), context.name))
         .ok();
@@ -524,15 +540,25 @@ pub fn safe_summary(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "empty".to_owned();
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return format!("binary ({} bytes)", bytes.len());
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        // Output cut inside a trailing multi-byte character is still text.
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
+        }
+        Err(_) => return format!("binary ({} bytes)", bytes.len()),
     };
     let mut summary = String::new();
     for token in text.split_whitespace() {
-        let safe = match token.to_ascii_lowercase().as_str() {
+        let word = token
+            .trim_matches(|character: char| character.is_ascii_punctuation())
+            .to_ascii_lowercase();
+        let safe = match word.as_str() {
             "error" | "failed" | "failure" | "device" | "devices" | "offline" | "unauthorized"
             | "connected" | "disconnected" | "cannot" | "timeout" | "daemon" | "server"
-            | "started" | "stopped" | "already" | "running" => token,
+            | "started" | "stopped" | "already" | "running" | "refused" | "found" | "not" => {
+                word.as_str()
+            }
             _ => "[redacted]",
         };
         if summary.len() + safe.len() + 1 > MAX_SUMMARY_CHARS {
@@ -566,6 +592,9 @@ pub fn command_result(
     let Some(diagnostics) = DIAGNOSTICS.get() else {
         return;
     };
+    if matches!(&result, Ok(output) if output.success) && quiet_operation() {
+        return;
+    }
     let context = OPERATION
         .try_with(|context| (context.trace_id.clone(), context.name))
         .ok();
@@ -627,6 +656,25 @@ mod tests {
             assert!(!summary.contains(private));
         }
         assert_eq!(safe_summary(&[0x89, 0x50, 0x4e, 0x47]), "binary (4 bytes)");
+    }
+
+    #[test]
+    fn summaries_keep_failure_words_attached_to_punctuation() {
+        assert_eq!(
+            safe_summary(b"error: device unauthorized."),
+            "error device unauthorized"
+        );
+        assert_eq!(
+            safe_summary(b"adb: device 'emulator-5554' not found"),
+            "[redacted] device [redacted] not found"
+        );
+        assert_eq!(
+            safe_summary(b"failed to connect to '10.0.0.8:5555': Connection refused"),
+            "failed [redacted] [redacted] [redacted] [redacted] [redacted] refused"
+        );
+        let mut cut = "error: device offline 设".as_bytes().to_vec();
+        cut.pop();
+        assert_eq!(safe_summary(&cut), "error device offline");
     }
 
     #[test]
@@ -742,6 +790,47 @@ mod tests {
         assert!(failure["elapsedMs"].is_number());
         assert_eq!(failure["code"], "CAPTURE_FAILED");
         assert_eq!(failure["recoveryAction"], "check_device_and_retry");
+
+        let polled = "44556677-ccdd";
+        let result = operation("advance_activity", Some(polled.into()), async {
+            step("active_device", async { Ok(()) }).await?;
+            adb_source("bundled");
+            command_result(
+                "screencap",
+                std::time::Duration::from_secs(8),
+                std::time::Duration::from_millis(5),
+                Ok(CommandResult {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: b"",
+                    stderr: b"",
+                }),
+            );
+            sync_step("png_validation", || {
+                Err::<(), _>(AppError::new("CAPTURE_FAILED", "截图失败", "请重试"))
+            })
+        })
+        .await;
+        assert!(result.is_err());
+        let lines = fs::read_to_string(temp.path().join("logs/diagnostics.jsonl")).unwrap();
+        let polled_steps: Vec<(String, String)> = lines
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|entry| entry["traceId"] == polled)
+            .map(|entry| {
+                (
+                    entry["step"].as_str().unwrap().to_owned(),
+                    entry["outcome"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            polled_steps,
+            [
+                ("png_validation".to_owned(), "failure".to_owned()),
+                ("ipc".to_owned(), "failure".to_owned()),
+            ]
+        );
     }
 
     #[test]
