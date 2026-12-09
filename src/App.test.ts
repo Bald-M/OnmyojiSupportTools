@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { save } from '@tauri-apps/plugin-dialog'
+import { confirm, save } from '@tauri-apps/plugin-dialog'
 
 import App from './App.vue'
 import type { ActivityConfig, AppState, PageState } from './types/device'
@@ -20,7 +20,7 @@ const device = vi.hoisted(() => ({
 }))
 
 vi.mock('./lib/device', () => device)
-vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
+vi.mock('@tauri-apps/plugin-dialog', () => ({ confirm: vi.fn(), open: vi.fn(), save: vi.fn() }))
 
 const readyState: AppState = {
   adbCandidates: [{ path: 'C:\\adb.exe', source: 'manual', version: '35.0.2' }],
@@ -656,7 +656,7 @@ describe('desktop device workflow', () => {
   })
 
   it('opens the diagnostics directory and exports only after a privacy prompt', async () => {
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    vi.mocked(confirm).mockResolvedValue(true)
     vi.mocked(save).mockResolvedValue('C:\\safe\\diagnostics.jsonl')
     device.openDiagnosticsDirectory.mockResolvedValue(undefined)
     device.exportDiagnostics.mockResolvedValue(undefined)
@@ -667,13 +667,24 @@ describe('desktop device workflow', () => {
     expect(device.openDiagnosticsDirectory).toHaveBeenCalledOnce()
     await wrapper.findAll('button').find((button) => button.text() === '导出诊断日志')!.trigger('click')
     await flushPromises()
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('分享前仍请检查'))
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('分享前仍请检查'), { kind: 'warning' })
     expect(device.exportDiagnostics).toHaveBeenCalledWith('C:\\safe\\diagnostics.jsonl')
     expect(wrapper.get('.status-bar').text()).toContain('已导出')
   })
 
+  it('does not open the save dialog when the privacy prompt is declined', async () => {
+    vi.mocked(confirm).mockResolvedValue(false)
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '导出诊断日志')!.trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(save).not.toHaveBeenCalled()
+    expect(device.exportDiagnostics).not.toHaveBeenCalled()
+  })
+
   it('keeps diagnostics unchanged when export is cancelled', async () => {
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    vi.mocked(confirm).mockResolvedValue(true)
     vi.mocked(save).mockResolvedValue(null)
     const wrapper = mount(App)
     await flushPromises()

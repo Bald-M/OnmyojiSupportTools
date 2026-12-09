@@ -12,7 +12,7 @@ import {
   Square,
   Move,
 } from '@lucide/vue'
-import { open, save } from '@tauri-apps/plugin-dialog'
+import { confirm, open, save } from '@tauri-apps/plugin-dialog'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 'vue'
 
 import { calculateContainedImageRect, mapClientPointToImage } from './lib/coordinates'
@@ -570,7 +570,8 @@ async function handleOpenDiagnostics() {
 }
 
 async function handleExportDiagnostics() {
-  if (!window.confirm('诊断日志已脱敏，但分享前仍请检查内容。是否继续导出？')) return
+  // The dialog plugin replaces window.confirm with an async version, so await the plugin API.
+  if (!(await confirm('诊断日志已脱敏，但分享前仍请检查内容。是否继续导出？', { kind: 'warning' }))) return
   diagnosticsBusy.value = true
   try {
     const path = await save({ defaultPath: 'onmyoji-diagnostics.jsonl', filters: [{ name: '诊断日志', extensions: ['jsonl'] }] })
