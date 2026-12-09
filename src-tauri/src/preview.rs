@@ -151,6 +151,17 @@ async fn read_exact_within<R: AsyncRead + Unpin>(
     }
 }
 
+async fn read_exact_or_end<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut [u8],
+) -> Result<(), StreamEnd> {
+    match reader.read_exact(buffer).await {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => Err(StreamEnd::Eof),
+        Err(_) => Err(StreamEnd::ReadFailed),
+    }
+}
+
 /// Reads the scrcpy video socket after the dummy byte: codec id, then session packets
 /// (flag bit set, width, height) and media packets (12-byte header + Annex-B payload).
 /// Each media packet is forwarded as exactly one chunk so the decoder can treat it as one
@@ -170,7 +181,14 @@ async fn forward_stream<R: AsyncRead + Unpin>(
         }
         loop {
             let mut header = [0_u8; 12];
-            read_exact_within(reader, &mut header, stall_timeout).await?;
+            if first_chunk_at.is_some() {
+                // Once video is flowing, a static screen may legitimately send nothing:
+                // some encoders (MuMu's OMX.google.h264.encoder) ignore scrcpy's repeat-frame
+                // setting. A dead server or lost device still ends the read with EOF.
+                read_exact_or_end(reader, &mut header).await?;
+            } else {
+                read_exact_within(reader, &mut header, stall_timeout).await?;
+            }
             if header[0] & 0x80 != 0 {
                 let width = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
                 let height = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
@@ -738,20 +756,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watchdog_reports_a_real_gap_after_the_last_packet() {
+    async fn watchdog_reports_a_missing_first_frame() {
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        writer
+            .write_all(&SCRCPY_CODEC_H264.to_be_bytes())
+            .await
+            .unwrap();
+        let sinks = test_sinks(Default::default(), Default::default(), Arc::new(|_| {}));
+
+        let result = forward_stream(&mut reader, Duration::from_millis(20), &sinks).await;
+
+        assert_eq!(result.end, StreamEnd::Stalled);
+        assert!(result.first_chunk_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn watchdog_reports_a_packet_cut_off_mid_payload() {
         let (mut writer, mut reader) = tokio::io::duplex(256);
         writer
             .write_all(&SCRCPY_CODEC_H264.to_be_bytes())
             .await
             .unwrap();
         writer.write_all(&media_packet(0, &[1])).await.unwrap();
+        let truncated = media_packet(1, &[1, 2, 3, 4]);
+        writer
+            .write_all(&truncated[..truncated.len() - 2])
+            .await
+            .unwrap();
         let sinks = test_sinks(Default::default(), Default::default(), Arc::new(|_| {}));
 
         let result = forward_stream(&mut reader, Duration::from_millis(20), &sinks).await;
 
         assert_eq!(result.end, StreamEnd::Stalled);
-        assert!(result.first_chunk_at.is_some());
         assert_eq!(result.first_chunk_at, result.last_chunk_at);
+    }
+
+    #[tokio::test]
+    async fn a_static_screen_gap_after_the_first_frame_is_not_a_stall() {
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        let chunks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sinks = test_sinks(chunks.clone(), Default::default(), Arc::new(|_| {}));
+        let writer_task = tokio::spawn(async move {
+            writer
+                .write_all(&SCRCPY_CODEC_H264.to_be_bytes())
+                .await
+                .unwrap();
+            writer.write_all(&media_packet(0, &[1])).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            writer.write_all(&media_packet(1, &[2])).await.unwrap();
+        });
+
+        let result = forward_stream(&mut reader, Duration::from_millis(20), &sinks).await;
+
+        writer_task.await.unwrap();
+        assert_eq!(result.end, StreamEnd::Eof);
+        assert_eq!(chunks.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
