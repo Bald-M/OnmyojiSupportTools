@@ -663,7 +663,7 @@ impl DeviceManager {
             initial_devices
         };
         let devices = enrich_devices(devices, &discovered_mumu);
-        let devices = self.collapse_device_aliases(&adb, devices).await;
+        let (devices, aliases) = self.collapse_device_aliases(&adb, devices).await;
         if devices
             .iter()
             .any(|device| device.status == DeviceStatus::Offline)
@@ -689,15 +689,18 @@ impl DeviceManager {
             .collect();
         let active = {
             let state = self.state.read().await;
+            let resolve = |serial: &String| aliases.get(serial).unwrap_or(serial).clone();
             state
                 .active_device_serial
-                .clone()
+                .as_ref()
+                .map(resolve)
                 .filter(|serial| online.contains(serial))
                 .or_else(|| {
                     state
                         .config
                         .active_device_serial
-                        .clone()
+                        .as_ref()
+                        .map(resolve)
                         .filter(|serial| online.contains(serial))
                 })
                 .or_else(|| (online.len() == 1).then(|| online[0].clone()))
@@ -780,11 +783,15 @@ impl DeviceManager {
     /// MuMu can expose one instance under several serials (e.g. `emulator-5554` and
     /// `127.0.0.1:16384`). Online devices that share a model are compared by kernel boot id;
     /// aliases collapse into one entry, preferring the network serial MuMu discovery names.
+    /// Returns the removed serial → kept serial map so a selected alias follows its instance.
     async fn collapse_device_aliases(
         &self,
         adb: &Path,
         devices: Vec<DeviceSummary>,
-    ) -> Vec<DeviceSummary> {
+    ) -> (
+        Vec<DeviceSummary>,
+        std::collections::HashMap<String, String>,
+    ) {
         let mut model_counts = std::collections::HashMap::new();
         for device in &devices {
             if let (DeviceStatus::Online, Some(model)) = (device.status, device.model.as_ref()) {
@@ -816,7 +823,20 @@ impl DeviceManager {
                 kept.insert(boot_id.clone(), index);
             }
         }
-        devices
+        let aliases = boot_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, boot_id)| {
+                let kept_index = kept[boot_id.as_ref()?];
+                (kept_index != index).then(|| {
+                    (
+                        devices[index].serial.clone(),
+                        devices[kept_index].serial.clone(),
+                    )
+                })
+            })
+            .collect();
+        let devices = devices
             .into_iter()
             .enumerate()
             .filter(|(index, _)| {
@@ -825,7 +845,8 @@ impl DeviceManager {
                     .is_none_or(|boot_id| kept[boot_id] == *index)
             })
             .map(|(_, device)| device)
-            .collect()
+            .collect();
+        (devices, aliases)
     }
 
     async fn read_boot_id(&self, adb: &Path, serial: &str) -> Option<String> {
@@ -3759,6 +3780,36 @@ mod tests {
             ])
         );
         assert_eq!(calls.len(), 4, "a unique model needs no identity probe");
+    }
+
+    #[tokio::test]
+    async fn refresh_moves_a_selected_alias_to_the_kept_serial() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let unique = "List of devices attached\nemulator-5554 device model:V2364A\n127.0.0.1:16416 device model:SDY_AN00\n";
+        let aliased = "List of devices attached\nemulator-5554 device model:V2364A\n127.0.0.1:16384 device model:V2364A\n127.0.0.1:16416 device model:SDY_AN00\n";
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 37.0.1-15733141"),
+            success(unique),
+            success(aliased),
+            success("same-instance\n"),
+            success("same-instance\n"),
+        ]));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("config.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .select_device("emulator-5554".to_owned())
+            .await
+            .unwrap();
+
+        let state = manager.refresh_devices().await.unwrap();
+
+        assert_eq!(
+            state.active_device_serial.as_deref(),
+            Some("127.0.0.1:16384")
+        );
     }
 
     #[tokio::test]
