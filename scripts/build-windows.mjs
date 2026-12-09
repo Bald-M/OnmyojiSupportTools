@@ -272,6 +272,7 @@ function main() {
   }
 
   runChecked(process.execPath, [join(repositoryRoot, "scripts", "prepare-bundled-adb.mjs")]);
+  runChecked(process.execPath, [join(repositoryRoot, "scripts", "prepare-scrcpy-server.mjs")]);
 
   if (plan.strategy === "native") {
     buildOnWindows(plan);

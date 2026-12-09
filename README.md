@@ -15,9 +15,9 @@ OnmyojiSupportTools 是一个面向 Windows 的 Android 模拟器辅助桌面应
 - 单击选择坐标或四向拖拽框选区域；显式执行后由 Rust 在合法范围内随机延时、落点并模拟随机按压，等待期间可以取消。
 - 在本机校准结界突破的八类页面、九个对手区域、刷新按钮和已知弹窗；仅保存不可还原视觉特征与坐标，不保存或分发原始截图、裁剪模板或游戏素材。
 - 运行单活动设备的可暂停结界突破循环；目标为 1–30 次成功结算，胜利返回九宫格后计数，失败不计数并切换下一对手。
-- 提供一个显式开始/停止的实时预览原型，用于在 Windows x64 + MuMu 12 上验证 WebView2 H.264 低延迟解码；未完成实测前仍以静态截图为受支持的精确取点方式。
+- 提供显式开始/停止的实时预览：安装包内置固定版本、经哈希校验的 scrcpy-server 在设备端持续编码 H.264，WebView2 WebCodecs 解码；画面保持设备原始分辨率，设计上旋转后自动更新坐标面（待 Windows 验收）。Windows x64 + MuMu 12 的帧率、延迟和资源实测完成前，静态截图仍是受支持的精确取点方式。
 
-以下能力不属于 `0.1.0`：正式实时预览、多设备并发、OCR、通用脚本编辑器、云同步、远程控制、自动更新和 macOS 发布。
+以下能力不属于 `0.1.0`：实时预览的性能与兼容性支持承诺、多设备并发、OCR、通用脚本编辑器、云同步、远程控制、自动更新和 macOS 发布。
 
 ## 系统要求
 
@@ -47,7 +47,7 @@ macOS 目前不提供原生应用或运行支持，但开发机可以交叉编�
 7. 自动挑战前，在“结界突破校准”中依次校准庭院探索入口、探索地图入口、九宫格、对手详情、战斗准备、战斗中、胜利奖励和失败结算；为九宫格按顺序框选九个对手区域并分别添加“可挑战”特征，再配置刷新按钮及“刷新可用”特征、3/6/9 奖励及“可领取”特征。在对手详情页至少添加目标详情与“消耗 1”两项进攻门禁。
 8. 可按需配置“挑战券不足”等安全暂停条件和 1–9 的连续失败上限。保存配置后设置 1–30 次目标成功次数并开始任务。程序只尝试通过可挑战门禁的未尝试对手；没有可信目标且刷新可用时才刷新。胜利结算后计数，失败不计数。暂停后先“重新识别”，确认页面结果后再恢复；关闭应用不会恢复任务或继续点击。
 
-也可点击“实时预览（原型）”验证连续画面。此路径临时使用 Android `screenrecord` 输出的 H.264 Annex-B 流和 WebView2 WebCodecs，默认录制时长及编码能力受设备实现限制；停止后可立即重新开始。预览时显示实际绘制帧数及从首帧开始计算的累计平均 FPS，便于记录播放端帧率。连续 8 秒没有码流数据、读取失败、自然结束或进程异常退出会分别显示诊断信息，并回到“刷新截图”。Windows 实测方法与结果表见 [Issue #4 实时预览原型](docs/prototypes/issue-4-live-preview.md)。
+也可点击“实时预览”查看连续画面。应用通过当前选择的 ADB 把内置 scrcpy-server 5.0.1 推送到设备并建立仅属于本次会话的 `adb forward` 隧道，读取设备端持续编码的 H.264 码流，由 WebView2 WebCodecs 逐包解码。按设计，该路径没有 `screenrecord` 的录制时长上限，静止画面由服务端定期重复上一帧；画面以设备原始分辨率显示，坐标与截图和点击一致；设备旋转或分辨率变化时采用新尺寸并清除旧坐标。以上行为尚待 Windows x64 + MuMu 12 实机验收。预览中单击只选择坐标，仍需按“执行点击”才操作设备。停止后可立即重新开始；停止、切换设备、设备失效、更换 ADB 或退出应用都会结束服务端进程并移除转发。预览时显示实际绘制帧数及从首帧开始计算的累计平均 FPS。连续 8 秒没有码流数据、读取失败、码流格式无法识别、自然结束或进程异常退出会分别显示诊断信息，并回到“刷新截图”。Windows 实测方法与结果表见 [Issue #4 实时预览](docs/prototypes/issue-4-live-preview.md)，第三方来源见 [scrcpy-server 来源](docs/third-party/scrcpy.md)。
 
 ## 本地开发
 
@@ -103,7 +103,7 @@ docs/adr/               架构决策记录
 
 `DeviceManager` 是设备域的唯一入口。Vue 只通过 `src-tauri/src/lib.rs` 注册的 Tauri 命令校准和控制；页面识别、重试、截止时间、任务计数、随机点击及取消均由 Rust 决定。截图与原型视频块均以二进制 IPC 传输，不做 Base64。
 
-领域术语见 [CONTEXT.md](CONTEXT.md)，桌面架构见 [ADR-0001](docs/adr/0001-rust-tauri-desktop.md)，内置 ADB 的来源、隔离和升级取舍见 [ADR-0002](docs/adr/0002-bundle-auditable-adb.md)，实时预览原型边界见 [ADR-0003](docs/adr/0003-prototype-webview2-h264-preview.md)，活动任务所有权见 [ADR-0004](docs/adr/0004-device-manager-owns-activity-runtime.md)。
+领域术语见 [CONTEXT.md](CONTEXT.md)，桌面架构见 [ADR-0001](docs/adr/0001-rust-tauri-desktop.md)，内置 ADB 的来源、隔离和升级取舍见 [ADR-0002](docs/adr/0002-bundle-auditable-adb.md)，实时预览解码原型见 [ADR-0003](docs/adr/0003-prototype-webview2-h264-preview.md)，活动任务所有权见 [ADR-0004](docs/adr/0004-device-manager-owns-activity-runtime.md)，scrcpy-server 采集端见 [ADR-0005](docs/adr/0005-scrcpy-server-live-preview-capture.md)。
 
 ## 安全边界
 

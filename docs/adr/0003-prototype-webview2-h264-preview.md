@@ -1,6 +1,6 @@
 # ADR-0003：先用 screenrecord 验证 WebView2 H.264 预览链路
 
-- 状态：试验性
+- 状态：采集端已被 [ADR-0005](0005-scrcpy-server-live-preview-capture.md) 取代；WebView2 WebCodecs 解码路径与实测门槛继续有效
 - 日期：2026-09-11
 
 ## 背景

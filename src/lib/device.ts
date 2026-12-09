@@ -1,8 +1,8 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, RecognitionResult, TapReceipt, VisualFeature } from '@/types/device'
+import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, RecognitionResult, TapReceipt, VisualFeature } from '@/types/device'
 
-export type PreviewEndCode = 'PREVIEW_STREAM_EOF' | 'PREVIEW_READ_FAILED' | 'PREVIEW_STREAM_STALLED' | 'PREVIEW_PROCESS_EXITED'
+export type PreviewEndCode = 'PREVIEW_STREAM_EOF' | 'PREVIEW_READ_FAILED' | 'PREVIEW_STREAM_STALLED' | 'PREVIEW_PROCESS_EXITED' | 'PREVIEW_PROTOCOL_ERROR'
 
 export interface PreviewEnd {
   code: PreviewEndCode
@@ -53,13 +53,19 @@ export function resumeActivity(): Promise<ActivitySession> { return invoke('resu
 export function stopActivity(): Promise<ActivitySession> { return invoke('stop_activity') }
 export function advanceActivity(): Promise<ActivitySession> { return invoke('advance_activity') }
 
+/**
+ * Each chunk is one complete scrcpy media packet (parameter sets or one access unit).
+ * `onFrame` fires whenever the device starts a new capture session, e.g. after rotation.
+ */
 export function startPreview(
   onChunk: (chunk: Uint8Array) => void,
+  onFrame: (frame: FrameSummary) => void,
   onEnded: (end: PreviewEnd) => void,
 ): Promise<AppState> {
   const channel = new Channel<ArrayBuffer>((payload) => onChunk(new Uint8Array(payload)))
+  const frameChannel = new Channel<FrameSummary>((frame) => onFrame(frame))
   const endedChannel = new Channel<PreviewEnd>((end) => onEnded(end))
-  return invoke('start_preview', { onChunk: channel, onEnded: endedChannel })
+  return invoke('start_preview', { onChunk: channel, onFrame: frameChannel, onEnded: endedChannel })
 }
 
 export function stopPreview(): Promise<AppState> {

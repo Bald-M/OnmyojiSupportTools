@@ -51,6 +51,23 @@ describe('Annex B H.264 access-unit parser', () => {
     expect(units).toHaveLength(1)
     expect(units[0]?.type).toBe('key')
   })
+
+  it('emits a whole-packet access unit on flush without waiting for the next frame', () => {
+    const parser = new AnnexBAccessUnitParser()
+
+    expect(parser.push(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0, 0, 0, 1, 0x68, 1]))).toEqual([])
+    expect(parser.flush()).toEqual([])
+    expect(parser.push(new Uint8Array([0, 0, 0, 1, 0x65, 0x80, 1]))).toEqual([])
+    const key = parser.flush()
+    expect(key).toHaveLength(1)
+    expect(key[0]?.type).toBe('key')
+    expect(Array.from(key[0]?.data ?? [])).toEqual([0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, 0x80, 1])
+    parser.push(new Uint8Array([0, 0, 0, 1, 0x41, 0x80, 2]))
+    const delta = parser.flush()
+    expect(delta).toHaveLength(1)
+    expect(delta[0]?.type).toBe('delta')
+    expect(Array.from(delta[0]?.data ?? [])).toEqual([0, 0, 0, 1, 0x41, 0x80, 2])
+  })
 })
 
 it('reports the average rate of frames actually drawn to the canvas', () => {

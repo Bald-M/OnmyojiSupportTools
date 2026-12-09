@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import App from './App.vue'
-import type { ActivityConfig, AppState, PageState } from './types/device'
+import type { ActivityConfig, AppState, FrameSummary, PageState } from './types/device'
 
 const device = vi.hoisted(() => ({
   getAppAppState: vi.fn(),
@@ -67,7 +67,10 @@ describe('desktop device workflow', () => {
       target: { kind: 'point', x: 640, y: 360 }, delayMs: 300, finalPoint: { x: 641, y: 360 }, pressDurationMs: 60,
       completedAt: 1,
     })
-    device.startPreview.mockResolvedValue({ ...readyState, previewDeviceSerial: readyState.activeDeviceSerial })
+    device.startPreview.mockImplementation((_onChunk: unknown, onFrame: (frame: FrameSummary) => void) => {
+      onFrame({ width: 1280, height: 720, deviceSerial: readyState.activeDeviceSerial!, capturedAt: 1 })
+      return Promise.resolve({ ...readyState, previewDeviceSerial: readyState.activeDeviceSerial })
+    })
     device.stopPreview.mockResolvedValue(readyState)
     device.startActivity.mockResolvedValue({ ...readyState.activitySession, configId: 'activity-1', status: 'completed', targetRuns: 1, completedRuns: 1 })
     device.pauseActivity.mockResolvedValue({ ...readyState.activitySession, configId: 'activity-1', status: 'paused', pauseReason: { code: 'user', message: '用户暂停' } })
@@ -418,7 +421,7 @@ describe('desktop device workflow', () => {
   it('returns to static capture when the preview stream ends', async () => {
     let endPreview: (end: import('./lib/device').PreviewEnd) => void = () => {}
     device.startPreview.mockImplementationOnce(
-      (_onChunk: (chunk: Uint8Array) => void, onEnded: (end: import('./lib/device').PreviewEnd) => void) => {
+      (_onChunk: (chunk: Uint8Array) => void, _onFrame: unknown, onEnded: (end: import('./lib/device').PreviewEnd) => void) => {
         endPreview = onEnded
         return Promise.resolve({ ...readyState, previewDeviceSerial: readyState.activeDeviceSerial })
       },
@@ -437,10 +440,51 @@ describe('desktop device workflow', () => {
     expect(wrapper.get('.status-bar').text()).toContain('连续 8 秒没有数据')
   })
 
+  it('uses each preview session size as the coordinate surface and clears coordinates when it changes', async () => {
+    let emitFrame: (frame: FrameSummary) => void = () => {}
+    device.startPreview.mockImplementationOnce((_onChunk: unknown, onFrame: (frame: FrameSummary) => void) => {
+      emitFrame = onFrame
+      return Promise.resolve({ ...readyState, previewDeviceSerial: readyState.activeDeviceSerial })
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="preview-button"]').trigger('click')
+    await flushPromises()
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1920, height: 1080, right: 1920, bottom: 1080, x: 0, y: 0, toJSON: () => ({}) })
+
+    await stage.trigger('click', { clientX: 960, clientY: 540 })
+    expect((wrapper.get('#coordinate-x').element as HTMLInputElement).value).toBe('')
+
+    emitFrame({ width: 1920, height: 1080, deviceSerial: readyState.activeDeviceSerial!, capturedAt: 1 })
+    await flushPromises()
+    await stage.trigger('click', { clientX: 1919, clientY: 1079 })
+    expect((wrapper.get('#coordinate-x').element as HTMLInputElement).value).toBe('1919')
+    expect((wrapper.get('#coordinate-y').element as HTMLInputElement).value).toBe('1079')
+
+    emitFrame({ width: 1920, height: 1080, deviceSerial: readyState.activeDeviceSerial!, capturedAt: 2 })
+    await flushPromises()
+    expect((wrapper.get('#coordinate-x').element as HTMLInputElement).value).toBe('1919')
+
+    emitFrame({ width: 1080, height: 1920, deviceSerial: readyState.activeDeviceSerial!, capturedAt: 3 })
+    await flushPromises()
+    expect((wrapper.get('#coordinate-x').element as HTMLInputElement).value).toBe('')
+    expect(wrapper.get('.status-bar').text()).toContain('1080 × 1920')
+
+    await wrapper.get('[data-testid="preview-button"]').trigger('click')
+    await flushPromises()
+    emitFrame({ width: 1920, height: 1080, deviceSerial: readyState.activeDeviceSerial!, capturedAt: 4 })
+    await flushPromises()
+    await stage.trigger('click', { clientX: 960, clientY: 540 })
+    expect((wrapper.get('#coordinate-x').element as HTMLInputElement).value).toBe('')
+    expect(device.tapScreen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('shows the preview process exit code and stderr', async () => {
     let endPreview: (end: import('./lib/device').PreviewEnd) => void = () => {}
     device.startPreview.mockImplementationOnce(
-      (_onChunk: (chunk: Uint8Array) => void, onEnded: (end: import('./lib/device').PreviewEnd) => void) => {
+      (_onChunk: (chunk: Uint8Array) => void, _onFrame: unknown, onEnded: (end: import('./lib/device').PreviewEnd) => void) => {
         endPreview = onEnded
         return Promise.resolve({ ...readyState, previewDeviceSerial: readyState.activeDeviceSerial })
       },

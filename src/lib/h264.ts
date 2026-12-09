@@ -75,6 +75,15 @@ export class AnnexBAccessUnitParser {
     return emitted
   }
 
+  /** Treats everything received so far as complete; use when chunks are whole packets. */
+  flush(): H264AccessUnit[] {
+    const emitted: H264AccessUnit[] = []
+    if (startCodes(this.pending).length > 0) this.consumeNal(this.pending, emitted)
+    this.pending = new Uint8Array()
+    this.emitCurrent(emitted)
+    return emitted
+  }
+
   private consumeNal(nal: Uint8Array, emitted: H264AccessUnit[]) {
     const header = nalHeaderIndex(nal)
     const type = (nal[header] ?? 0) & 0x1f
@@ -164,8 +173,9 @@ export class H264CanvasDecoder {
     })
   }
 
+  /** Decodes one complete packet immediately instead of waiting for the next start code. */
   push(chunk: Uint8Array) {
-    for (const unit of this.parser.push(chunk)) {
+    for (const unit of [...this.parser.push(chunk), ...this.parser.flush()]) {
       const codec = this.parser.codec
       if (!codec) continue
       if (codec !== this.configuredCodec) {
