@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -26,6 +26,7 @@ use tokio::{
 
 use crate::{
     device::{AppError, CommandRunner},
+    diagnostics,
     process::background_command,
 };
 
@@ -420,6 +421,9 @@ impl PreviewBackend for ScrcpyPreviewBackend {
             remove_args: device_args(&launch, &["forward", "--remove", &format!("tcp:{port}")]),
         };
 
+        let trace_id = diagnostics::current_trace_id();
+        let started = Instant::now();
+        diagnostics::record("preview_process", "start", None, None);
         let mut command = background_command(&launch.adb);
         command
             .args(server_args(&launch, &version, scid))
@@ -431,6 +435,12 @@ impl PreviewBackend for ScrcpyPreviewBackend {
             Ok(child) => child,
             Err(error) => {
                 forward.remove().await;
+                diagnostics::record(
+                    "preview_process",
+                    "failure",
+                    Some("PREVIEW_START_FAILED"),
+                    Some(started.elapsed()),
+                );
                 return Err(start_failed(format!("无法启动 scrcpy-server：{error}")));
             }
         };
@@ -446,6 +456,12 @@ impl PreviewBackend for ScrcpyPreviewBackend {
                 None => Vec::new(),
             };
             forward.remove().await;
+            diagnostics::record(
+                "preview_process",
+                "failure",
+                Some("PREVIEW_START_FAILED"),
+                Some(started.elapsed()),
+            );
             return Err(start_failed(match stderr_text(&stderr) {
                 Some(detail) => format!(
                     "scrcpy-server 未能建立视频连接：{}",
@@ -488,16 +504,26 @@ impl PreviewBackend for ScrcpyPreviewBackend {
                 }
                 (StreamEnd::Eof, _) => PreviewEndCode::StreamEof,
             };
+            let exit_code = status.and_then(|status| status.code());
+            let stable_code = match code {
+                PreviewEndCode::StreamEof => "PREVIEW_STREAM_EOF",
+                PreviewEndCode::ReadFailed => "PREVIEW_READ_FAILED",
+                PreviewEndCode::StreamStalled => "PREVIEW_STREAM_STALLED",
+                PreviewEndCode::ProcessExited => "PREVIEW_PROCESS_EXITED",
+                PreviewEndCode::ProtocolError => "PREVIEW_PROTOCOL_ERROR",
+            };
+            diagnostics::preview_end(trace_id, stable_code, exit_code, &stderr, started.elapsed());
             live.store(false, Ordering::Release);
             (sinks.end)(PreviewEnd {
                 code,
-                exit_code: status.and_then(|status| status.code()),
+                exit_code,
                 first_chunk_at: stream_result.first_chunk_at,
                 last_chunk_at: stream_result.last_chunk_at,
                 stderr: stderr_text(&stderr),
             });
         });
 
+        diagnostics::record("preview_process", "success", None, Some(started.elapsed()));
         Ok(Box::new(ScrcpyPreviewSession { task, forward }))
     }
 }
