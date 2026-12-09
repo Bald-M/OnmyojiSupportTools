@@ -663,6 +663,7 @@ impl DeviceManager {
             initial_devices
         };
         let devices = enrich_devices(devices, &discovered_mumu);
+        let devices = self.collapse_device_aliases(&adb, devices).await;
         if devices
             .iter()
             .any(|device| device.status == DeviceStatus::Offline)
@@ -774,6 +775,73 @@ impl DeviceManager {
             }
         }
         (attempted, warnings, instances)
+    }
+
+    /// MuMu can expose one instance under several serials (e.g. `emulator-5554` and
+    /// `127.0.0.1:16384`). Online devices that share a model are compared by kernel boot id;
+    /// aliases collapse into one entry, preferring the network serial MuMu discovery names.
+    async fn collapse_device_aliases(
+        &self,
+        adb: &Path,
+        devices: Vec<DeviceSummary>,
+    ) -> Vec<DeviceSummary> {
+        let mut model_counts = std::collections::HashMap::new();
+        for device in &devices {
+            if let (DeviceStatus::Online, Some(model)) = (device.status, device.model.as_ref()) {
+                *model_counts.entry(model.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut boot_ids = Vec::with_capacity(devices.len());
+        for device in &devices {
+            let shares_model = device.status == DeviceStatus::Online
+                && device
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model_counts[model] > 1);
+            boot_ids.push(if shares_model {
+                self.read_boot_id(adb, &device.serial).await
+            } else {
+                None
+            });
+        }
+
+        let mut kept = std::collections::HashMap::new();
+        for (index, boot_id) in boot_ids.iter().enumerate() {
+            let Some(boot_id) = boot_id else { continue };
+            let replace = kept.get(boot_id).is_none_or(|&current: &usize| {
+                is_emulator_console_serial(&devices[current].serial)
+                    && !is_emulator_console_serial(&devices[index].serial)
+            });
+            if replace {
+                kept.insert(boot_id.clone(), index);
+            }
+        }
+        devices
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                boot_ids[*index]
+                    .as_ref()
+                    .is_none_or(|boot_id| kept[boot_id] == *index)
+            })
+            .map(|(_, device)| device)
+            .collect()
+    }
+
+    async fn read_boot_id(&self, adb: &Path, serial: &str) -> Option<String> {
+        let args = self.adb_args(
+            adb,
+            &[
+                "-s",
+                serial,
+                "shell",
+                "cat",
+                "/proc/sys/kernel/random/boot_id",
+            ],
+        );
+        let output = self.runner.run(adb, &args, ADB_TIMEOUT).await.ok()?;
+        let boot_id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (output.success && !boot_id.is_empty()).then_some(boot_id)
     }
 
     async fn connect_and_verify_mumu(&self, adb: &Path, serial: &str) -> Result<(), AppError> {
@@ -2185,6 +2253,10 @@ fn enrich_devices(
     devices
 }
 
+fn is_emulator_console_serial(serial: &str) -> bool {
+    serial.starts_with("emulator-")
+}
+
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
@@ -3412,7 +3484,11 @@ mod tests {
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 37.0.1-14129643\n"),
             success(devices),
+            success("boot-first\n"),
+            success("boot-second\n"),
             success(devices),
+            success("boot-first\n"),
+            success("boot-second\n"),
         ]));
         let manager = DeviceManager::with_runner_and_emulator_discovery(
             directory.path().join("config.json"),
@@ -3616,6 +3692,8 @@ mod tests {
             success(
                 "List of devices attached\n127.0.0.1:16384 device model:LGE_AN10\n127.0.0.1:16416 device model:LGE_AN10\n",
             ),
+            success("boot-a\n"),
+            success("boot-b\n"),
             success_bytes(&first_png),
             success_bytes(&second_png),
         ]));
@@ -3630,7 +3708,7 @@ mod tests {
             .unwrap();
         assert_eq!(manager.capture_screen().await.unwrap(), first_png);
         assert_eq!(
-            runner.calls().await[2],
+            runner.calls().await[4],
             strings(&["-s", "127.0.0.1:16384", "exec-out", "screencap", "-p"])
         );
 
@@ -3642,11 +3720,45 @@ mod tests {
 
         assert_eq!(manager.capture_screen().await.unwrap(), second_png);
         assert_eq!(
-            runner.calls().await[3],
+            runner.calls().await[5],
             strings(&["-s", "127.0.0.1:16416", "exec-out", "screencap", "-p"])
         );
         let frame = manager.snapshot().await.last_frame.unwrap();
         assert_eq!(frame.device_serial, "127.0.0.1:16416");
+    }
+
+    #[tokio::test]
+    async fn refresh_collapses_serials_that_reach_the_same_emulator_instance() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 37.0.1-15733141"),
+            success(
+                "List of devices attached\nemulator-5554 device model:V2364A\n127.0.0.1:16384 device model:V2364A\n127.0.0.1:16416 device model:SDY_AN00\n",
+            ),
+            success("c0ee6b2e-2c20-4444-8cf7-d9d639edff2d\n"),
+            success("c0ee6b2e-2c20-4444-8cf7-d9d639edff2d\n"),
+        ]));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("config.json"), runner.clone());
+
+        let state = manager.set_adb_path(adb_path).await.unwrap();
+
+        let serials: Vec<_> = state.devices.iter().map(|d| d.serial.as_str()).collect();
+        assert_eq!(serials, ["127.0.0.1:16384", "127.0.0.1:16416"]);
+        let calls = runner.calls().await;
+        assert_eq!(
+            calls[2],
+            strings(&[
+                "-s",
+                "emulator-5554",
+                "shell",
+                "cat",
+                "/proc/sys/kernel/random/boot_id"
+            ])
+        );
+        assert_eq!(calls.len(), 4, "a unique model needs no identity probe");
     }
 
     #[tokio::test]
@@ -4710,6 +4822,8 @@ mod tests {
             success(
                 "List of devices attached\nfirst device model:MuMu_12\nsecond device model:MuMu_12\n",
             ),
+            success("boot-first\n"),
+            success("boot-second\n"),
         ]));
         let manager =
             DeviceManager::with_runner(directory.path().join("config.json"), runner.clone());
