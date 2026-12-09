@@ -18,7 +18,7 @@ Issue #4 要求采用 scrcpy 式设备端持续编码，由 `DeviceManager` 统�
 - `ScrcpyPreviewBackend` 使用当前已验证的 ADB 和结构化参数执行：`push` 服务端到应用专用路径，`forward tcp:0 localabstract:scrcpy_<scid>` 取得本机端口，再以 `shell app_process` 启动服务端。参数固定为 H.264、8 Mbps、`tunnel_forward=true`、`audio=false`、`control=false`、`power_on=false`、`downsize_on_error=false`，不传 `max_size`。
 - Rust 作为 TCP 客户端连接 ADB 转发端口，以服务端的 dummy byte 确认隧道可用，再读取 codec id、session 包和 12 字节帧头的媒体包。每个媒体包作为一个 Channel 消息原样转发，前端按包立即组装访问单元，不再等待下一个起始码。
 - 每个 session 包携带编码宽高。`DeviceManager` 据此替换当前设备的 `last_frame`；新的 `captured_at` 使待执行点击失效，尺寸变化时前端清除旧坐标。
-- 停止、切换设备、更换 ADB、设备列表失效和应用退出都会中止读取任务、结束 `adb shell` 子进程，并执行 `forward --remove`；码流自然结束或异常结束时同样移除转发。8 秒无数据仍判定为码流停滞；服务端静止时每 100 ms 重复上一帧，因此合法静止画面不会触发停滞。
+- 停止、切换设备、更换 ADB、设备列表失效和应用退出都会中止读取任务、结束 `adb shell` 子进程，并执行 `forward --remove`；码流自然结束或异常结束时同样移除转发。8 秒停滞判定只用于收到首帧之前和单个媒体包读到一半时；收到首帧后，两个媒体包之间允许任意长的间隔。服务端虽请求编码器在静止时每 100 ms 重复上一帧，但 2026-12-09 Windows + MuMu 12 实测中 MuMu 使用的 `OMX.google.h264.encoder` 不执行该设置，静止画面会完全没有数据；服务端退出或设备断开时读取会以 EOF 结束，仍能及时回退。
 - 不使用 scrcpy 控制通道和音频，点击仍只走既有“执行点击”路径。
 - “不为 ADB 调用 shell”指主机侧：所有参数仍逐个传给 `adb.exe`，不经过 `cmd`/PowerShell。`adb shell … app_process` 会在设备端 `sh` 中执行，这与既有 `shell input swipe` 点击属于同一类用法；除随机 scid 外参数均为常量，序列号只出现在 `-s`。
 

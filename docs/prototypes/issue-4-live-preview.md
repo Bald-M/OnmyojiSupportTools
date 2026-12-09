@@ -10,7 +10,7 @@ Windows x64 的 WebView2 能否持续低延迟解码并显示 MuMu 12 经当前�
 
 采集端已按 [ADR-0005](../adr/0005-scrcpy-server-live-preview-capture.md) 从 `screenrecord` 原型换成固定版本 scrcpy-server 5.0.1；解码端仍是 [ADR-0003](../adr/0003-prototype-webview2-h264-preview.md) 验证的 WebView2 WebCodecs。
 
-- `DeviceManager` 用结构化参数依次执行 `push`、`forward tcp:0 localabstract:scrcpy_<scid>` 和 `shell app_process … com.genymobile.scrcpy.Server 5.0.1 …`，不经过主机 shell；连续 8 秒没有码流数据会终止会话。
+- `DeviceManager` 用结构化参数依次执行 `push`、`forward tcp:0 localabstract:scrcpy_<scid>` 和 `shell app_process … com.genymobile.scrcpy.Server 5.0.1 …`，不经过主机 shell；开始后 8 秒内没有首帧、或单个媒体包读到一半中断 8 秒会终止会话，首帧之后的静止画面不受此限制。
 - Rust 作为 TCP 客户端连接转发端口，校验 dummy byte 与 H.264 codec id，解析 session 包（编码宽高）和带 12 字节帧头的媒体包。
 - Tauri `Channel` 每条消息传输一个完整媒体包，不使用 Base64，也不启动 HTTP 服务；前端逐包组装 access unit 并立即解码。
 - 解码队列超过两帧时清空积压并等待下一关键帧，优先恢复到最新画面。
@@ -42,6 +42,6 @@ Windows x64 的 WebView2 能否持续低延迟解码并显示 MuMu 12 经当前�
 - WebCodecs 与 H.264 hardware acceleration 的实际可用性取决于目标 WebView2 Runtime、GPU 驱动与系统媒体组件。
 - 原生分辨率编码在 1080p 以上模拟器上负载更高；若达不到 30 FPS，需另行决定缩放与点击坐标换算。
 - 方向变化依赖 scrcpy session 包，尚需在目标模拟器上验证旋转后坐标与点击。
-- 码流自然结束、服务端非零退出、读取失败、协议无法识别或连续 8 秒码流停滞会触发带稳定原因码、退出码、首末数据时间和截断 stderr 的结束事件并自动回退；仍需在目标设备记录诊断结果。
+- 码流自然结束、服务端非零退出、读取失败、协议无法识别或首帧前 8 秒码流停滞会触发带稳定原因码、退出码、首末数据时间和截断 stderr 的结束事件并自动回退；仍需在目标设备记录诊断结果。
 - Tauri Channel 保序传输媒体包；只有解码队列积压后才在 access-unit 边界丢帧，Windows 实测需确认 IPC 不会成为延迟瓶颈。
 - 只携带官方发布的 scrcpy-server 文件，来源、哈希和许可证见 [scrcpy-server 来源](../third-party/scrcpy.md)。
