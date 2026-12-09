@@ -696,6 +696,24 @@ mod tests {
         assert_eq!(result.end, StreamEnd::Protocol);
     }
 
+    /// #23: a preview left alone must not end because of a capture time limit, and keeping it
+    /// alive must never depend on input sent to the device.
+    #[test]
+    fn server_launch_has_no_time_limit_and_no_control_channel() {
+        let launch = PreviewLaunch {
+            adb: PathBuf::from("adb"),
+            adb_prefix: Vec::new(),
+            serial: "device-1".to_owned(),
+            server: PathBuf::from("scrcpy-server"),
+        };
+
+        let args = server_args(&launch, "5.0.1", 1);
+
+        assert!(!args.iter().any(|arg| arg.starts_with("time_limit=")));
+        assert!(!args.iter().any(|arg| arg == "screenrecord"));
+        assert!(args.iter().any(|arg| arg == "control=false"));
+    }
+
     #[tokio::test]
     async fn watchdog_is_refreshed_by_each_packet() {
         let (mut writer, mut reader) = tokio::io::duplex(256);
