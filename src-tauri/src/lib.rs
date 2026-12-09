@@ -10,7 +10,9 @@ use std::path::PathBuf;
 
 use activity::{ActivityConfig, ActivitySession, RecognitionResult, Rect, VisualFeature};
 use click::ClickTarget;
-use device::{AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, TapReceipt};
+use device::{
+    AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary, TapReceipt,
+};
 use preview::PreviewEnd;
 use std::sync::Arc;
 
@@ -226,6 +228,7 @@ async fn advance_activity(
 #[tauri::command]
 async fn start_preview(
     on_chunk: Channel<InvokeResponseBody>,
+    on_frame: Channel<FrameSummary>,
     on_ended: Channel<PreviewEnd>,
     trace_id: Option<String>,
     manager: State<'_, DeviceManager>,
@@ -236,6 +239,9 @@ async fn start_preview(
         manager.start_preview(
             Arc::new(move |bytes| {
                 let _ = on_chunk.send(InvokeResponseBody::Raw(bytes));
+            }),
+            Arc::new(move |frame| {
+                let _ = on_frame.send(frame);
             }),
             Arc::new(move |end| {
                 let _ = on_ended.send(end);
@@ -296,12 +302,20 @@ pub fn run() {
                 diagnostics::initialize(install_dir.join("log"));
             }
             let config_path = app.path().app_config_dir()?.join("config.json");
-            let bundled_adb_path = if cfg!(target_os = "windows") {
-                Some(app.path().resource_dir()?.join("adb").join("adb.exe"))
+            let (bundled_adb_path, scrcpy_server_path) = if cfg!(target_os = "windows") {
+                let resources = app.path().resource_dir()?;
+                (
+                    Some(resources.join("adb").join("adb.exe")),
+                    Some(resources.join("scrcpy").join("scrcpy-server")),
+                )
             } else {
-                None
+                (None, None)
             };
-            app.manage(DeviceManager::new(config_path, bundled_adb_path));
+            app.manage(DeviceManager::new(
+                config_path,
+                bundled_adb_path,
+                scrcpy_server_path,
+            ));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

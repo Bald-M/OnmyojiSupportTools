@@ -12,6 +12,7 @@
 
 - 新增默认启用的本地结构化诊断日志，关联前端、IPC、设备操作、ADB 和预览结束事件；日志写入程序目录下的 `log/`，自动轮转，活动任务轮询只记录失败，并可由用户主动导出。
 - 界面提供打开日志目录、导出前隐私提示及日志不可用时的安全降级反馈。
+- 安装包内置固定版本并经 SHA-256 校验的 scrcpy-server 5.0.1，附带上游 Apache-2.0 许可证和来源记录（#4）。
 - 实时预览显示已绘制帧数和累计平均 FPS，便于在 Windows 目标模拟器上记录 #11 的验收数据。
 - 新增本机 MuMu 12 运行实例自动发现：通过 Windows 监听端口及进程归属识别候选 ADB 端口，逐个连接并验证 Android 设备属性；单个实例失败不会影响其他设备，手动连接入口继续保留。
 
@@ -37,6 +38,7 @@
 
 ### Changed
 
+- 实时预览改由 scrcpy-server 持续编码 H.264，以设备原始分辨率显示，旋转或分辨率变化时更新坐标面并清除旧坐标；不再使用 Android `screenrecord`，因此不再受录制时长上限影响；静止画面会定期重复上一帧，不会被误判为码流停滞。预览按钮去掉“原型”字样，新增“码流格式无法识别”的结束原因。
 - 活动设备列表现在通过 MuMuManager 显示 MuMu 多开器实例名称，只保留在线可操作设备，并按 endpoint 去重；离线、未授权及 ADB 遗留条目不再占据选择列表。
 - 仓库从 Lerna/pnpm 多包结构扁平化为根目录 Vue `src/` 与 Rust `src-tauri/`。
 - 移除 Koa HTTP 后端和浏览器部署路径，所有设备能力改由受控 Tauri IPC 暴露。
@@ -69,5 +71,6 @@
 - 应用启动时会复核内置 ADB 分发文件的 SHA-256 和固定版本；缺失、损坏或版本异常时提示重新安装或改选外部 ADB。
 - 内置 ADB server 使用应用专用端口 5038，并由 Rust 直接读取 smart-socket `server-status` 核对版本与程序路径；可回收异常退出留下的同版本自有实例，拒绝接管或停止其他 ADB。
 - 不引入 OnmyojiAutoScript 的 GPLv3 代码、游戏素材或模板。
+- 明确账号协议立场：新增决策记录 `DECISION-0001` 与条款核对记录 `docs/research/account-terms.md`，README 安全边界增加使用者自行确认协议的责任声明；协议核对议题不再阻塞实现类议题（#34）。
 
 [Unreleased]: https://github.com/Bald-M/OnmyojiSupportTools/commits/main

@@ -44,7 +44,7 @@ import {
   type PreviewEnd,
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
-import type { ActivityConfig, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, PageState, RecognitionResult } from './types/device'
+import type { ActivityConfig, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageState, RecognitionResult } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -94,6 +94,8 @@ let previewDecoder: H264CanvasDecoder | null = null
 const previewAverageFps = ref<number | null>(null)
 const previewFrameCount = ref(0)
 let previewFailurePending = false
+// Frame events can still be queued after a stop; only the session being started or shown may set the surface.
+let previewSessionOpen = false
 let activityTimer: number | null = null
 let tapCountdownTimer: number | null = null
 const tapCountdown = ref(0)
@@ -503,6 +505,7 @@ function handleResumePreview() {
 function handleResumeConfirm() { void runOperation('activity', resumeActivity, (session) => { appState.value.activitySession = session; resumePreview.value = null; scheduleActivityStep(); setStatus('success', '已确认恢复任务。') }) }
 
 function closePreviewDecoder() {
+  previewSessionOpen = false
   previewDecoder?.close()
   previewDecoder = null
   previewAverageFps.value = null
@@ -685,6 +688,19 @@ function handlePreviewChunk(chunk: Uint8Array) {
   }
 }
 
+function handlePreviewFrame(frame: FrameSummary) {
+  if (!previewSessionOpen || frame.deviceSerial !== appState.value.activeDeviceSerial) return
+  const previous = { width: imageSize.width, height: imageSize.height }
+  if (previous.width === frame.width && previous.height === frame.height) return
+  clearScreenshot()
+  imageSize.width = frame.width
+  imageSize.height = frame.height
+  syncStageSize()
+  if (previous.width && previous.height) {
+    setStatus('neutral', `设备画面已变为 ${frame.width} × ${frame.height}，原坐标已清除。`)
+  }
+}
+
 function previewEndMessage(end: PreviewEnd): string {
   const detail = end.stderr ? `：${end.stderr}` : ''
   switch (end.code) {
@@ -692,6 +708,7 @@ function previewEndMessage(end: PreviewEnd): string {
     case 'PREVIEW_READ_FAILED': return `读取实时预览码流失败${detail}`
     case 'PREVIEW_PROCESS_EXITED': return `实时预览进程异常退出${end.exitCode === null ? '' : `（退出码 ${end.exitCode}）`}${detail}`
     case 'PREVIEW_STREAM_EOF': return `实时预览码流已结束${detail}`
+    case 'PREVIEW_PROTOCOL_ERROR': return `实时预览码流格式无法识别${detail}`
   }
 }
 
@@ -706,14 +723,13 @@ function handlePreviewToggle() {
     return
   }
   clearScreenshot()
-  imageSize.width = 1280
-  imageSize.height = 720
-  void runOperation('preview', () => startPreview(handlePreviewChunk, (end) => {
+  previewSessionOpen = true
+  void runOperation('preview', () => startPreview(handlePreviewChunk, handlePreviewFrame, (end) => {
     void recoverFromPreviewFailure(previewEndMessage(end))
   }), (state) => {
     applyState(state)
     syncStageSize()
-    setStatus('success', '实时预览原型已启动；点击画面只会选择坐标。')
+    setStatus('success', '实时预览已启动；点击画面只会选择坐标。')
   })
 }
 
@@ -966,7 +982,7 @@ onBeforeUnmount(() => {
             >
               <Square v-if="appState.previewDeviceSerial" :size="16" aria-hidden="true" />
               <Video v-else :size="18" aria-hidden="true" />
-              {{ busy === 'preview' ? '处理中…' : appState.previewDeviceSerial ? '停止预览' : '实时预览（原型）' }}
+              {{ busy === 'preview' ? '处理中…' : appState.previewDeviceSerial ? '停止预览' : '实时预览' }}
             </button>
             <button
               data-testid="capture-button"

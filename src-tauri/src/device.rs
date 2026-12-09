@@ -29,7 +29,8 @@ use crate::emulator_discovery::{
     DiscoveredMuMuInstance, LocalEmulatorDiscovery, MuMuDiscovery, SystemLocalEmulatorDiscovery,
 };
 use crate::preview::{
-    AdbScreenrecordPreviewBackend, PreviewBackend, PreviewController, PreviewEndSink, PreviewSink,
+    PreviewBackend, PreviewController, PreviewEndSink, PreviewLaunch, PreviewSessionSink,
+    PreviewSink, PreviewSinks, ScrcpyPreviewBackend, validate_scrcpy_server,
 };
 use crate::process::background_command;
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -137,6 +138,8 @@ pub struct ConnectEndpoint {
     pub port: u16,
 }
 
+pub(crate) type PreviewFrameSink = Arc<dyn Fn(FrameSummary) + Send + Sync>;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrameSummary {
@@ -236,9 +239,9 @@ impl AppError {
 
 #[derive(Debug)]
 pub(crate) struct CommandOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    pub(crate) success: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 #[async_trait]
@@ -414,23 +417,31 @@ pub struct DeviceManager {
     bundled_server_port: u16,
     bundled_server_owned: Mutex<bool>,
     server_probe: Arc<dyn AdbServerProbe>,
-    state: RwLock<RuntimeState>,
+    scrcpy_server_path: Option<PathBuf>,
+    state: Arc<RwLock<RuntimeState>>,
     preview: PreviewController,
     activity_runtime: Arc<dyn ActivityRuntime>,
     emulator_discovery: Arc<dyn LocalEmulatorDiscovery>,
 }
 
 impl DeviceManager {
-    pub fn new(config_path: PathBuf, bundled_adb_path: Option<PathBuf>) -> Self {
-        Self::with_runner_and_optional_bundled_adb(
+    pub fn new(
+        config_path: PathBuf,
+        bundled_adb_path: Option<PathBuf>,
+        scrcpy_server_path: Option<PathBuf>,
+    ) -> Self {
+        let runner: Arc<dyn CommandRunner> = Arc::new(ProcessRunner);
+        let mut manager = Self::with_runner_and_optional_bundled_adb(
             config_path,
             bundled_adb_path,
             BundledAdbIntegrity::Verify,
             BUNDLED_ADB_SERVER_PORT,
-            Arc::new(ProcessRunner),
+            runner.clone(),
             Arc::new(SmartSocketAdbServerProbe),
-            Arc::new(AdbScreenrecordPreviewBackend),
-        )
+            Arc::new(ScrcpyPreviewBackend::new(runner)),
+        );
+        manager.scrcpy_server_path = scrcpy_server_path;
+        manager
     }
 
     #[cfg(test)]
@@ -440,9 +451,9 @@ impl DeviceManager {
             None,
             BundledAdbIntegrity::Skip,
             BUNDLED_ADB_SERVER_PORT,
-            runner,
+            runner.clone(),
             Arc::new(SmartSocketAdbServerProbe),
-            Arc::new(AdbScreenrecordPreviewBackend),
+            Arc::new(ScrcpyPreviewBackend::new(runner)),
         )
     }
 
@@ -458,9 +469,9 @@ impl DeviceManager {
             Some(bundled_adb_path),
             BundledAdbIntegrity::Skip,
             BUNDLED_ADB_SERVER_PORT,
-            runner,
+            runner.clone(),
             server_probe,
-            Arc::new(AdbScreenrecordPreviewBackend),
+            Arc::new(ScrcpyPreviewBackend::new(runner)),
         )
     }
 
@@ -477,9 +488,9 @@ impl DeviceManager {
             Some(bundled_adb_path),
             BundledAdbIntegrity::Skip,
             bundled_server_port,
-            runner,
+            runner.clone(),
             server_probe,
-            Arc::new(AdbScreenrecordPreviewBackend),
+            Arc::new(ScrcpyPreviewBackend::new(runner)),
         )
     }
 
@@ -500,7 +511,8 @@ impl DeviceManager {
             bundled_server_port,
             bundled_server_owned: Mutex::new(false),
             server_probe,
-            state: RwLock::new(RuntimeState::default()),
+            scrcpy_server_path: None,
+            state: Arc::new(RwLock::new(RuntimeState::default())),
             preview: PreviewController::new(preview_backend),
             activity_runtime: Arc::new(SystemActivityRuntime),
             emulator_discovery: Arc::new(SystemLocalEmulatorDiscovery),
@@ -535,7 +547,7 @@ impl DeviceManager {
         runner: Arc<dyn CommandRunner>,
         preview_backend: Arc<dyn PreviewBackend>,
     ) -> Self {
-        Self::with_runner_and_optional_bundled_adb(
+        let mut manager = Self::with_runner_and_optional_bundled_adb(
             config_path,
             None,
             BundledAdbIntegrity::Skip,
@@ -543,7 +555,9 @@ impl DeviceManager {
             runner,
             Arc::new(SmartSocketAdbServerProbe),
             preview_backend,
-        )
+        );
+        manager.scrcpy_server_path = Some(PathBuf::from("scrcpy-server"));
+        manager
     }
 
     pub async fn initialize(&self) -> Result<AppState, AppError> {
@@ -667,23 +681,33 @@ impl DeviceManager {
             );
         }
 
-        let mut state = self.state.write().await;
-        let previous = state.active_device_serial.clone();
-        let saved = state.config.active_device_serial.clone();
         let online: Vec<_> = devices
             .iter()
             .filter(|device| device.status == DeviceStatus::Online)
             .map(|device| device.serial.clone())
             .collect();
-        let active = previous
-            .filter(|serial| online.contains(serial))
-            .or_else(|| saved.filter(|serial| online.contains(serial)))
-            .or_else(|| (online.len() == 1).then(|| online[0].clone()));
+        let active = {
+            let state = self.state.read().await;
+            state
+                .active_device_serial
+                .clone()
+                .filter(|serial| online.contains(serial))
+                .or_else(|| {
+                    state
+                        .config
+                        .active_device_serial
+                        .clone()
+                        .filter(|serial| online.contains(serial))
+                })
+                .or_else(|| (online.len() == 1).then(|| online[0].clone()))
+        };
 
+        // Stop outside the state lock: stopping runs ADB cleanup with its own timeout.
         if self.preview.active_device_serial().await != active {
             self.preview.stop().await;
         }
 
+        let mut state = self.state.write().await;
         if active != state.active_device_serial {
             state.invalidate_device_context("活动设备已失效或切换");
         }
@@ -1514,41 +1538,73 @@ impl DeviceManager {
 
     pub async fn start_preview(
         &self,
-        sink: PreviewSink,
-        on_end: PreviewEndSink,
+        chunk: PreviewSink,
+        frame: PreviewFrameSink,
+        end: PreviewEndSink,
     ) -> Result<AppState, AppError> {
-        let serial = diagnostics::step("preview_backend", async {
+        diagnostics::step("preview_backend", async {
             let (adb, serial) = self.active_command_context().await?;
+            let server = self.scrcpy_server_path.clone().ok_or_else(|| {
+                AppError::new(
+                    "SCRCPY_SERVER_INVALID",
+                    "未找到内置 scrcpy-server",
+                    "实时预览仅随 Windows 安装包提供；静态截图仍可使用",
+                )
+            })?;
+            if self.bundled_adb_integrity == BundledAdbIntegrity::Verify {
+                validate_scrcpy_server(&server)?;
+            }
             self.ensure_bundled_server(&adb).await?;
-            let args = self.adb_args(
-                &adb,
-                &[
-                    "-s",
-                    &serial,
-                    "exec-out",
-                    "screenrecord",
-                    "--output-format=h264",
-                    "--size",
-                    "1280x720",
-                    "--bit-rate",
-                    "8000000",
-                    "-",
-                ],
-            );
+            {
+                let mut state = self.state.write().await;
+                state.last_frame = None;
+                state.last_frame_bytes = None;
+            }
+
+            let state = self.state.clone();
+            let session_serial = serial.clone();
+            let session: PreviewSessionSink = Arc::new(move |width, height| {
+                let state = state.clone();
+                let serial = session_serial.clone();
+                let frame = frame.clone();
+                Box::pin(async move {
+                    let mut guard = state.write().await;
+                    if guard.active_device_serial.as_deref() != Some(serial.as_str()) {
+                        return;
+                    }
+                    // Each capture session (start, rotation, resolution change) is a new frame
+                    // surface; replacing `captured_at` invalidates coordinates and pending clicks.
+                    let summary = FrameSummary {
+                        width,
+                        height,
+                        device_serial: serial,
+                        captured_at: epoch_millis(),
+                    };
+                    guard.last_frame = Some(summary.clone());
+                    guard.last_frame_bytes = None;
+                    drop(guard);
+                    frame(summary);
+                })
+            });
+            let launch = PreviewLaunch {
+                adb_prefix: self.adb_args(&adb, &[]),
+                adb,
+                serial,
+                server,
+            };
             self.preview
-                .start(&adb, &args, serial.clone(), sink, on_end)
+                .start(
+                    launch,
+                    PreviewSinks {
+                        chunk,
+                        session,
+                        end,
+                    },
+                )
                 .await?;
-            Ok(serial)
+            Ok(())
         })
         .await?;
-        let mut state = self.state.write().await;
-        state.last_frame = Some(FrameSummary {
-            width: 1280,
-            height: 720,
-            device_serial: serial.clone(),
-            captured_at: epoch_millis(),
-        });
-        drop(state);
         Ok(self.snapshot().await)
     }
 
@@ -2319,7 +2375,7 @@ mod tests {
         RealmRaidConfig, RealmRaidOpponent, RealmRaidPauseCondition, Rect, SafeAction,
         StateProfile, TaskStatus, TimingRange, extract_feature,
     };
-    use crate::preview::{PreviewBackend, PreviewEndSink, PreviewSessionHandle, PreviewSink};
+    use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
@@ -2396,8 +2452,19 @@ mod tests {
     }
 
     struct FakePreviewBackend {
-        calls: Mutex<Vec<Vec<String>>>,
+        calls: Mutex<Vec<PreviewLaunch>>,
+        sinks: Mutex<Option<PreviewSinks>>,
         stop_count: Arc<AtomicUsize>,
+    }
+
+    impl FakePreviewBackend {
+        fn new(stop_count: Arc<AtomicUsize>) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                sinks: Mutex::new(None),
+                stop_count,
+            }
+        }
     }
 
     struct FakePreviewSession {
@@ -2415,13 +2482,12 @@ mod tests {
     impl PreviewBackend for FakePreviewBackend {
         async fn start(
             &self,
-            _program: &Path,
-            args: &[String],
-            _sink: PreviewSink,
-            _on_end: PreviewEndSink,
+            launch: PreviewLaunch,
+            sinks: PreviewSinks,
             _live: Arc<std::sync::atomic::AtomicBool>,
         ) -> Result<Box<dyn PreviewSessionHandle>, AppError> {
-            self.calls.lock().await.push(args.to_vec());
+            self.calls.lock().await.push(launch);
+            *self.sinks.lock().await = Some(sinks);
             Ok(Box::new(FakePreviewSession {
                 stop_count: self.stop_count.clone(),
             }))
@@ -3358,52 +3424,60 @@ mod tests {
             success("List of devices attached\nfirst device\nsecond device\n"),
         ]));
         let stop_count = Arc::new(AtomicUsize::new(0));
-        let preview = Arc::new(FakePreviewBackend {
-            calls: Mutex::new(Vec::new()),
-            stop_count: stop_count.clone(),
-        });
+        let preview = Arc::new(FakePreviewBackend::new(stop_count.clone()));
         let manager = DeviceManager::with_runner_and_preview_backend(
             directory.path().join("config.json"),
             runner,
             preview.clone(),
         );
-        manager.set_adb_path(adb_path).await.unwrap();
+        manager.set_adb_path(adb_path.clone()).await.unwrap();
         manager.select_device("first".to_owned()).await.unwrap();
 
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let frames_for_sink = frames.clone();
         let state = manager
-            .start_preview(Arc::new(|_| {}), Arc::new(|_| {}))
+            .start_preview(
+                Arc::new(|_| {}),
+                Arc::new(move |frame| frames_for_sink.lock().unwrap().push(frame)),
+                Arc::new(|_| {}),
+            )
             .await
             .unwrap();
 
         assert_eq!(state.preview_device_serial.as_deref(), Some("first"));
-        assert_eq!(
-            state
-                .last_frame
-                .as_ref()
-                .map(|frame| (frame.width, frame.height)),
-            Some((1280, 720))
+        assert!(
+            state.last_frame.is_none(),
+            "no frame surface before the first session"
         );
+        let launch = preview.calls.lock().await[0].clone();
+        assert_eq!(launch.adb, adb_path);
+        assert!(launch.adb_prefix.is_empty());
+        assert_eq!(launch.serial, "first");
+        assert_eq!(launch.server, PathBuf::from("scrcpy-server"));
+
+        let sinks = preview.sinks.lock().await.clone().unwrap();
+        (sinks.session)(1920, 1080).await;
+        let frame = manager.snapshot().await.last_frame.unwrap();
         assert_eq!(
-            preview.calls.lock().await[0],
-            strings(&[
-                "-s",
-                "first",
-                "exec-out",
-                "screenrecord",
-                "--output-format=h264",
-                "--size",
-                "1280x720",
-                "--bit-rate",
-                "8000000",
-                "-"
-            ])
+            (frame.width, frame.height, frame.device_serial.as_str()),
+            (1920, 1080, "first")
         );
+        assert_eq!(frames.lock().unwrap().len(), 1);
+        (sinks.session)(1080, 1920).await;
+        let rotated = manager.snapshot().await.last_frame.unwrap();
+        assert_eq!((rotated.width, rotated.height), (1080, 1920));
+        assert_eq!(frames.lock().unwrap().len(), 2);
 
         manager.select_device("second".to_owned()).await.unwrap();
         assert_eq!(stop_count.load(Ordering::SeqCst), 1);
         let state = manager.snapshot().await;
         assert!(state.preview_device_serial.is_none());
         assert!(state.last_frame.is_none());
+
+        // A late session from the old device must not recreate a frame for the new one.
+        (sinks.session)(1280, 720).await;
+        assert!(manager.snapshot().await.last_frame.is_none());
+        assert_eq!(frames.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -3416,10 +3490,7 @@ mod tests {
             success("List of devices attached\nfirst device\n"),
         ]));
         let stop_count = Arc::new(AtomicUsize::new(0));
-        let preview = Arc::new(FakePreviewBackend {
-            calls: Mutex::new(Vec::new()),
-            stop_count: stop_count.clone(),
-        });
+        let preview = Arc::new(FakePreviewBackend::new(stop_count.clone()));
         let manager = DeviceManager::with_runner_and_preview_backend(
             directory.path().join("config.json"),
             runner,
@@ -3428,7 +3499,7 @@ mod tests {
         manager.set_adb_path(adb_path).await.unwrap();
 
         manager
-            .start_preview(Arc::new(|_| {}), Arc::new(|_| {}))
+            .start_preview(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_| {}))
             .await
             .unwrap();
         let stopped = manager.stop_preview().await.unwrap();
@@ -3437,7 +3508,7 @@ mod tests {
         assert_eq!(stop_count.load(Ordering::SeqCst), 1);
 
         let restarted = manager
-            .start_preview(Arc::new(|_| {}), Arc::new(|_| {}))
+            .start_preview(Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_| {}))
             .await
             .unwrap();
         assert_eq!(restarted.preview_device_serial.as_deref(), Some("first"));

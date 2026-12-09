@@ -4,6 +4,7 @@
 
 - `CONTEXT.md` defines project terms; keep it conceptual.
 - `docs/adr/` records durable architectural decisions.
+- `docs/agents/decision-log.md` records decisions that are already settled. Read the entries touching your area and build on them instead of re-deriving them.
 - `CONTRIBUTING.md` defines contribution, testing, PR, and changelog rules.
 
 ## Invariants
@@ -18,6 +19,13 @@
 - Bundle only the pinned, checksum-verified open-source ADB declared in `src-tauri/adb-distribution.json`; never download ADB at application runtime, and preserve its license and notices.
 - Keep the bundled ADB server isolated from external ADB consumers and stop only the server instance owned by this application.
 - Do not copy OnmyojiAutoScript GPLv3 code, game assets, or templates.
+
+## Decisions and gates
+
+- A record-type ticket (label `type:record`) asks for a recorded finding, not a verdict. Record it, then proceed; it is not a precondition for implementation work.
+- Settled decisions live in `docs/agents/decision-log.md`. Do not reopen the same question as a new decision ticket, and do not restate a settled decision as a blocker.
+- When a decision's conclusion is "still undetermined", the outcome is: keep the user-facing statement accurate, keep the capability scoped to what is already recorded, and continue. "Undetermined" resolves the gate; it does not hold it open.
+- Compliance wording (account terms, release notes) constrains `README.md` and `CHANGELOG.md` phrasing only. It never constrains implementation work. See `DECISION-0001`.
 
 ## Completion checks
 

@@ -389,7 +389,8 @@ fn recovery_action(code: &str) -> &'static str {
         | "PREVIEW_START_FAILED"
         | "PREVIEW_READ_FAILED"
         | "PREVIEW_STREAM_STALLED"
-        | "PREVIEW_PROCESS_EXITED" => "use_static_capture",
+        | "PREVIEW_PROCESS_EXITED"
+        | "PREVIEW_PROTOCOL_ERROR" => "use_static_capture",
         "ADB_TIMEOUT" | "ADB_NONZERO_EXIT" | "CAPTURE_FAILED" | "TAP_FAILED" => {
             "check_device_and_retry"
         }
@@ -485,6 +486,8 @@ pub fn command_class(args: &[String]) -> &'static str {
         ("disconnect", "disconnect"),
         ("screencap", "screencap"),
         ("screenrecord", "screenrecord"),
+        ("push", "push"),
+        ("forward", "forward"),
         ("swipe", "tap"),
         ("start-server", "start-server"),
         ("kill-server", "kill-server"),
@@ -527,7 +530,7 @@ pub fn preview_end(
         code: Some(code),
         recovery_action: Some(recovery_action(code)),
         elapsed_ms: Some(elapsed.as_millis()),
-        command: Some("screenrecord"),
+        command: Some("scrcpy-server"),
         timeout_ms: None,
         exit_code,
         stdout_summary: None,
