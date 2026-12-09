@@ -8,3 +8,5 @@ src-tauri/generated/
 *.log
 .idea/
 .vscode/
+.worktrees/
+.agent-brief.md
