@@ -460,11 +460,20 @@ impl PreviewBackend for ScrcpyPreviewBackend {
         let task = tokio::spawn(async move {
             let stream_result = forward_stream(&mut stream, PREVIEW_STALL_TIMEOUT, &sinks).await;
             drop(stream);
-            if stream_result.end == StreamEnd::Eof {
-                let _ = timeout(server_exit_grace, child.wait()).await;
+            // Only a process that exited on its own has a meaningful status: a killed one
+            // reports exit code 1 on Windows and would look like a server failure.
+            let status = if stream_result.end == StreamEnd::Eof {
+                timeout(server_exit_grace, child.wait())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                None
+            };
+            if status.is_none() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
             }
-            let _ = child.kill().await;
-            let status = child.wait().await.ok();
             let stderr = match stderr_task {
                 Some(task) => task.await.unwrap_or_default(),
                 None => Vec::new(),
