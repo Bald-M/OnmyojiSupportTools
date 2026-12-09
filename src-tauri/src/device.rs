@@ -2158,7 +2158,7 @@ fn enrich_devices(
         })
         .collect();
     let mut seen = HashSet::new();
-    devices
+    let mut devices: Vec<_> = devices
         .into_iter()
         .filter(|device| seen.insert(device.serial.clone()))
         .map(|mut device| {
@@ -2170,7 +2170,19 @@ fn enrich_devices(
             }
             device
         })
-        .collect()
+        .collect();
+
+    // Instances may share a name (e.g. MuMu's default); the serial keeps each option distinguishable.
+    let mut name_counts = std::collections::HashMap::new();
+    for device in &devices {
+        *name_counts.entry(device.display_name.clone()).or_insert(0) += 1;
+    }
+    for device in &mut devices {
+        if name_counts[&device.display_name] > 1 && !device.display_name.contains(&device.serial) {
+            device.display_name = format!("{} · {}", device.display_name, device.serial);
+        }
+    }
+    devices
 }
 
 fn strings(values: &[&str]) -> Vec<String> {
@@ -2871,6 +2883,33 @@ mod tests {
     }
 
     #[test]
+    fn device_enrichment_appends_serials_when_instance_names_collide() {
+        let device = |serial: &str| DeviceSummary {
+            serial: serial.to_owned(),
+            display_name: format!("LGE AN10 · {serial}"),
+            model: Some("LGE AN10".to_owned()),
+            status: DeviceStatus::Online,
+            transport: None,
+        };
+        let devices = vec![
+            device("127.0.0.1:16384"),
+            device("127.0.0.1:16416"),
+            device("127.0.0.1:16448"),
+        ];
+        let instances = vec![
+            DiscoveredMuMuInstance::new(16384, Some("MuMu安卓设备".to_owned())),
+            DiscoveredMuMuInstance::new(16416, Some("MuMu安卓设备".to_owned())),
+            DiscoveredMuMuInstance::new(16448, Some("猫猫火鸡面01".to_owned())),
+        ];
+
+        let enriched = enrich_devices(devices, &instances);
+
+        assert_eq!(enriched[0].display_name, "MuMu安卓设备 · 127.0.0.1:16384");
+        assert_eq!(enriched[1].display_name, "MuMu安卓设备 · 127.0.0.1:16416");
+        assert_eq!(enriched[2].display_name, "猫猫火鸡面01");
+    }
+
+    #[test]
     fn accepts_ip_endpoints_and_rejects_command_text() {
         let endpoint = ConnectEndpoint {
             host: "127.0.0.1".to_owned(),
@@ -3563,6 +3602,51 @@ mod tests {
             strings(&["-s", "emulator-5554", "shell", "input", "swipe"])
         );
         assert_eq!(calls[3].len(), 10);
+    }
+
+    #[tokio::test]
+    async fn same_model_devices_keep_distinct_labels_and_capture_from_the_selected_serial() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let first_png = solid_png([10, 20, 30]);
+        let second_png = solid_png([200, 100, 50]);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 36.0.0-13206524"),
+            success(
+                "List of devices attached\n127.0.0.1:16384 device model:LGE_AN10\n127.0.0.1:16416 device model:LGE_AN10\n",
+            ),
+            success_bytes(&first_png),
+            success_bytes(&second_png),
+        ]));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("config.json"), runner.clone());
+        let state = manager.set_adb_path(adb_path).await.unwrap();
+        assert_ne!(state.devices[0].display_name, state.devices[1].display_name);
+
+        manager
+            .select_device("127.0.0.1:16384".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(manager.capture_screen().await.unwrap(), first_png);
+        assert_eq!(
+            runner.calls().await[2],
+            strings(&["-s", "127.0.0.1:16384", "exec-out", "screencap", "-p"])
+        );
+
+        let state = manager
+            .select_device("127.0.0.1:16416".to_owned())
+            .await
+            .unwrap();
+        assert!(state.last_frame.is_none());
+
+        assert_eq!(manager.capture_screen().await.unwrap(), second_png);
+        assert_eq!(
+            runner.calls().await[3],
+            strings(&["-s", "127.0.0.1:16416", "exec-out", "screencap", "-p"])
+        );
+        let frame = manager.snapshot().await.last_frame.unwrap();
+        assert_eq!(frame.device_serial, "127.0.0.1:16416");
     }
 
     #[tokio::test]
