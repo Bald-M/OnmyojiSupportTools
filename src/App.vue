@@ -307,7 +307,7 @@ function ensureDraft(): ActivityConfig | null {
   draftConfig.value = {
     version: 2, id: window.crypto.randomUUID(), name: activityName.value, kind: newConfigKind.value,
     frame: { width: imageSize.width, height: imageSize.height, orientation: imageSize.width >= imageSize.height ? 'landscape' : 'portrait' },
-    states: (exploration ? explorationStates : realmRaidStates).map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
+    states: (exploration ? explorationStates : realmRaidStates).map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null, requireStable: false })),
     knownPopups: [], matching: { threshold: 0.9, minimumMargin: 0.08 },
     clickDelay: { minimumMs: 300, maximumMs: 900 }, pressDuration: { minimumMs: 45, maximumMs: 120 },
     realmRaid: exploration ? null : {
@@ -580,7 +580,7 @@ function handleConfigSelection() {
   if (!config) return
   const draft = JSON.parse(JSON.stringify(config)) as ActivityConfig
   // Configs saved without the optional defeat page get an empty one so it can be calibrated.
-  if (draft.kind === 'hardExploration' && !draft.states.some((item) => item.state === 'defeat')) draft.states.push({ state: 'defeat', features: [], action: null, clickDelay: null, pressDuration: null })
+  if (draft.kind === 'hardExploration' && !draft.states.some((item) => item.state === 'defeat')) draft.states.push({ state: 'defeat', features: [], action: null, clickDelay: null, pressDuration: null, requireStable: false })
   draftConfig.value = draft
   activityName.value = config.name
   selectedCalibrationState.value = 'activityEntry'
@@ -625,6 +625,13 @@ function applyActionTimingOverride() {
   profile.clickDelay = overrideDelayMinimum.value == null || overrideDelayMaximum.value == null ? null : { minimumMs: overrideDelayMinimum.value, maximumMs: overrideDelayMaximum.value }
   profile.pressDuration = overridePressMinimum.value == null || overridePressMaximum.value == null ? null : { minimumMs: overridePressMinimum.value, maximumMs: overridePressMaximum.value }
   setStatus('success', `已更新${currentPageLabels.value[selectedCalibrationState.value]}的逐动作时序覆盖。`)
+}
+
+function setRequireStable(event: Event) {
+  const draft = ensureDraft(); const profile = draft?.states.find((item) => item.state === selectedCalibrationState.value)
+  if (!profile) return
+  profile.requireStable = (event.target as HTMLInputElement).checked
+  setStatus('success', `${currentPageLabels.value[selectedCalibrationState.value]}${profile.requireStable ? '将在画面稳定后才执行动作' : '不再等待画面稳定'}。`)
 }
 
 function applyPopupTimingOverride() {
@@ -1347,6 +1354,7 @@ onBeforeUnmount(() => {
             <label>动作按压上限<input v-model.number="overridePressMaximum" type="number" min="1" placeholder="继承全局" /></label>
           </div>
           <button class="button secondary" type="button" :disabled="!draftConfig || selectedCalibrationState === 'battling'" @click="applyActionTimingOverride">应用逐动作时序覆盖</button>
+          <label v-if="draftConfig && selectedCalibrationState !== 'battling'" class="stable-toggle"><input type="checkbox" :checked="draftConfig.states.find((item) => item.state === selectedCalibrationState)?.requireStable ?? false" @change="setRequireStable" />动作前等待画面稳定（连续两帧识别区域不变，最多 10 秒）</label>
           <label for="popup-name">已知弹窗（可选）</label>
           <input id="popup-name" v-model="popupName" type="text" />
           <label for="popup-scope">弹窗所属页面</label>
@@ -1386,7 +1394,7 @@ onBeforeUnmount(() => {
           <label v-if="draftConfig?.kind === 'hardExploration' && draftConfig.exploration" for="exploration-failure-limit">连续失败暂停上限（需校准失败结算）</label>
           <input v-if="draftConfig?.kind === 'hardExploration' && draftConfig.exploration" id="exploration-failure-limit" v-model.number="draftConfig.exploration.failureLimit" type="number" min="1" max="9" step="1" />
           <ul v-if="draftConfig" class="calibration-summary">
-            <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ profile.action ? '进攻区域已设置' : '缺少进攻区域' }} · {{ draftConfig.realmRaid?.attackRequirements.length || 0 }} / 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} 个固定目标区域（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征） · {{ draftConfig.exploration?.markers.length || 0 }} 个目标标志 · {{ draftConfig.exploration?.searchArea ? '搜索区域已设置' : '未设搜索区域' }} · {{ draftConfig.exploration?.chapterEnd?.action && draftConfig.exploration.chapterEnd.features.length ? '章节结束宝箱已设置' : '未设章节结束宝箱' }}</span><span v-else-if="profile.state === 'defeat' && draftConfig.kind === 'hardExploration'"> · 可选 · {{ profile.action ? '动作已设置' : '缺少动作' }}</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span></li>
+            <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ profile.action ? '进攻区域已设置' : '缺少进攻区域' }} · {{ draftConfig.realmRaid?.attackRequirements.length || 0 }} / 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} 个固定目标区域（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征） · {{ draftConfig.exploration?.markers.length || 0 }} 个目标标志 · {{ draftConfig.exploration?.searchArea ? '搜索区域已设置' : '未设搜索区域' }} · {{ draftConfig.exploration?.chapterEnd?.action && draftConfig.exploration.chapterEnd.features.length ? '章节结束宝箱已设置' : '未设章节结束宝箱' }}</span><span v-else-if="profile.state === 'defeat' && draftConfig.kind === 'hardExploration'"> · 可选 · {{ profile.action ? '动作已设置' : '缺少动作' }}</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span><span v-if="profile.requireStable"> · 等待稳定</span></li>
             <li v-for="page in draftConfig.navigation.pages" :key="page.id">导航页面“{{ page.name }}”：{{ page.features.length }} 个识别区域 <button class="button secondary" type="button" @click="removeNavigationPage(page.id)">删除</button></li>
             <li v-for="(edge, index) in draftConfig.navigation.edges" :key="`${pageRefKey(edge.from)}>${pageRefKey(edge.to)}`">跳转：{{ pageRefLabel(edge.from, draftConfig) }} → {{ pageRefLabel(edge.to, draftConfig) }} <button class="button secondary" type="button" @click="removeNavigationJump(index)">删除</button></li>
             <li v-for="popup in draftConfig.knownPopups" :key="popup.name">弹窗“{{ popup.name }}”：{{ popup.page ? pageRefLabel(popup.page, draftConfig) : '全局' }}</li>
@@ -1417,6 +1425,7 @@ onBeforeUnmount(() => {
             <div><dt>当前页面</dt><dd>{{ pageRefLabel(appState.activitySession.currentPage) }}</dd></div>
             <div><dt>页面跳转</dt><dd>{{ appState.activitySession.navigation ? `第 ${appState.activitySession.navigation.steps} 步 → ${pageRefLabel(appState.activitySession.navigation.expected)}` : '—' }}</dd></div>
             <div><dt>重试</dt><dd>{{ appState.activitySession.retryCount }} / 3</dd></div>
+            <div><dt>画面</dt><dd>{{ appState.activitySession.lastEvent?.kind === 'waitingForStableFrame' ? '等待稳定' : '—' }}</dd></div>
             <div><dt>暂停原因</dt><dd>{{ appState.activitySession.pauseReason?.message || '—' }}</dd></div>
           </dl>
           <div class="activity-actions">

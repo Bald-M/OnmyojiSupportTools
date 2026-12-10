@@ -56,7 +56,7 @@ const pageStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'ba
 const realmRaidStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'opponent', 'battleReady', 'battling', 'reward', 'defeat']
 const activityConfig: ActivityConfig = {
   version: 2, id: 'activity-1', name: '测试活动', kind: 'generic', frame: { width: 1280, height: 720, orientation: 'landscape' },
-  states: pageStates.map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
+  states: pageStates.map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null, requireStable: false })),
   knownPopups: [], matching: { threshold: 0.9, minimumMargin: 0.08 }, clickDelay: { minimumMs: 0, maximumMs: 0 }, pressDuration: { minimumMs: 1, maximumMs: 1 }, realmRaid: null, exploration: null,
   navigation: { pages: [], edges: [] },
 }
@@ -576,7 +576,7 @@ describe('desktop device workflow', () => {
   it('allows up to 200 hard exploration runs and calibrates the optional defeat page on a saved config', async () => {
     const explorationConfig: ActivityConfig = {
       ...activityConfig, id: 'exploration-1', kind: 'hardExploration',
-      states: (['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward'] as PageState[]).map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
+      states: (['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward'] as PageState[]).map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null, requireStable: false })),
       exploration: { chapterEntry: [], chapterRequirements: [], targets: [], pauseConditions: [], markers: [], searchArea: null, chapterEnd: null, failureLimit: 3 },
     }
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [explorationConfig] })

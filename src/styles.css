@@ -518,6 +518,7 @@ select:hover {
 
 .click-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
 .click-settings label { color: var(--muted-foreground); font-size: 11px; }
+.stable-toggle { display: flex; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: 12px; }
 .click-settings input { margin-top: 4px; width: 100%; }
 
 .tap-button {
