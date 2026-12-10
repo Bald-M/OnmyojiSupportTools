@@ -186,6 +186,10 @@ const TICKET_GAUGE_MAX_SOURCES: usize = 4;
 /// Smallest normalized distance between the full and one-below-full readings that still leaves
 /// room for screen noise between the two acceptance bands.
 const TICKET_GAUGE_MIN_REFERENCE_GAP: f32 = 0.02;
+/// A full reading must also sit this close to the calibrated cap in absolute terms. The cap text
+/// renders identically between frames, so a larger distance means a different count (for example
+/// 20/30 sharing the trailing digit) even when the 29/30 reference is far away.
+const TICKET_GAUGE_FULL_TOLERANCE: f32 = 0.015;
 
 /// Read-only ticket counter gate, calibrated per page because the counter moves between pages.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -878,20 +882,22 @@ pub fn evaluate_ticket_gauge(
     let one_below_distance = 1.0 - feature_score(&actual, one_below);
     let gap = 1.0 - feature_score(one_below, full);
     // A reading inside a quarter of the reference gap belongs to that reference; the two bands
-    // cannot overlap. Anything at least as far from full as the one-below reading is not full.
-    let (verdict, reason, matches_one_below_full) = if full_distance <= gap / 4.0 {
-        (TicketVerdict::Full, None, false)
-    } else if one_below_distance <= gap / 4.0 {
-        (TicketVerdict::NotFull, None, true)
-    } else if full_distance >= gap {
-        (TicketVerdict::NotFull, None, false)
-    } else {
-        (
-            TicketVerdict::Unknown,
-            Some(TicketUnknownReason::LowConfidence),
-            false,
-        )
-    };
+    // cannot overlap. Full additionally needs the absolute tolerance. Anything at least as far
+    // from full as the one-below reading is not full.
+    let (verdict, reason, matches_one_below_full) =
+        if full_distance <= (gap / 4.0).min(TICKET_GAUGE_FULL_TOLERANCE) {
+            (TicketVerdict::Full, None, false)
+        } else if one_below_distance <= gap / 4.0 {
+            (TicketVerdict::NotFull, None, true)
+        } else if full_distance >= gap {
+            (TicketVerdict::NotFull, None, false)
+        } else {
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::LowConfidence),
+                false,
+            )
+        };
     Ok(TicketGaugeEvaluation {
         verdict,
         reason,
@@ -1607,8 +1613,17 @@ mod tests {
         assert_eq!(full.source.as_deref(), Some("探索地图"));
         // Slight screen noise still reads as full.
         assert_eq!(
-            evaluate(&gauge_frame(MAP, ICON, [185, 185, 185]), &config),
+            evaluate(&gauge_frame(MAP, ICON, [197, 197, 197]), &config),
             (TicketVerdict::Full, None)
+        );
+        // Close to the cap relative to the 29/30 gap, but too far in absolute terms (a count
+        // sharing digits with 30/30, such as 20/30) is never full.
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, [185, 185, 185]), &config),
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::LowConfidence)
+            )
         );
 
         let one_below = evaluate_ticket_gauge(&gauge_frame(MAP, ICON, ONE_BELOW), &config).unwrap();

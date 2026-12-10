@@ -20,9 +20,9 @@ use tokio::{
 
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, RecognitionResult,
-    Rect as ActivityRect, SafeAction, TaskStatus, TicketGaugeEvaluation, VisualFeature,
-    confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge, extract_feature,
-    features_match, recognize, recognize_popup,
+    Rect as ActivityRect, SafeAction, TaskStatus, TicketGaugeEvaluation, TicketVerdict,
+    VisualFeature, confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge,
+    extract_feature, features_match, recognize, recognize_popup,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -427,6 +427,15 @@ pub struct TicketGaugeReading {
     pub frame_captured_at: u64,
     /// After this time the reading is stale evidence and must not drive a switch.
     pub expires_at: u64,
+    /// Full and not yet expired when this reading was returned.
+    pub switch_allowed: bool,
+}
+
+impl TicketGaugeReading {
+    /// The only condition under which a task may act on this reading.
+    pub fn allows_switch(&self, now_millis: u64) -> bool {
+        self.evaluation.verdict == TicketVerdict::Full && now_millis <= self.expires_at
+    }
 }
 
 impl RuntimeState {
@@ -1252,35 +1261,59 @@ impl DeviceManager {
     /// Judges the current frame's ticket counter. A definite verdict needs this frame and the
     /// previously read frame, captured within the confirmation window, to agree.
     pub async fn read_ticket_gauge(&self, config_id: &str) -> Result<TicketGaugeReading, AppError> {
-        let mut state = self.state.write().await;
-        let config = state
-            .config
-            .activity_configs
-            .iter()
-            .find(|item| item.id == config_id)
-            .cloned()
-            .ok_or_else(|| {
-                AppError::new(
-                    "ACTIVITY_CONFIG_NOT_FOUND",
-                    "活动配置不存在",
-                    "请选择或新建配置",
-                )
-            })?;
-        let (Some(bytes), Some(frame)) = (&state.last_frame_bytes, &state.last_frame) else {
-            return Err(AppError::new(
-                "FRAME_REQUIRED",
-                "读取挑战券前需要当前设备截图",
-                "请刷新截图",
-            ));
+        let (config, bytes, frame, generation, cached) = {
+            let state = self.state.read().await;
+            let config = state
+                .config
+                .activity_configs
+                .iter()
+                .find(|item| item.id == config_id)
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::new(
+                        "ACTIVITY_CONFIG_NOT_FOUND",
+                        "活动配置不存在",
+                        "请选择或新建配置",
+                    )
+                })?;
+            let (Some(bytes), Some(frame)) = (&state.last_frame_bytes, &state.last_frame) else {
+                return Err(AppError::new(
+                    "FRAME_REQUIRED",
+                    "读取挑战券前需要当前设备截图",
+                    "请刷新截图",
+                ));
+            };
+            let generation = state.frame_generation;
+            let cached = state
+                .ticket_gauge
+                .as_ref()
+                .filter(|observation| {
+                    observation.config_id == config_id && observation.frame_generation == generation
+                })
+                .map(|observation| observation.reading.clone());
+            (config, bytes.clone(), frame.clone(), generation, cached)
         };
-        let generation = state.frame_generation;
-        if let Some(observation) = &state.ticket_gauge
-            && observation.config_id == config_id
-            && observation.frame_generation == generation
-        {
-            return Ok(observation.reading.clone());
+        if let Some(mut reading) = cached {
+            reading.switch_allowed = reading.allows_switch(epoch_millis());
+            return Ok(reading);
         }
-        let raw = evaluate_ticket_gauge(bytes, &config)?;
+        // Decoding runs without holding the state lock; the result is dropped if the frame or
+        // configuration changed meanwhile.
+        let raw = evaluate_ticket_gauge(&bytes, &config)?;
+        let mut state = self.state.write().await;
+        if state.frame_generation != generation
+            || !state
+                .config
+                .activity_configs
+                .iter()
+                .any(|item| item.id == config_id)
+        {
+            return Err(AppError::new(
+                "FRAME_CHANGED",
+                "读取挑战券期间截图或配置已变化",
+                "请重新读取挑战券",
+            ));
+        }
         let now = self.activity_runtime.now();
         let previous = state
             .ticket_gauge
@@ -1290,12 +1323,14 @@ impl DeviceManager {
                     && now.duration_since(observation.observed_at) <= TICKET_CONFIRMATION_WINDOW
             })
             .map(|observation| &observation.raw);
-        let reading = TicketGaugeReading {
+        let mut reading = TicketGaugeReading {
             evaluation: confirm_ticket_gauge(previous, raw.clone()),
             device_serial: frame.device_serial.clone(),
             frame_captured_at: frame.captured_at,
             expires_at: frame.captured_at.saturating_add(TICKET_EVIDENCE_TTL_MS),
+            switch_allowed: false,
         };
+        reading.switch_allowed = reading.allows_switch(epoch_millis());
         state.ticket_gauge = Some(TicketGaugeObservation {
             config_id: config_id.to_owned(),
             frame_generation: generation,
@@ -1833,6 +1868,7 @@ impl DeviceManager {
                 let mut state = self.state.write().await;
                 state.last_frame = None;
                 state.last_frame_bytes = None;
+                state.ticket_gauge = None;
             }
 
             let state = self.state.clone();
@@ -1856,6 +1892,7 @@ impl DeviceManager {
                     };
                     guard.last_frame = Some(summary.clone());
                     guard.last_frame_bytes = None;
+                    guard.ticket_gauge = None;
                     drop(guard);
                     frame(summary);
                 })
@@ -1891,6 +1928,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         state.last_frame = None;
         state.last_frame_bytes = None;
+        state.ticket_gauge = None;
         drop(state);
         Ok(self.snapshot().await)
     }
@@ -3876,7 +3914,11 @@ mod tests {
             (TicketVerdict::Unknown, Some(TicketUnknownReason::Unstable))
         );
         manager.capture_screen().await.unwrap();
-        assert_eq!(verdict(&read().await.unwrap()), (TicketVerdict::Full, None));
+        let full = read().await.unwrap();
+        assert_eq!(verdict(&full), (TicketVerdict::Full, None));
+        assert!(full.switch_allowed);
+        assert!(!full.allows_switch(full.expires_at + 1));
+        assert!(!first.switch_allowed);
 
         // A previous frame older than the confirmation window does not confirm.
         runtime.advance(Duration::from_secs(6));

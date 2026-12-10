@@ -749,11 +749,12 @@ describe('desktop device workflow', () => {
 
   it('reads the ticket gauge on a second frame and marks stale evidence', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'Date'] })
+    try {
     vi.setSystemTime(1_000_000)
     const reading = { source: '探索地图', matchesOneBelowFull: false, fullDistance: 0.01, oneBelowDistance: 0.3, referenceGap: 0.3, deviceSerial: '127.0.0.1:16384', frameCapturedAt: 1_000_000, expiresAt: 1_010_000 }
     device.readTicketGauge
-      .mockResolvedValueOnce({ ...reading, verdict: 'unknown', reason: 'awaitingConfirmation' })
-      .mockResolvedValueOnce({ ...reading, verdict: 'full', reason: null })
+      .mockResolvedValueOnce({ ...reading, verdict: 'unknown', reason: 'awaitingConfirmation', switchAllowed: false })
+      .mockResolvedValueOnce({ ...reading, verdict: 'full', reason: null, switchAllowed: true })
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
     const wrapper = mount(App)
     await flushPromises()
@@ -775,6 +776,8 @@ describe('desktop device workflow', () => {
     expect(panel.text()).toContain('已过期，请重新读取')
     expect(panel.text()).toContain('可切换到结界突破否')
     expect(device.tapScreen).not.toHaveBeenCalled()
-    vi.useRealTimers()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

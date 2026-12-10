@@ -87,6 +87,7 @@ export interface TicketGaugeReading {
   deviceSerial: string
   frameCapturedAt: number
   expiresAt: number
+  switchAllowed: boolean
 }
 export type SafeAction =
   | { kind: 'page'; value: PageState }

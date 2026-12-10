@@ -137,6 +137,7 @@ const ticketReadingExpired = computed(() => {
   const reading = ticketReading.value
   return !reading || nowMs.value > reading.expiresAt || reading.deviceSerial !== appState.value.activeDeviceSerial
 })
+const ticketSwitchAllowed = computed(() => Boolean(ticketReading.value?.switchAllowed) && !ticketReadingExpired.value)
 const pageLabels: Record<PageState, string> = {
   activityEntry: '庭院探索入口',
   stageEntry: '探索地图结界突破入口',
@@ -501,6 +502,7 @@ function saveCalibration() {
   void runOperation('activity', () => saveActivityConfig(draft), (configs) => {
     appState.value = { ...appState.value, activityConfigs: configs }
     selectedConfigId.value = draft.id
+    ticketReading.value = null
     setStatus('success', '活动配置已保存；原始截图与裁剪图未持久化。')
   })
 }
@@ -530,6 +532,7 @@ function deleteCalibration() {
     selectedConfigId.value = ''
     draftConfig.value = null
     recognitionPreview.value = null
+    ticketReading.value = null
     setStatus('success', '活动配置已删除。')
   })
 }
@@ -1327,7 +1330,7 @@ onBeforeUnmount(() => {
             <div><dt>判定</dt><dd>{{ ticketVerdictText }}</dd></div>
             <div><dt>来源页面</dt><dd>{{ ticketReading.source || '—' }}</dd></div>
             <div><dt>证据</dt><dd>{{ ticketReadingExpired ? '已过期，请重新读取' : `有效至 ${new Date(ticketReading.expiresAt).toLocaleTimeString()}` }}</dd></div>
-            <div><dt>可切换到结界突破</dt><dd>{{ ticketReading.verdict === 'full' && !ticketReadingExpired ? '是' : '否' }}</dd></div>
+            <div><dt>可切换到结界突破</dt><dd>{{ ticketSwitchAllowed ? '是' : '否' }}</dd></div>
             <div v-if="ticketReading.fullDistance != null"><dt>距满额 / 距 29 / 参考间距</dt><dd>{{ (ticketReading.fullDistance * 100).toFixed(1) }}% / {{ (ticketReading.oneBelowDistance! * 100).toFixed(1) }}% / {{ (ticketReading.referenceGap! * 100).toFixed(1) }}%</dd></div>
           </dl>
         </div>
