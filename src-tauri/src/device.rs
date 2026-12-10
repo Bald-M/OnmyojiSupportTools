@@ -33,6 +33,7 @@ use crate::preview::{
     PreviewSink, PreviewSinks, ScrcpyPreviewBackend, validate_scrcpy_server,
 };
 use crate::process::background_command;
+use crate::timeline::{ActivityTimeline, TimelineStep};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const ADB_TIMEOUT: Duration = Duration::from_secs(8);
@@ -392,6 +393,7 @@ struct RuntimeState {
     activity_deadline: Option<tokio::time::Instant>,
     handled_popups: u8,
     device_discovery_warnings: Vec<String>,
+    activity_timeline: ActivityTimeline,
 }
 
 impl RuntimeState {
@@ -403,9 +405,21 @@ impl RuntimeState {
             self.activity_session.status,
             TaskStatus::Idle | TaskStatus::Completed | TaskStatus::Failed
         ) {
-            self.activity_session.pause(reason);
+            self.pause_activity_session(reason);
             self.activity_deadline = None;
         }
+    }
+
+    fn record_retry(&mut self, code: &'static str) {
+        self.activity_timeline
+            .push(&self.activity_session, TimelineStep::Retry)
+            .code = Some(code);
+    }
+
+    fn pause_activity_session(&mut self, reason: &str) {
+        self.activity_session.pause(reason);
+        self.activity_timeline
+            .paused(&self.activity_session, reason);
     }
 }
 
@@ -442,6 +456,16 @@ impl DeviceManager {
         );
         manager.scrcpy_server_path = scrcpy_server_path;
         manager
+    }
+
+    /// Directory where the activity timeline is written on pause or failure.
+    pub fn with_timeline_directory(self, directory: Option<PathBuf>) -> Self {
+        self.state
+            .try_write()
+            .expect("new manager state is unshared")
+            .activity_timeline
+            .set_directory(directory);
+        self
     }
 
     #[cfg(test)]
@@ -1128,7 +1152,7 @@ impl DeviceManager {
             .retain(|item| item.id != config.id);
         state.config.activity_configs.push(config);
         if changed_active {
-            state.activity_session.pause("正在使用的活动配置已修改");
+            state.pause_activity_session("正在使用的活动配置已修改");
             state.click_generation = state.click_generation.wrapping_add(1);
         }
         self.save_config(&state.config)?;
@@ -1140,7 +1164,7 @@ impl DeviceManager {
         if state.activity_session.config_id == id
             && state.activity_session.status != TaskStatus::Idle
         {
-            state.activity_session.pause("正在使用的活动配置已删除");
+            state.pause_activity_session("正在使用的活动配置已删除");
             state.click_generation = state.click_generation.wrapping_add(1);
         }
         state.config.activity_configs.retain(|item| item.id != id);
@@ -1215,6 +1239,7 @@ impl DeviceManager {
             ));
         }
         state.activity_session = ActivitySession::start(config_id, target_runs)?;
+        state.activity_timeline.clear();
         state.config.click_settings.delay_minimum_ms = config.click_delay.minimum_ms;
         state.config.click_settings.delay_maximum_ms = config.click_delay.maximum_ms;
         state.config.click_settings.press_minimum_ms = config.press_duration.minimum_ms;
@@ -1227,7 +1252,7 @@ impl DeviceManager {
     pub async fn pause_activity(&self, reason: &str) -> ActivitySession {
         self.cancel_pending_click().await;
         let mut state = self.state.write().await;
-        state.activity_session.pause(reason);
+        state.pause_activity_session(reason);
         state.activity_deadline = None;
         state.activity_session.clone()
     }
@@ -1309,6 +1334,20 @@ impl DeviceManager {
     }
 
     pub async fn advance_activity(&self) -> Result<ActivitySession, AppError> {
+        let result = self.advance_activity_step().await;
+        if let Err(error) = &result
+            && error.code != "ACTIVITY_NOT_RUNNING"
+        {
+            let mut state = self.state.write().await;
+            let state = &mut *state;
+            state
+                .activity_timeline
+                .failed(&state.activity_session, error.code);
+        }
+        result
+    }
+
+    async fn advance_activity_step(&self) -> Result<ActivitySession, AppError> {
         let (config_id, status) = {
             let state = self.state.read().await;
             (
@@ -1340,10 +1379,9 @@ impl DeviceManager {
             Err(error) => {
                 let mut state = self.state.write().await;
                 state.activity_session.retry_count += 1;
+                state.record_retry(error.code);
                 if state.activity_session.retry_count >= 3 {
-                    state
-                        .activity_session
-                        .pause(format!("截图连续失败：{}", error.message));
+                    state.pause_activity_session(&format!("截图连续失败：{}", error.message));
                 }
                 let retry = state.activity_session.retry_count;
                 drop(state);
@@ -1374,6 +1412,10 @@ impl DeviceManager {
             let (allowed, close) = {
                 let mut state = self.state.write().await;
                 state.handled_popups += 1;
+                let runtime = &mut *state;
+                runtime
+                    .activity_timeline
+                    .push(&runtime.activity_session, TimelineStep::Popup);
                 (state.handled_popups <= 3, popup.close_action)
             };
             if !allowed {
@@ -1425,6 +1467,15 @@ impl DeviceManager {
             }
         }
         let recognition = recognize(&bytes, &config)?;
+        {
+            let mut state = self.state.write().await;
+            let state = &mut *state;
+            state.activity_timeline.recognized(
+                &state.activity_session,
+                recognition.matched_state,
+                &recognition.scores,
+            );
+        }
         let Some(page) = recognition.matched_state else {
             return Ok(self
                 .pause_activity(
@@ -1533,7 +1584,7 @@ impl DeviceManager {
             let mut state = self.state.write().await;
             if state.activity_session.current_state != Some(page) {
                 if let Err(error) = state.activity_session.observe_for(config.kind, page) {
-                    state.activity_session.pause(error.message);
+                    state.pause_activity_session(&error.message);
                 }
                 if config.kind == ActivityKind::RealmRaid
                     && page == crate::activity::PageState::Defeat
@@ -1544,9 +1595,7 @@ impl DeviceManager {
                             .expect("validated realm raid config")
                             .failure_limit
                 {
-                    state
-                        .activity_session
-                        .pause("连续失败达到安全上限，请检查阵容或对手");
+                    state.pause_activity_session("连续失败达到安全上限，请检查阵容或对手");
                 }
                 state.handled_popups = 0;
                 state.activity_deadline = Some(
@@ -1602,10 +1651,9 @@ impl DeviceManager {
             {
                 let mut state = self.state.write().await;
                 state.activity_session.retry_count += 1;
+                state.record_retry(error.code);
                 if state.activity_session.retry_count >= 3 {
-                    state
-                        .activity_session
-                        .pause(format!("安全动作连续失败：{}", error.message));
+                    state.pause_activity_session(&format!("安全动作连续失败：{}", error.message));
                 }
                 let retry = state.activity_session.retry_count;
                 drop(state);
@@ -1623,6 +1671,11 @@ impl DeviceManager {
             state.activity_session.retry_count = 0;
             state.activity_session.record_click(click);
             state.activity_session.last_safe_action = Some(action_key.clone());
+            let runtime = &mut *state;
+            runtime
+                .activity_timeline
+                .push(&runtime.activity_session, TimelineStep::Action)
+                .action = Some(action_key.clone());
             if config.kind == ActivityKind::RealmRaid {
                 if action_key == SafeAction::RealmRaidRefresh {
                     state.activity_session.attempted_opponents.clear();
@@ -2504,6 +2557,7 @@ mod tests {
         SafeAction, StateProfile, TaskStatus, TimingRange, extract_feature,
     };
     use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
+    use crate::timeline::TimelineStep;
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
@@ -5244,5 +5298,179 @@ mod tests {
                 .count(),
             2 + 4 * 9 + 2 + 4
         );
+    }
+
+    fn read_timeline(directory: &Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(directory.join(crate::timeline::TIMELINE_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn timeline_steps(snapshot: &serde_json::Value) -> Vec<String> {
+        snapshot["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["step"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn activity_timeline_is_saved_on_pause_without_private_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let log_dir = directory.path().join("log");
+        std::fs::create_dir(&log_dir).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let private = "emulator-5554 192.168.1.9 C:\\Users\\private";
+        let mut results = vec![
+            Ok(success(
+                "Android Debug Bridge version 1.0.41\nVersion 35.0.2",
+            )),
+            Ok(success(
+                "List of devices attached\nemulator-5554 device model:MuMu_12\n",
+            )),
+            Ok(success_bytes(&pages[0].1)),
+            Ok(success("")),
+        ];
+        for _ in 0..3 {
+            results.push(Err(AppError::new("CAPTURE_FAILED", private, "重试")));
+        }
+        let runner = Arc::new(FakeRunner::with_results(results));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner,
+            Arc::new(FakeActivityRuntime::new(3)),
+        )
+        .with_timeline_directory(Some(log_dir.clone()));
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(activity_config(&pages))
+            .await
+            .unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+
+        manager.advance_activity().await.unwrap();
+        assert!(!log_dir.join(crate::timeline::TIMELINE_FILE).exists());
+        for _ in 0..3 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(
+            manager.state.read().await.activity_session.status,
+            TaskStatus::Paused
+        );
+
+        let snapshot = read_timeline(&log_dir);
+        assert_eq!(snapshot["step"], "paused");
+        assert_eq!(
+            timeline_steps(&snapshot),
+            ["recognized", "action", "retry", "retry", "retry", "paused"]
+        );
+        let entries = snapshot["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["recognizedState"], "activityEntry");
+        assert!(entries[0]["scores"][0]["score"].is_number());
+        assert_eq!(entries[1]["action"]["kind"], "page");
+        assert_eq!(entries[4]["code"], "CAPTURE_FAILED");
+        assert_eq!(entries[4]["retryCount"], 3);
+        assert_eq!(entries[5]["reason"], "截图连续失败");
+        let text = std::fs::read_to_string(log_dir.join(crate::timeline::TIMELINE_FILE)).unwrap();
+        for secret in ["emulator-5554", "192.168.1.9", "private", "config.json"] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+
+        manager.start_activity("config".into(), 1).await.unwrap();
+        assert!(
+            manager
+                .state
+                .read()
+                .await
+                .activity_timeline
+                .entries()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_failure_saves_timeline_and_write_errors_do_not_block_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let wrong_size = {
+            let image = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(32, 16, Rgb([1, 2, 3])));
+            let mut bytes = Cursor::new(Vec::new());
+            image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        let blocked = directory.path().join("blocked");
+        std::fs::write(&blocked, "x").unwrap();
+        let log_dir = directory.path().join("log");
+        std::fs::create_dir(&log_dir).unwrap();
+
+        for (name, timeline_dir) in [("ok", log_dir.clone()), ("blocked", blocked.join("log"))] {
+            let runner = Arc::new(FakeRunner::with_results(vec![
+                Ok(success(
+                    "Android Debug Bridge version 1.0.41\nVersion 35.0.2",
+                )),
+                Ok(success(
+                    "List of devices attached\nemulator-5554 device model:MuMu_12\n",
+                )),
+                Ok(success_bytes(&wrong_size)),
+            ]));
+            let manager = DeviceManager::with_runner_and_activity_runtime(
+                directory.path().join(format!("{name}.json")),
+                runner,
+                Arc::new(FakeActivityRuntime::new(5)),
+            )
+            .with_timeline_directory(Some(timeline_dir));
+            manager.set_adb_path(adb_path.clone()).await.unwrap();
+            manager
+                .save_activity_config(activity_config(&pages))
+                .await
+                .unwrap();
+            manager.start_activity("config".into(), 1).await.unwrap();
+
+            let error = manager.advance_activity().await.unwrap_err();
+            assert_ne!(error.code, "ACTIVITY_NOT_RUNNING");
+            assert_eq!(
+                manager.pause_activity("用户暂停").await.status,
+                TaskStatus::Paused
+            );
+            let steps: Vec<_> = manager
+                .state
+                .read()
+                .await
+                .activity_timeline
+                .entries()
+                .iter()
+                .map(|entry| entry.step)
+                .collect();
+            assert_eq!(steps, [TimelineStep::Failed, TimelineStep::Paused]);
+            assert_eq!(
+                manager.advance_activity().await.unwrap_err().code,
+                "ACTIVITY_NOT_RUNNING"
+            );
+        }
+
+        let snapshot = read_timeline(&log_dir);
+        assert_eq!(timeline_steps(&snapshot), ["failed", "paused"]);
+        assert!(snapshot["entries"][0]["code"].is_string());
+        assert_eq!(snapshot["entries"][1]["reason"], "用户暂停");
+        assert!(!blocked.join("log").exists());
     }
 }
