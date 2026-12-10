@@ -111,6 +111,9 @@ export interface AppState {
   deviceDiscoveryWarnings: string[]
 }
 
+/** Test-only preview fault from the `ONMYOJI_PREVIEW_FAULT` environment variable. */
+export type PreviewFault = 'no-webcodecs' | 'decode-error'
+
 export interface AppError {
   code: string
   message: string

@@ -7,6 +7,7 @@ import type { ActivityConfig, AppState, FrameSummary, PageState } from './types/
 
 const device = vi.hoisted(() => ({
   getAppAppState: vi.fn(),
+  getPreviewFault: vi.fn(),
   setAdbPath: vi.fn(),
   refreshDevices: vi.fn(),
   connectDevice: vi.fn(),
@@ -63,6 +64,7 @@ describe('desktop device workflow', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     device.getAppAppState.mockResolvedValue(readyState)
+    device.getPreviewFault.mockResolvedValue(null)
     device.diagnosticsStatus.mockResolvedValue(true)
     device.captureScreen.mockResolvedValue(new Uint8Array([137, 80, 78, 71]))
     device.tapScreen.mockResolvedValue({
@@ -441,6 +443,35 @@ describe('desktop device workflow', () => {
     expect(wrapper.get('[data-testid="capture-button"]').attributes('disabled')).toBeUndefined()
     expect(wrapper.get('.status-bar').text()).toContain('刷新截图')
     expect(wrapper.get('.status-bar').text()).toContain('连续 8 秒没有数据')
+  })
+
+  it('stops preview and falls back to static capture when the no-webcodecs fault is injected', async () => {
+    vi.stubGlobal('VideoDecoder', class { close() {} })
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D)
+    device.getPreviewFault.mockResolvedValue('no-webcodecs')
+    let pushChunk: (chunk: Uint8Array) => void = () => {}
+    device.startPreview.mockImplementationOnce((onChunk: (chunk: Uint8Array) => void) => {
+      pushChunk = onChunk
+      return Promise.resolve({ ...readyState, previewDeviceSerial: readyState.activeDeviceSerial })
+    })
+    try {
+      const wrapper = mount(App)
+      await flushPromises()
+      await wrapper.get('[data-testid="preview-button"]').trigger('click')
+      await flushPromises()
+
+      pushChunk(new Uint8Array([0, 0, 0, 1, 0x65, 0x80, 1]))
+      await flushPromises()
+
+      expect(device.reportPreviewError).toHaveBeenCalledOnce()
+      expect(device.stopPreview).toHaveBeenCalledOnce()
+      expect(wrapper.get('[data-testid="capture-button"]').attributes('disabled')).toBeUndefined()
+      expect(wrapper.get('.status-bar').text()).toContain('不支持 H.264 WebCodecs 解码')
+      expect(wrapper.get('.status-bar').text()).toContain('刷新截图')
+    } finally {
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+    }
   })
 
   it('uses each preview session size as the coordinate surface and clears coordinates when it changes', async () => {

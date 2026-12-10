@@ -97,3 +97,33 @@ it('reports the average rate of frames actually drawn to the canvas', () => {
   expect(onRate).toHaveBeenCalledWith(2, 3)
   decoder.close()
 })
+
+it('treats WebCodecs as unavailable when the no-webcodecs preview fault is injected', () => {
+  vi.stubGlobal('VideoDecoder', class {})
+  const canvas = { getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement
+
+  expect(() => new H264CanvasDecoder(canvas, vi.fn(), undefined, 'no-webcodecs'))
+    .toThrow('当前 WebView2 不支持 H.264 WebCodecs 解码')
+})
+
+it('reports a decode failure instead of decoding when the decode-error preview fault is injected', () => {
+  const decode = vi.fn()
+  vi.stubGlobal('VideoDecoder', class {
+    state = 'configured'
+    decodeQueueSize = 0
+    configure() {}
+    decode = decode
+    close() { this.state = 'closed' }
+  })
+  vi.stubGlobal('EncodedVideoChunk', class {})
+  const canvas = { getContext: () => ({ drawImage: vi.fn() }) } as unknown as HTMLCanvasElement
+  const onError = vi.fn()
+  const decoder = new H264CanvasDecoder(canvas, onError, undefined, 'decode-error')
+
+  decoder.push(new Uint8Array([0, 0, 0, 1, 0x67, 0x64, 0, 0x1f, 0, 0, 0, 1, 0x68, 1, 0, 0, 0, 1, 0x65, 0x80, 1]))
+
+  expect(decode).not.toHaveBeenCalled()
+  expect(onError).toHaveBeenCalledTimes(1)
+  expect(onError.mock.calls[0]?.[0]).toBeInstanceOf(Error)
+  decoder.close()
+})

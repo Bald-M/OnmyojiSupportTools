@@ -1,3 +1,5 @@
+import type { PreviewFault } from '@/types/device'
+
 export interface H264AccessUnit {
   data: Uint8Array
   type: EncodedVideoChunkType
@@ -131,6 +133,8 @@ export class AnnexBAccessUnitParser {
 }
 
 export class H264CanvasDecoder {
+  private readonly onError: (error: Error) => void
+  private readonly fault: PreviewFault | null
   private readonly parser = new AnnexBAccessUnitParser()
   private readonly decoder: VideoDecoder
   private configuredCodec: string | null = null
@@ -144,9 +148,12 @@ export class H264CanvasDecoder {
     canvas: HTMLCanvasElement,
     onError: (error: Error) => void,
     onFrameRate?: (averageFps: number, frameCount: number) => void,
+    fault: PreviewFault | null = null,
   ) {
+    this.onError = onError
+    this.fault = fault
     const context = canvas.getContext('2d')
-    if (!context || typeof VideoDecoder === 'undefined') {
+    if (!context || typeof VideoDecoder === 'undefined' || fault === 'no-webcodecs') {
       throw new Error('当前 WebView2 不支持 H.264 WebCodecs 解码')
     }
     this.decoder = new VideoDecoder({
@@ -189,6 +196,10 @@ export class H264CanvasDecoder {
         this.waitingForKeyFrame = true
       }
       if (this.waitingForKeyFrame && unit.type !== 'key') continue
+      if (this.fault === 'decode-error') {
+        this.onError(new Error('已按 ONMYOJI_PREVIEW_FAULT 模拟 H.264 解码失败'))
+        return
+      }
       this.waitingForKeyFrame = false
       this.decoder.decode(new EncodedVideoChunk({
         type: unit.type,
