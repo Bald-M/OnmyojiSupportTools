@@ -20,8 +20,8 @@ use tokio::{
 
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, RecognitionResult, Rect as ActivityRect,
-    SafeAction, TaskStatus, VisualFeature, extract_feature, features_match, recognize,
-    recognize_popup,
+    SafeAction, TaskStatus, VisualFeature, ensure_frame_matches, extract_feature, features_match,
+    recognize, recognize_popup,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -391,6 +391,10 @@ struct RuntimeState {
     activity_session: ActivitySession,
     activity_deadline: Option<tokio::time::Instant>,
     handled_popups: u8,
+    /// Consecutive failed or invalid captures in the activity session. Unlike the
+    /// shared `retry_count`, any valid capture resets it, so isolated black frames
+    /// during in-game transitions never add up to a pause.
+    capture_failures: u8,
     device_discovery_warnings: Vec<String>,
 }
 
@@ -971,6 +975,7 @@ impl DeviceManager {
         )?;
         let (width, height) =
             diagnostics::sync_step("png_validation", || validate_png(&output.stdout))?;
+        diagnostics::sync_step("frame_content", || ensure_visible_frame(&output.stdout))?;
 
         let mut state = self.state.write().await;
         if state.active_device_serial.as_deref() != Some(&serial) {
@@ -1221,6 +1226,7 @@ impl DeviceManager {
         state.config.click_settings.press_maximum_ms = config.press_duration.maximum_ms;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         state.handled_popups = 0;
+        state.capture_failures = 0;
         Ok(state.activity_session.clone())
     }
 
@@ -1304,6 +1310,7 @@ impl DeviceManager {
             ));
         }
         state.activity_session = resumed;
+        state.capture_failures = 0;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         Ok(state.activity_session.clone())
     }
@@ -1335,29 +1342,6 @@ impl DeviceManager {
         {
             return Ok(self.pause_activity("等待页面状态转换超时").await);
         }
-        let bytes = match self.capture_screen().await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let mut state = self.state.write().await;
-                state.activity_session.retry_count += 1;
-                if state.activity_session.retry_count >= 3 {
-                    state
-                        .activity_session
-                        .pause(format!("截图连续失败：{}", error.message));
-                }
-                let retry = state.activity_session.retry_count;
-                drop(state);
-                if retry < 3 {
-                    let mut rng = StdRng::seed_from_u64(self.activity_runtime.random_seed());
-                    let jitter = rng.random_range(0..=250);
-                    self.activity_runtime
-                        .sleep(Duration::from_millis((1u64 << (retry - 1)) * 1000 + jitter))
-                        .await;
-                }
-                let state = self.state.read().await;
-                return Ok(state.activity_session.clone());
-            }
-        };
         let config = {
             let state = self.state.read().await;
             state
@@ -1369,6 +1353,41 @@ impl DeviceManager {
                 .ok_or_else(|| {
                     AppError::new("ACTIVITY_CONFIG_NOT_FOUND", "活动配置不存在", "任务已暂停")
                 })?
+        };
+        // Black or mismatched frames are invalid captures: they share the bounded
+        // retry and never reach popup checks, recognition or input.
+        let captured = self.capture_screen().await.and_then(|bytes| {
+            let (width, height) = validate_png(&bytes)?;
+            ensure_frame_matches(width, height, config.frame)?;
+            Ok(bytes)
+        });
+        let bytes = match captured {
+            Ok(bytes) => {
+                self.state.write().await.capture_failures = 0;
+                bytes
+            }
+            Err(error) => {
+                let mut state = self.state.write().await;
+                state.activity_session.retry_count =
+                    state.activity_session.retry_count.saturating_add(1);
+                state.capture_failures += 1;
+                if state.capture_failures >= 3 {
+                    state
+                        .activity_session
+                        .pause(format!("截图连续失败：{}", error.message));
+                }
+                let retry = state.capture_failures;
+                drop(state);
+                if retry < 3 {
+                    let mut rng = StdRng::seed_from_u64(self.activity_runtime.random_seed());
+                    let jitter = rng.random_range(0..=250);
+                    self.activity_runtime
+                        .sleep(Duration::from_millis((1u64 << (retry - 1)) * 1000 + jitter))
+                        .await;
+                }
+                let state = self.state.read().await;
+                return Ok(state.activity_session.clone());
+            }
         };
         if let Some(popup) = recognize_popup(&bytes, &config)? {
             let (allowed, close) = {
@@ -2180,6 +2199,42 @@ fn validate_png(bytes: &[u8]) -> Result<(u32, u32), AppError> {
     Ok((width, height))
 }
 
+/// A frame is near-black when fewer than one pixel in a thousand has any channel
+/// above this level. Dark scenes keep lit UI text, icons and tinted backgrounds.
+const BLACK_FRAME_CHANNEL_MAX: u8 = 16;
+
+fn ensure_visible_frame(bytes: &[u8]) -> Result<(), AppError> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|_| {
+            AppError::new(
+                "INVALID_FRAME",
+                "ADB 返回的截图无法解码",
+                "请确认模拟器已启动并解锁，然后重试截图",
+            )
+        })?
+        .into_rgb8();
+    let total = u64::from(image.width()) * u64::from(image.height());
+    let required = total.div_ceil(1000) as usize;
+    let lit = image
+        .pixels()
+        .filter(|pixel| {
+            pixel
+                .0
+                .iter()
+                .any(|&channel| channel > BLACK_FRAME_CHANNEL_MAX)
+        })
+        .take(required)
+        .count();
+    if lit < required {
+        return Err(AppError::new(
+            "FRAME_BLACK",
+            "截图画面全黑",
+            "请确认模拟器已完成启动、游戏在前台且未最小化，然后重试截图",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_adb_version(output: &str) -> Option<String> {
     output
         .lines()
@@ -2471,14 +2526,14 @@ mod tests {
         AdbSource, AppError, BundledAdbDistribution, BundledAdbFile, CommandOutput, CommandRunner,
         ConnectEndpoint, DeviceManager, DeviceStatus, DeviceSummary, DiscoveredMuMuInstance,
         LocalEmulatorDiscovery, MuMuDiscovery, Point, enrich_devices,
-        ensure_bundled_server_port_available, ensure_success, parse_devices, parse_endpoint,
-        query_adb_server_identity, select_initial_adb, strings, validate_bundled_adb_files,
-        validate_png,
+        ensure_bundled_server_port_available, ensure_success, ensure_visible_frame, parse_devices,
+        parse_endpoint, query_adb_server_identity, select_initial_adb, strings,
+        validate_bundled_adb_files, validate_png,
     };
     use crate::activity::{
-        ActivityConfig, ActivityKind, FeatureAction, FrameSpec, KnownPopup, Orientation, PageState,
-        RealmRaidConfig, RealmRaidOpponent, RealmRaidPauseCondition, Rect, SafeAction,
-        StateProfile, TaskStatus, TimingRange, extract_feature,
+        ActivityConfig, ActivityKind, ActivitySession, FeatureAction, FrameSpec, KnownPopup,
+        Orientation, PageState, RealmRaidConfig, RealmRaidOpponent, RealmRaidPauseCondition, Rect,
+        SafeAction, StateProfile, TaskStatus, TimingRange, extract_feature,
     };
     use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
 
@@ -2702,10 +2757,28 @@ mod tests {
     }
 
     fn solid_png(color: [u8; 3]) -> Vec<u8> {
-        let image = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 16, Rgb(color)));
+        sized_png(16, 16, color)
+    }
+
+    fn sized_png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+        encode_png(ImageBuffer::from_pixel(width, height, Rgb(color)))
+    }
+
+    fn encode_png(buffer: ImageBuffer<Rgb<u8>, Vec<u8>>) -> Vec<u8> {
         let mut bytes = Cursor::new(Vec::new());
-        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        DynamicImage::ImageRgb8(buffer)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
         bytes.into_inner()
+    }
+
+    /// A 1280×720 night scene: almost all near-black, with `lit` bright pixels of UI text.
+    fn dark_scene_png(lit: u32) -> Vec<u8> {
+        let mut buffer = ImageBuffer::from_pixel(1280, 720, Rgb([6, 6, 8]));
+        for index in 0..lit {
+            buffer.put_pixel(index % 1280, index / 1280, Rgb([230, 220, 180]));
+        }
+        encode_png(buffer)
     }
 
     fn activity_config(pages: &[(PageState, Vec<u8>)]) -> ActivityConfig {
@@ -3655,10 +3728,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
-        let screenshot = [
-            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
-            0, 5, 0, 0, 0, 2, 208,
-        ];
+        let screenshot = sized_png(1280, 720, [60, 60, 60]);
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success("List of devices attached\nemulator-5554 device model:LDPlayer_9\n"),
@@ -3817,10 +3887,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
-        let screenshot = [
-            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
-            0, 0, 2, 0, 0, 0, 1, 0,
-        ];
+        let screenshot = sized_png(2, 1, [60, 60, 60]);
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success(
@@ -4661,12 +4728,7 @@ mod tests {
             .start_activity("config".into(), 1)
             .await
             .unwrap();
-        retry_manager
-            .state
-            .write()
-            .await
-            .activity_session
-            .retry_count = 2;
+        retry_manager.state.write().await.capture_failures = 2;
         assert_eq!(
             retry_manager.advance_activity().await.unwrap().status,
             TaskStatus::Paused
@@ -4903,6 +4965,225 @@ mod tests {
                 .filter(|args| args.iter().any(|arg| arg == "swipe"))
                 .count(),
             0
+        );
+    }
+
+    #[test]
+    fn black_frame_threshold_rejects_blank_screens_but_keeps_dark_scenes() {
+        assert_eq!(
+            ensure_visible_frame(&sized_png(1280, 720, [0, 0, 0]))
+                .unwrap_err()
+                .code,
+            "FRAME_BLACK"
+        );
+        // Renderer noise just above zero is still blank.
+        assert_eq!(
+            ensure_visible_frame(&sized_png(1280, 720, [16, 16, 16]))
+                .unwrap_err()
+                .code,
+            "FRAME_BLACK"
+        );
+        // 921 lit pixels is just under 1 in 1000 of 921600.
+        assert_eq!(
+            ensure_visible_frame(&dark_scene_png(921)).unwrap_err().code,
+            "FRAME_BLACK"
+        );
+        ensure_visible_frame(&dark_scene_png(922)).unwrap();
+        // A uniformly dark but tinted night background is a real frame.
+        ensure_visible_frame(&sized_png(1280, 720, [10, 14, 28])).unwrap();
+        ensure_visible_frame(&sized_png(1280, 720, [17, 17, 17])).unwrap();
+        assert_eq!(
+            ensure_visible_frame(&sized_png(16, 16, [0, 0, 0])[..60])
+                .unwrap_err()
+                .code,
+            "INVALID_FRAME"
+        );
+    }
+
+    #[tokio::test]
+    async fn black_capture_is_rejected_without_replacing_the_last_valid_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let valid = sized_png(16, 16, [240, 10, 10]);
+        let black = sized_png(16, 16, [0, 0, 0]);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&black),
+            success_bytes(&valid),
+            success_bytes(&black),
+        ]));
+        let manager = DeviceManager::with_runner(directory.path().join("config.json"), runner);
+        manager.set_adb_path(adb_path).await.unwrap();
+        let region = Rect {
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+        };
+
+        let error = manager.capture_screen().await.unwrap_err();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            ("FRAME_BLACK", "截图画面全黑")
+        );
+        assert!(manager.snapshot().await.last_frame.is_none());
+        assert_eq!(
+            manager
+                .calibrate_activity_feature(region)
+                .await
+                .unwrap_err()
+                .code,
+            "FRAME_REQUIRED"
+        );
+
+        manager.capture_screen().await.unwrap();
+        let frame = manager.snapshot().await.last_frame.unwrap();
+        assert_eq!(
+            manager.capture_screen().await.unwrap_err().code,
+            "FRAME_BLACK"
+        );
+        let kept = manager.snapshot().await.last_frame.unwrap();
+        assert_eq!(
+            (kept.width, kept.height, kept.captured_at),
+            (frame.width, frame.height, frame.captured_at)
+        );
+        // Calibration still reads the last valid frame, never the black one.
+        let feature = manager.calibrate_activity_feature(region).await.unwrap();
+        assert_eq!(&feature.signature[..3], &[240, 10, 10]);
+    }
+
+    async fn run_session_with_invalid_captures(
+        captures: Vec<Vec<u8>>,
+    ) -> (ActivitySession, Vec<Vec<String>>) {
+        let advances = captures.len();
+        run_session_with_outputs(
+            captures.iter().map(|bytes| success_bytes(bytes)).collect(),
+            advances,
+        )
+        .await
+    }
+
+    async fn run_session_with_outputs(
+        commands: Vec<CommandOutput>,
+        advances: usize,
+    ) -> (ActivitySession, Vec<Vec<String>>) {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        outputs.extend(commands);
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let runtime = Arc::new(FakeActivityRuntime::new(7));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner.clone(),
+            runtime,
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(activity_config(&pages))
+            .await
+            .unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+        let mut session = manager.snapshot().await.activity_session;
+        for _ in 0..advances {
+            session = manager.advance_activity().await.unwrap();
+        }
+        (session, runner.calls().await)
+    }
+
+    #[tokio::test]
+    async fn black_frames_retry_then_pause_without_input() {
+        let black = solid_png([0, 0, 0]);
+        let (session, calls) = run_session_with_invalid_captures(vec![black; 3]).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(session.retry_count, 3);
+        assert_eq!(
+            session.pause_reason.unwrap().message,
+            "截图连续失败：截图画面全黑"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "swipe"))
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_frames_pause_with_a_size_reason_instead_of_unknown_page() {
+        let rotated = sized_png(16, 32, [240, 10, 10]);
+        let (session, calls) = run_session_with_invalid_captures(vec![rotated; 3]).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        let reason = session.pause_reason.unwrap().message;
+        assert_eq!(
+            reason,
+            "截图连续失败：截图尺寸或方向与活动配置不符：当前 16×32（竖屏），配置 16×16（横屏）"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "swipe"))
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_black_frames_between_valid_captures_do_not_pause() {
+        // After the entry tap the session waits on the same page; those valid captures
+        // leave the shared retry count alone but still end each black-frame streak.
+        let black = solid_png([0, 0, 0]);
+        let entry = solid_png([240, 10, 10]);
+        let (session, calls) = run_session_with_outputs(
+            vec![
+                success_bytes(&entry),
+                success(""),
+                success_bytes(&black),
+                success_bytes(&entry),
+                success_bytes(&black),
+                success_bytes(&entry),
+                success_bytes(&black),
+            ],
+            6,
+        )
+        .await;
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(session.retry_count, 3);
+        assert!(session.pause_reason.is_none());
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "swipe"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_frame_is_retried_before_the_page_is_recognized() {
+        let (session, calls) = run_session_with_invalid_captures(vec![
+            solid_png([0, 0, 0]),
+            sized_png(16, 32, [240, 10, 10]),
+        ])
+        .await;
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(session.retry_count, 2);
+        assert!(session.current_state.is_none());
+        assert!(
+            calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "swipe"))
         );
     }
 }
