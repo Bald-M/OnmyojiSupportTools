@@ -5124,4 +5124,125 @@ mod tests {
         manager.save_activity_config(config).await.unwrap();
         assert!(history_cleared().await, "config change");
     }
+
+    #[tokio::test]
+    async fn realm_raid_defeats_refresh_and_rewards_never_trigger_the_repeated_click_guard() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Opponent, solid_png([240, 120, 10])),
+            (PageState::BattleReady, solid_png([120, 240, 10])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::Defeat, solid_png([10, 240, 240])),
+        ];
+        // The board is recognized by its left half; a claimable progress reward shows on the right.
+        let left = Rect {
+            left: 0,
+            top: 0,
+            width: 8,
+            height: 16,
+        };
+        let right = Rect { left: 8, ..left };
+        let challenge = pages[2].1.clone();
+        let challenge_with_reward = {
+            let image = ImageBuffer::from_fn(16, 16, |x, _| {
+                if x < 8 {
+                    Rgb([10, 10, 240])
+                } else {
+                    Rgb([200, 200, 200])
+                }
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(image)
+                .write_to(&mut bytes, ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let mut config = realm_raid_config(&pages);
+        let board = vec![extract_feature(&challenge, left).unwrap()];
+        config
+            .states
+            .iter_mut()
+            .find(|profile| profile.state == PageState::Challenge)
+            .unwrap()
+            .features = board.clone();
+        let realm_raid = config.realm_raid.as_mut().unwrap();
+        for opponent in &mut realm_raid.opponents {
+            opponent.available_features = board.clone();
+        }
+        realm_raid.refresh.features = board;
+        realm_raid.progress_rewards[0].features =
+            vec![extract_feature(&challenge_with_reward, right).unwrap()];
+        realm_raid.failure_limit = 9;
+
+        let round = |result: PageState| {
+            [
+                PageState::Challenge,
+                PageState::Opponent,
+                PageState::BattleReady,
+                PageState::Battling,
+                result,
+            ]
+        };
+        let mut frames = vec![PageState::ActivityEntry, PageState::StageEntry];
+        for _ in 0..8 {
+            frames.extend(round(PageState::Defeat));
+        }
+        frames.extend(round(PageState::Reward));
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        let mut push = |png: &[u8], tap: bool| {
+            outputs.push(success_bytes(png));
+            if tap {
+                outputs.push(success(""));
+            }
+        };
+        for state in &frames {
+            let png = &pages.iter().find(|(page, _)| page == state).unwrap().1;
+            push(png, *state != PageState::Battling);
+        }
+        push(&challenge_with_reward, true); // first win settles, then claim the progress reward
+        push(&challenge, true); // every opponent was attempted, so refresh
+        for state in round(PageState::Reward) {
+            let png = &pages.iter().find(|(page, _)| *page == state).unwrap().1;
+            push(png, state != PageState::Battling);
+        }
+        push(&challenge, false); // second win settles and completes the task
+        let ticks = frames.len() + 2 + 5 + 1;
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("realm-normal.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 2).await.unwrap();
+
+        let mut actions = Vec::new();
+        for _ in 0..ticks {
+            let session = manager.advance_activity().await.unwrap();
+            assert!(session.pause_reason.is_none(), "{:?}", session.pause_reason);
+            actions.push(session.last_safe_action);
+        }
+
+        let session = manager.state.read().await.activity_session.clone();
+        assert_eq!(session.status, TaskStatus::Completed);
+        assert_eq!(session.completed_runs, 2);
+        assert!(actions.contains(&Some(SafeAction::RealmRaidProgressReward(0))));
+        assert!(actions.contains(&Some(SafeAction::RealmRaidRefresh)));
+        assert_eq!(
+            runner
+                .calls()
+                .await
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "swipe"))
+                .count(),
+            2 + 4 * 9 + 2 + 4
+        );
+    }
 }

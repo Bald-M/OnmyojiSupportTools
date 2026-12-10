@@ -11,8 +11,8 @@ pub const ACTIVITY_CONFIG_VERSION: u32 = 1;
 
 /// Recent clicks kept per activity session for loop detection, including the candidate click.
 const CLICK_HISTORY_WINDOW: usize = 15;
-/// Consecutive identical page actions are already suppressed, so one action can occupy at most
-/// eight of fifteen slots without a popup; reaching that is treated as running in place.
+/// Consecutive identical page actions are already suppressed, so a page action can occupy at most
+/// eight of fifteen slots (A,B,A,C,...); reaching that is treated as running in place.
 const SAME_CLICK_LIMIT: usize = 8;
 /// Two actions each reaching this count inside the window form a ping-pong loop.
 const PING_PONG_CLICK_LIMIT: usize = 6;
