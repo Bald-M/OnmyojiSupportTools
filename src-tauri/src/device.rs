@@ -1321,6 +1321,13 @@ impl DeviceManager {
         })?;
         resumed.status = TaskStatus::Navigating;
         resumed.pause_reason = None;
+        // The user confirmed the chapter map again, so a target tap that missed may be retried.
+        if matches!(
+            resumed.last_safe_action,
+            Some(SafeAction::ExplorationTarget(_))
+        ) {
+            resumed.last_safe_action = None;
+        }
         if resumed.current_state != Some(page) {
             resumed.observe_for(config.kind, page)?;
         }
@@ -3152,7 +3159,22 @@ mod tests {
             .concat(),
             targets: (0..2)
                 .map(|index| ExplorationTarget {
-                    features: features(PageState::ChapterMap),
+                    features: vec![
+                        extract_feature(
+                            &pages
+                                .iter()
+                                .find(|(state, _)| *state == PageState::ChapterMap)
+                                .unwrap()
+                                .1,
+                            Rect {
+                                left: index * 8,
+                                top: 0,
+                                width: 8,
+                                height: 16,
+                            },
+                        )
+                        .unwrap(),
+                    ],
                     action: Rect {
                         left: 10 + index * 2,
                         top: 8,
@@ -4838,6 +4860,100 @@ mod tests {
         assert!(!taps.iter().any(|args| point(args) == strings(&["12", "8"])));
     }
 
+    #[tokio::test]
+    async fn hard_exploration_waits_after_a_target_tap_and_retries_only_after_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mark = [200, 30, 30];
+        let two_tone = |top_right: [u8; 3]| {
+            let image = DynamicImage::ImageRgb8(ImageBuffer::from_fn(16, 16, |x, y| {
+                Rgb(match (x < 8, y < 8) {
+                    (true, _) => [240, 120, 10],
+                    (false, true) => top_right,
+                    (false, false) => mark,
+                })
+            }));
+            let mut bytes = Cursor::new(Vec::new());
+            image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        // Both target markers visible, then only slot 1's while the character walks over slot 0.
+        let both = two_tone(mark);
+        let walking = two_tone([30, 30, 200]);
+        let mut pages = exploration_pages();
+        pages[3].1 = both.clone();
+        let mut config = exploration_config(&pages);
+        let half = |left, top, width, height| {
+            extract_feature(
+                &both,
+                Rect {
+                    left,
+                    top,
+                    width,
+                    height,
+                },
+            )
+            .unwrap()
+        };
+        config.states[3].features = vec![half(0, 0, 8, 16)];
+        let exploration = config.exploration.as_mut().unwrap();
+        exploration.targets[0].features = vec![half(8, 0, 8, 8)];
+        // Two legal pixels: a retried tap must land on a different final point than the last one.
+        exploration.targets[0].action = Rect {
+            left: 9,
+            top: 8,
+            width: 2,
+            height: 1,
+        };
+        exploration.targets[1].features = vec![half(8, 8, 8, 8)];
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&pages[0].1),
+            success(""),
+            success_bytes(&pages[1].1),
+            success(""),
+            success_bytes(&pages[2].1),
+            success(""),
+            success_bytes(&both),
+            success(""),
+            success_bytes(&walking),
+            success_bytes(&both),
+            success_bytes(&both),
+            success(""),
+        ]));
+        let manager = DeviceManager::with_runner(
+            directory.path().join("exploration-walk.json"),
+            runner.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+        for _ in 0..5 {
+            manager.advance_activity().await.unwrap();
+        }
+        let point = |args: &Vec<String>| {
+            let swipe = args.iter().position(|arg| arg == "swipe").unwrap();
+            args[swipe + 1..swipe + 3].to_vec()
+        };
+        let taps = swipes(&runner.calls().await);
+        assert_eq!(taps.len(), 4);
+        assert!(!taps.iter().any(|args| point(args) == strings(&["12", "8"])));
+
+        // A missed tap is only retried after the user pauses and confirms the chapter map again.
+        manager.pause_activity("用户暂停").await;
+        manager.resume_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let taps = swipes(&runner.calls().await);
+        assert_eq!(taps.len(), 5);
+        assert_ne!(point(&taps[4]), point(&taps[3]));
+        assert!(
+            [strings(&["9", "8"]), strings(&["10", "8"])].contains(&point(&taps[4])),
+            "the retry stays inside the first target's click area"
+        );
+    }
+
     async fn run_exploration_until_pause(
         name: &str,
         config: ActivityConfig,
@@ -4917,7 +5033,7 @@ mod tests {
         let pages = exploration_pages();
         let mut config = exploration_config(&pages);
         for target in &mut config.exploration.as_mut().unwrap().targets {
-            target.features = config.states[0].features.clone();
+            target.features[0].signature = config.states[0].features[0].signature.clone();
         }
         let frames: Vec<_> = pages[..4].iter().map(|(_, png)| png.clone()).collect();
 

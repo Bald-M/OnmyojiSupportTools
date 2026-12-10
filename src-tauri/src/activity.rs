@@ -573,14 +573,21 @@ impl ExplorationConfig {
             }
             target.action.validate(frame)?;
             validate_features(&target.features, frame)?;
-            // Overlapping click areas could both match one target, so the pick would be ambiguous.
-            if self.targets[..index]
-                .iter()
-                .any(|other| rects_overlap(other.action, target.action))
-            {
+            // Overlapping click or feature areas let one real target match two slots, so the
+            // chosen slot (and where it taps) would be ambiguous.
+            let overlaps = |other: &ExplorationTarget| {
+                rects_overlap(other.action, target.action)
+                    || other.features.iter().any(|a| {
+                        target
+                            .features
+                            .iter()
+                            .any(|b| rects_overlap(a.region, b.region))
+                    })
+            };
+            if self.targets[..index].iter().any(overlaps) {
                 return Err(AppError::new(
                     "EXPLORATION_TARGETS_INVALID",
-                    "普通目标点击区域不能互相重叠",
+                    "普通目标的点击区域或识别区域不能互相重叠",
                     "请重新框选互不重叠的目标区域",
                 ));
             }
@@ -1356,7 +1363,15 @@ mod tests {
             chapter_requirements: vec![feature.clone(); 2],
             targets: (0..2)
                 .map(|index| ExplorationTarget {
-                    features: vec![feature.clone()],
+                    features: vec![VisualFeature {
+                        region: Rect {
+                            left: 100 * index,
+                            top: 200,
+                            width: 16,
+                            height: 16,
+                        },
+                        signature: feature.signature.clone(),
+                    }],
                     action: Rect {
                         left: 100 * index,
                         top: 100,
@@ -1395,6 +1410,15 @@ mod tests {
 
         let mut config = exploration_config();
         config.exploration.as_mut().unwrap().targets[1].action.left = 25;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_TARGETS_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().targets[1].features[0]
+            .region
+            .left = 8;
         assert_eq!(
             config.validate().unwrap_err().code,
             "EXPLORATION_TARGETS_INVALID"

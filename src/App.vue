@@ -467,6 +467,7 @@ function handleConfigSelection() {
   if (!config) return
   draftConfig.value = JSON.parse(JSON.stringify(config)) as ActivityConfig
   activityName.value = config.name
+  selectedCalibrationState.value = 'activityEntry'
 }
 
 function newCalibration() {
@@ -1198,6 +1199,7 @@ onBeforeUnmount(() => {
             <option v-for="state in calibrationStates" :key="state" :value="state">{{ currentPageLabels[state] }}</option>
           </select>
           <p class="safety-note">先刷新截图并框选稳定区域。特征只有 4×4 色彩统计，无法还原画面。</p>
+          <p v-if="draftConfig?.kind === 'hardExploration' && selectedCalibrationState === 'reward'" class="safety-note">请框选只在胜利结算出现的内容（如掉落图标），避免失败页被识别为胜利。</p>
           <div class="activity-actions">
             <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addCalibrationFeature">添加识别区域</button>
             <button v-if="!['battling', 'challenge', 'chapterMap'].includes(selectedCalibrationState)" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setCalibrationAction">设为动作区域</button>
