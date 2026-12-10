@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, RecognitionResult, TapReceipt, VisualFeature } from '@/types/device'
+import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
 
 function newTraceId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -74,6 +74,7 @@ export function saveActivityConfig(config: ActivityConfig): Promise<ActivityConf
 export function deleteActivityConfig(id: string): Promise<ActivityConfig[]> { return tracedInvoke('delete_activity_config', { id }) }
 export function calibrateActivityFeature(region: ActivityRect): Promise<VisualFeature> { return tracedInvoke('calibrate_activity_feature', { region }) }
 export function previewActivityRecognition(configId: string): Promise<RecognitionResult> { return tracedInvoke('preview_activity_recognition', { configId }) }
+export function readTicketGauge(configId: string): Promise<TicketGaugeReading> { return tracedInvoke('read_ticket_gauge', { configId }) }
 export function startActivity(configId: string, targetRuns: number): Promise<ActivitySession> { return tracedInvoke('start_activity', { configId, targetRuns }) }
 export function pauseActivity(): Promise<ActivitySession> { return tracedInvoke('pause_activity') }
 export function resumeActivity(): Promise<ActivitySession> { return tracedInvoke('resume_activity') }

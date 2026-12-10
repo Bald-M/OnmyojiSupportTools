@@ -13,6 +13,7 @@ use activity::{ActivityConfig, ActivitySession, RecognitionResult, Rect, VisualF
 use click::ClickTarget;
 use device::{
     AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary, TapReceipt,
+    TicketGaugeReading,
 };
 use preview::PreviewEnd;
 use std::sync::Arc;
@@ -169,6 +170,20 @@ async fn preview_activity_recognition(
         "preview_activity_recognition",
         trace_id,
         manager.preview_activity_recognition(&config_id),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn read_ticket_gauge(
+    config_id: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<TicketGaugeReading, AppError> {
+    diagnostics::operation(
+        "read_ticket_gauge",
+        trace_id,
+        manager.read_ticket_gauge(&config_id),
     )
     .await
 }
@@ -332,6 +347,7 @@ pub fn run() {
             delete_activity_config,
             calibrate_activity_feature,
             preview_activity_recognition,
+            read_ticket_gauge,
             start_activity,
             pause_activity,
             resume_activity,

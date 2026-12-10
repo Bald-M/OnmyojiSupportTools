@@ -31,6 +31,7 @@ import {
   calibrateActivityFeature,
   pauseActivity,
   previewActivityRecognition,
+  readTicketGauge,
   resumeActivity,
   saveActivityConfig,
   startActivity,
@@ -44,7 +45,7 @@ import {
   type PreviewEnd,
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
-import type { ActivityConfig, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageState, RecognitionResult } from './types/device'
+import type { ActivityConfig, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageState, RecognitionResult, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -111,6 +112,31 @@ const overrideDelayMaximum = ref<number | null>(null)
 const overridePressMinimum = ref<number | null>(null)
 const overridePressMaximum = ref<number | null>(null)
 const draftConfig = ref<ActivityConfig | null>(null)
+const gaugeSourceName = ref('探索地图')
+const ticketReading = ref<TicketGaugeReading | null>(null)
+const nowMs = ref(Date.now())
+let clockTimer: number | null = null
+const ticketReasonLabels: Record<TicketUnknownReason, string> = {
+  frameMismatch: '截图尺寸或方向与配置不符',
+  pageUnknown: '当前页面不是已校准的来源页面',
+  pageAmbiguous: '多个来源页面同时匹配',
+  notCalibrated: '该来源页面缺少满额或满额前一张读数',
+  occluded: '券数显示被遮挡',
+  lowConfidence: '读数置信度不足',
+  unstable: '连续两帧读数不一致（可能在播放动画）',
+  awaitingConfirmation: '只读到一帧，等待第二帧确认',
+}
+const ticketVerdictText = computed(() => {
+  const reading = ticketReading.value
+  if (!reading) return ''
+  if (reading.verdict === 'full') return '已满（30/30）'
+  if (reading.verdict === 'notFull') return reading.matchesOneBelowFull ? '未满（与 29/30 读数一致）' : '未满'
+  return `无法确定：${reading.reason ? ticketReasonLabels[reading.reason] : '未知原因'}`
+})
+const ticketReadingExpired = computed(() => {
+  const reading = ticketReading.value
+  return !reading || nowMs.value > reading.expiresAt || reading.deviceSerial !== appState.value.activeDeviceSerial
+})
 const pageLabels: Record<PageState, string> = {
   activityEntry: '庭院探索入口',
   stageEntry: '探索地图结界突破入口',
@@ -274,6 +300,7 @@ function ensureDraft(): ActivityConfig | null {
       failureLimit: 3,
       pauseConditions: [],
     },
+    ticketGauge: null,
   }
   return draftConfig.value
 }
@@ -408,6 +435,66 @@ function setPopupCloseAction() {
   setStatus('success', `已设置“${name}”的唯一关闭区域。`)
 }
 
+function gaugeSource(draft: ActivityConfig, name: string): TicketGaugeSource {
+  draft.ticketGauge ??= { sources: [] }
+  let source = draft.ticketGauge.sources.find((item) => item.name === name)
+  if (!source) {
+    source = { name, pageFeatures: [], anchorFeatures: [], full: null, oneBelowFull: null }
+    draft.ticketGauge.sources.push(source)
+  }
+  return source
+}
+
+function addGaugeFeature(kind: 'pageFeatures' | 'anchorFeatures') {
+  const rect = selectedRect(); const draft = ensureDraft(); const name = gaugeSourceName.value.trim()
+  if (!rect || !draft || !name) { setStatus('error', '请输入来源页面名称并框选稳定区域。'); return }
+  void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
+    gaugeSource(draft, name)[kind].push(feature)
+    setStatus('success', kind === 'pageFeatures' ? `已为“${name}”添加页面特征。` : `已为“${name}”添加券图标锚点。`)
+  })
+}
+
+function recordGaugeReading(kind: 'full' | 'oneBelowFull') {
+  const draft = ensureDraft(); const name = gaugeSourceName.value.trim()
+  if (!draft || !name) { setStatus('error', '请先输入来源页面名称。'); return }
+  const existing = draft.ticketGauge?.sources.find((item) => item.name === name)
+  const other = kind === 'full' ? existing?.oneBelowFull : existing?.full
+  const rect = other?.region ?? selectedRect()
+  if (!rect) { setStatus('error', '请先框选券数数字区域。'); return }
+  void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
+    gaugeSource(draft, name)[kind] = feature
+    setStatus('success', `已记录“${name}”的${kind === 'full' ? '满额 30/30' : '满额前一张 29/30'}读数。`)
+  })
+}
+
+function removeGaugeSource(name: string) {
+  const gauge = draftConfig.value?.ticketGauge
+  if (!gauge) return
+  gauge.sources = gauge.sources.filter((item) => item.name !== name)
+  if (!gauge.sources.length) draftConfig.value!.ticketGauge = null
+}
+
+function showScreenshot(bytes: Uint8Array) {
+  clearScreenshot()
+  screenshotUrl.value = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: 'image/png' }))
+}
+
+function handleReadTickets() {
+  const configId = selectedConfigId.value
+  if (!configId) return
+  const captureAndRead = async () => { showScreenshot(await captureScreen()); return readTicketGauge(configId) }
+  void runOperation('activity', async () => {
+    const first = await captureAndRead()
+    if (first.reason !== 'awaitingConfirmation') return first
+    await new Promise((resolve) => window.setTimeout(resolve, 600))
+    return captureAndRead()
+  }, (reading) => {
+    ticketReading.value = reading
+    nowMs.value = Date.now()
+    setStatus(reading.verdict === 'unknown' ? 'error' : 'neutral', `挑战券判定：${ticketVerdictText.value}`)
+  })
+}
+
 function saveCalibration() {
   const draft = ensureDraft(); if (!draft) return
   draft.name = activityName.value.trim()
@@ -423,6 +510,7 @@ function handleConfigSelection() {
   if (!config) return
   draftConfig.value = JSON.parse(JSON.stringify(config)) as ActivityConfig
   activityName.value = config.name
+  ticketReading.value = null
 }
 
 function newCalibration() {
@@ -660,11 +748,7 @@ function handleConnect() {
 
 function handleCapture() {
   void runOperation('capture', captureScreen, (bytes) => {
-    clearScreenshot()
-    const safeBytes = bytes.slice()
-    screenshotUrl.value = URL.createObjectURL(
-      new Blob([safeBytes.buffer], { type: 'image/png' }),
-    )
+    showScreenshot(bytes)
     setStatus('success', '截图已获取，请在画面中选择坐标。')
   })
 }
@@ -862,6 +946,7 @@ function handleCancelTap() {
 }
 
 onMounted(() => {
+  clockTimer = window.setInterval(() => { nowMs.value = Date.now() }, 1000)
   void initialize()
   syncStageSize()
   if (window.ResizeObserver && screenshotStage.value) {
@@ -870,6 +955,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  if (clockTimer) window.clearInterval(clockTimer)
   if (activityTimer) window.clearTimeout(activityTimer)
   if (tapCountdownTimer) window.clearInterval(tapCountdownTimer)
   stageResizeObserver?.disconnect()
@@ -1217,6 +1303,33 @@ onBeforeUnmount(() => {
             <button class="button secondary" type="button" :disabled="appState.activitySession.status === 'idle' || Boolean(busy)" @click="handleStopActivity">停止</button>
           </div>
           <p class="safety-note">本工具不承诺规避或绕过游戏检测、风控或服务条款；请遵守适用规则。</p>
+        </div>
+        <div class="activity-card">
+          <h3>挑战券门禁</h3>
+          <p class="safety-note">只读判定挑战券是否已满（30/30），不读出具体张数，也不切换任务。券数显示在不同页面位置不同，请按页面分别校准；每个页面都要在 29/30 和 30/30 时各记录一次读数。</p>
+          <label for="gauge-source">来源页面</label>
+          <input id="gauge-source" v-model="gaugeSourceName" type="text" />
+          <div class="activity-actions">
+            <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addGaugeFeature('pageFeatures')">添加页面特征</button>
+            <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addGaugeFeature('anchorFeatures')">添加券图标锚点</button>
+            <button class="button secondary" type="button" :disabled="!hasVisualFrame || Boolean(busy)" @click="recordGaugeReading('oneBelowFull')">记录 29/30 读数</button>
+            <button class="button secondary" type="button" :disabled="!hasVisualFrame || Boolean(busy)" @click="recordGaugeReading('full')">记录 30/30 读数</button>
+          </div>
+          <p class="safety-note">读数区域只框券数数字；第二次记录自动沿用第一次的区域。校准后点“保存配置”。</p>
+          <ul v-if="draftConfig?.ticketGauge?.sources.length" class="calibration-summary">
+            <li v-for="source in draftConfig.ticketGauge.sources" :key="source.name">
+              {{ source.name }}：{{ source.pageFeatures.length }} 个页面特征 · {{ source.anchorFeatures.length }} 个锚点 · 29/30 {{ source.oneBelowFull ? '已记录' : '未记录' }} · 30/30 {{ source.full ? '已记录' : '未记录' }}
+              <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="removeGaugeSource(source.name)">移除</button>
+            </li>
+          </ul>
+          <button data-testid="read-tickets" class="button primary" type="button" :disabled="!selectedConfigId || !canCapture || Boolean(busy)" @click="handleReadTickets">读取挑战券</button>
+          <dl v-if="ticketReading" class="frame-meta" data-testid="ticket-reading">
+            <div><dt>判定</dt><dd>{{ ticketVerdictText }}</dd></div>
+            <div><dt>来源页面</dt><dd>{{ ticketReading.source || '—' }}</dd></div>
+            <div><dt>证据</dt><dd>{{ ticketReadingExpired ? '已过期，请重新读取' : `有效至 ${new Date(ticketReading.expiresAt).toLocaleTimeString()}` }}</dd></div>
+            <div><dt>可切换到结界突破</dt><dd>{{ ticketReading.verdict === 'full' && !ticketReadingExpired ? '是' : '否' }}</dd></div>
+            <div v-if="ticketReading.fullDistance != null"><dt>距满额 / 距 29 / 参考间距</dt><dd>{{ (ticketReading.fullDistance * 100).toFixed(1) }}% / {{ (ticketReading.oneBelowDistance! * 100).toFixed(1) }}% / {{ (ticketReading.referenceGap! * 100).toFixed(1) }}%</dd></div>
+          </dl>
         </div>
       </div>
     </section>

@@ -64,6 +64,29 @@ export interface ActivityConfig {
     failureLimit: number
     pauseConditions: { name: string; features: VisualFeature[] }[]
   } | null
+  ticketGauge?: TicketGaugeConfig | null
+}
+export interface TicketGaugeSource {
+  name: string
+  pageFeatures: VisualFeature[]
+  anchorFeatures: VisualFeature[]
+  full: VisualFeature | null
+  oneBelowFull: VisualFeature | null
+}
+export interface TicketGaugeConfig { sources: TicketGaugeSource[] }
+export type TicketVerdict = 'notFull' | 'full' | 'unknown'
+export type TicketUnknownReason = 'frameMismatch' | 'pageUnknown' | 'pageAmbiguous' | 'notCalibrated' | 'occluded' | 'lowConfidence' | 'unstable' | 'awaitingConfirmation'
+export interface TicketGaugeReading {
+  verdict: TicketVerdict
+  reason: TicketUnknownReason | null
+  source: string | null
+  matchesOneBelowFull: boolean
+  fullDistance: number | null
+  oneBelowDistance: number | null
+  referenceGap: number | null
+  deviceSerial: string
+  frameCapturedAt: number
+  expiresAt: number
 }
 export type SafeAction =
   | { kind: 'page'; value: PageState }
