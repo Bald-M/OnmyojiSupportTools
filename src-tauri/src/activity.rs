@@ -552,6 +552,35 @@ pub fn extract_feature(png: &[u8], region: Rect) -> Result<VisualFeature, AppErr
     Ok(VisualFeature { region, signature })
 }
 
+/// Rejects a frame whose size or orientation differs from the calibrated frame,
+/// naming both so the pause reason is not confused with an unknown page.
+pub fn ensure_frame_matches(width: u32, height: u32, frame: FrameSpec) -> Result<(), AppError> {
+    if width == frame.width
+        && height == frame.height
+        && orientation(width, height) == frame.orientation
+    {
+        return Ok(());
+    }
+    Err(AppError::new(
+        "ACTIVITY_FRAME_MISMATCH",
+        format!(
+            "截图尺寸或方向与活动配置不符：当前 {width}×{height}（{}），配置 {}×{}（{}）",
+            orientation_label(orientation(width, height)),
+            frame.width,
+            frame.height,
+            orientation_label(frame.orientation),
+        ),
+        "请切回校准时的模拟器分辨率和方向，或重新校准",
+    ))
+}
+
+fn orientation_label(orientation: Orientation) -> &'static str {
+    match orientation {
+        Orientation::Landscape => "横屏",
+        Orientation::Portrait => "竖屏",
+    }
+}
+
 fn orientation(width: u32, height: u32) -> Orientation {
     if width >= height {
         Orientation::Landscape
@@ -602,16 +631,7 @@ pub fn features_match(
 pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResult, AppError> {
     config.validate()?;
     let image = decode_png(png)?;
-    if image.width() != config.frame.width
-        || image.height() != config.frame.height
-        || orientation(image.width(), image.height()) != config.frame.orientation
-    {
-        return Err(AppError::new(
-            "ACTIVITY_FRAME_MISMATCH",
-            "当前画面尺寸或方向与校准配置不符",
-            "请切回校准设备设置或重新校准",
-        ));
-    }
+    ensure_frame_matches(image.width(), image.height(), config.frame)?;
     let mut scores = Vec::with_capacity(config.states.len());
     for profile in &config.states {
         scores.push(CandidateScore {
