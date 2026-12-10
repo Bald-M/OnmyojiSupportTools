@@ -1,10 +1,21 @@
 use image::{GenericImageView, ImageReader};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io::Cursor};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Cursor,
+};
 
 use crate::device::AppError;
 
 pub const ACTIVITY_CONFIG_VERSION: u32 = 1;
+
+/// Recent clicks kept per activity session for loop detection, including the candidate click.
+const CLICK_HISTORY_WINDOW: usize = 15;
+/// Consecutive identical page actions are already suppressed, so a page action can occupy at most
+/// eight of fifteen slots (A,B,A,C,...); reaching that is treated as running in place.
+const SAME_CLICK_LIMIT: usize = 8;
+/// Two actions each reaching this count inside the window form a ping-pong loop.
+const PING_PONG_CLICK_LIMIT: usize = 6;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -687,6 +698,40 @@ pub enum SafeAction {
     RealmRaidProgressReward(u8),
 }
 
+/// A click sent by the activity session: only the action category, never screenshot data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickRecord {
+    Safe(SafeAction),
+    ClosePopup(String),
+}
+
+impl ClickRecord {
+    fn label(&self) -> String {
+        match self {
+            Self::Safe(SafeAction::Page(state)) => match state {
+                PageState::ActivityEntry => "庭院探索入口",
+                PageState::StageEntry => "探索地图结界突破入口",
+                PageState::Challenge => "结界突破九宫格",
+                PageState::Opponent => "对手详情",
+                PageState::BattleReady => "战斗准备",
+                PageState::Battling => "战斗中",
+                PageState::Reward => "胜利奖励",
+                PageState::Defeat => "失败结算",
+                PageState::ReturnChallenge => "返回挑战页",
+            }
+            .into(),
+            Self::Safe(SafeAction::RealmRaidOpponent(index)) => {
+                format!("结界对手 {}", u32::from(*index) + 1)
+            }
+            Self::Safe(SafeAction::RealmRaidRefresh) => "结界刷新".into(),
+            Self::Safe(SafeAction::RealmRaidProgressReward(index)) => {
+                format!("进度奖励 {}", u32::from(*index) + 1)
+            }
+            Self::ClosePopup(name) => format!("关闭弹窗 {name}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivitySession {
@@ -707,6 +752,8 @@ pub struct ActivitySession {
     pub pause_reason: Option<PauseReason>,
     pub last_safe_action: Option<SafeAction>,
     pub last_event: Option<TaskEvent>,
+    #[serde(skip)]
+    recent_clicks: VecDeque<ClickRecord>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -739,6 +786,7 @@ impl ActivitySession {
             pause_reason: None,
             last_safe_action: None,
             last_event: None,
+            recent_clicks: VecDeque::new(),
         }
     }
 
@@ -767,6 +815,7 @@ impl ActivitySession {
                 kind: "started".into(),
                 detail: "activity session started".into(),
             }),
+            recent_clicks: VecDeque::new(),
         })
     }
 
@@ -831,6 +880,7 @@ impl ActivitySession {
                     | (ActivityKind::RealmRaid, PageState::Challenge)
             );
         if settled {
+            self.recent_clicks.clear();
             self.completed_runs += 1;
             self.consecutive_failures = 0;
             if self.completed_runs >= self.target_runs {
@@ -853,8 +903,44 @@ impl ActivitySession {
         Ok(())
     }
 
+    /// Returns the pause message when sending `click` would repeat one action or ping-pong
+    /// between two actions inside the recent click window.
+    pub fn repeated_click(&self, click: &ClickRecord) -> Option<String> {
+        let skip = self
+            .recent_clicks
+            .len()
+            .saturating_sub(CLICK_HISTORY_WINDOW - 1);
+        let window: Vec<&ClickRecord> = self
+            .recent_clicks
+            .iter()
+            .skip(skip)
+            .chain(std::iter::once(click))
+            .collect();
+        let count = |target: &ClickRecord| window.iter().filter(|item| **item == target).count();
+        let repeats = count(click);
+        if repeats >= SAME_CLICK_LIMIT {
+            return Some(format!("重复点击：{}", click.label()));
+        }
+        if repeats >= PING_PONG_CLICK_LIMIT
+            && let Some(other) = window
+                .iter()
+                .find(|item| **item != click && count(item) >= PING_PONG_CLICK_LIMIT)
+        {
+            return Some(format!("重复点击：{}/{}", click.label(), other.label()));
+        }
+        None
+    }
+
+    pub fn record_click(&mut self, click: ClickRecord) {
+        self.recent_clicks.push_back(click);
+        while self.recent_clicks.len() > CLICK_HISTORY_WINDOW {
+            self.recent_clicks.pop_front();
+        }
+    }
+
     pub fn pause(&mut self, reason: impl Into<String>) {
         let message = reason.into();
+        self.recent_clicks.clear();
         self.status = TaskStatus::Paused;
         self.pause_reason = Some(PauseReason {
             code: "safetyPause".into(),
@@ -1094,5 +1180,97 @@ mod tests {
                 .code,
             "ACTIVITY_FRAME_MISMATCH"
         );
+    }
+
+    fn refresh() -> ClickRecord {
+        ClickRecord::Safe(SafeAction::RealmRaidRefresh)
+    }
+
+    fn opponent(index: u8) -> ClickRecord {
+        ClickRecord::Safe(SafeAction::RealmRaidOpponent(index))
+    }
+
+    #[test]
+    fn pauses_when_one_click_repeats_in_the_window() {
+        let mut session = ActivitySession::start("config".into(), 1).unwrap();
+        for index in 0..7 {
+            assert_eq!(session.repeated_click(&refresh()), None);
+            session.record_click(refresh());
+            session.record_click(ClickRecord::Safe(SafeAction::RealmRaidProgressReward(
+                index % 3,
+            )));
+        }
+
+        assert_eq!(
+            session.repeated_click(&refresh()).as_deref(),
+            Some("重复点击：结界刷新")
+        );
+        assert_eq!(session.repeated_click(&opponent(0)), None);
+    }
+
+    #[test]
+    fn pauses_when_two_clicks_ping_pong() {
+        let mut session = ActivitySession::start("config".into(), 1).unwrap();
+        for _ in 0..5 {
+            session.record_click(opponent(0));
+            session.record_click(refresh());
+        }
+        assert_eq!(session.repeated_click(&opponent(0)), None);
+        session.record_click(opponent(0));
+
+        assert_eq!(
+            session.repeated_click(&refresh()).as_deref(),
+            Some("重复点击：结界刷新/结界对手 1")
+        );
+        assert_eq!(session.repeated_click(&opponent(1)), None);
+    }
+
+    #[test]
+    fn old_clicks_leave_the_window() {
+        let mut session = ActivitySession::start("config".into(), 1).unwrap();
+        for _ in 0..5 {
+            session.record_click(ClickRecord::ClosePopup("公告".into()));
+            session.record_click(refresh());
+        }
+        for index in 0..9 {
+            session.record_click(opponent(index));
+        }
+
+        assert_eq!(
+            session.repeated_click(&ClickRecord::ClosePopup("公告".into())),
+            None
+        );
+        assert_eq!(session.repeated_click(&refresh()), None);
+    }
+
+    #[test]
+    fn settlement_and_pause_clear_the_click_history() {
+        let mut session = ActivitySession::start("config".into(), 2).unwrap();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::Challenge,
+            PageState::Battling,
+            PageState::Reward,
+        ] {
+            session.observe_for(ActivityKind::Generic, state).unwrap();
+        }
+        let reward = ClickRecord::Safe(SafeAction::Page(PageState::Reward));
+        for _ in 0..7 {
+            session.record_click(reward.clone());
+        }
+        assert!(session.repeated_click(&reward).is_some());
+
+        session
+            .observe_for(ActivityKind::Generic, PageState::ReturnChallenge)
+            .unwrap();
+        assert_eq!(session.completed_runs, 1);
+        assert_eq!(session.repeated_click(&reward), None);
+
+        for _ in 0..7 {
+            session.record_click(reward.clone());
+        }
+        session.pause("用户暂停");
+        assert_eq!(session.repeated_click(&reward), None);
     }
 }

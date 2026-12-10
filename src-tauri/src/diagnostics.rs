@@ -177,12 +177,15 @@ impl Diagnostics {
         let Some(file) = writer.file.as_mut() else {
             return Err(unavailable());
         };
-        if (0..FILE_COUNT).any(|index| {
-            let existing = self.file_path(index);
-            existing == destination
-                || (existing.exists()
-                    && destination.canonicalize().ok() == existing.canonicalize().ok())
-        }) {
+        if (0..FILE_COUNT)
+            .map(|index| self.file_path(index))
+            .chain([self.dir.join(crate::timeline::TIMELINE_FILE)])
+            .any(|existing| {
+                existing == destination
+                    || (existing.exists()
+                        && destination.canonicalize().ok() == existing.canonicalize().ok())
+            })
+        {
             return Err(AppError::new(
                 "DIAGNOSTICS_EXPORT_FAILED",
                 "不能覆盖正在使用的诊断日志",
@@ -191,8 +194,12 @@ impl Diagnostics {
         }
         file.flush().map_err(|_| unavailable())?;
         let mut output = Vec::new();
-        for index in (0..FILE_COUNT).rev() {
-            let path = self.file_path(index);
+        let timeline = self.dir.join(crate::timeline::TIMELINE_FILE);
+        for path in (0..FILE_COUNT)
+            .rev()
+            .map(|index| self.file_path(index))
+            .chain([timeline])
+        {
             if path.exists() {
                 output.extend(fs::read(path).map_err(|_| unavailable())?);
             }
@@ -719,10 +726,17 @@ mod tests {
                     <= MAX_FILE_BYTES
             );
         }
+        let timeline = temp
+            .path()
+            .join("logs")
+            .join(crate::timeline::TIMELINE_FILE);
+        fs::write(&timeline, "{\"step\":\"paused\"}\n").unwrap();
         let destination = temp.path().join("export.jsonl");
         logger.export(&destination).unwrap();
-        assert!(!fs::read(destination).unwrap().is_empty());
+        let exported = fs::read_to_string(destination).unwrap();
+        assert!(exported.ends_with("{\"step\":\"paused\"}\n"));
         assert!(logger.export(&logger.file_path(0)).is_err());
+        assert!(logger.export(&timeline).is_err());
 
         let blocked = temp.path().join("file");
         fs::write(&blocked, "x").unwrap();
