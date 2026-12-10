@@ -37,8 +37,8 @@ export interface ClickSettings {
   pressMaximumMs: number
 }
 
-export type ActivityKind = 'generic' | 'realmRaid'
-export type PageState = 'activityEntry' | 'stageEntry' | 'challenge' | 'opponent' | 'battleReady' | 'battling' | 'reward' | 'defeat' | 'returnChallenge'
+export type ActivityKind = 'generic' | 'realmRaid' | 'hardExploration'
+export type PageState = 'activityEntry' | 'stageEntry' | 'challenge' | 'opponent' | 'battleReady' | 'battling' | 'reward' | 'defeat' | 'returnChallenge' | 'chapterEntry' | 'chapterMap'
 export type TaskStatus = 'idle' | 'navigating' | 'ready' | 'starting' | 'battling' | 'rewarding' | 'paused' | 'completed' | 'failed'
 export interface ActivityRect { left: number; top: number; width: number; height: number }
 export interface VisualFeature { region: ActivityRect; signature: number[] }
@@ -64,12 +64,20 @@ export interface ActivityConfig {
     failureLimit: number
     pauseConditions: { name: string; features: VisualFeature[] }[]
   } | null
+  exploration: {
+    chapterEntry: VisualFeature[]
+    chapterRequirements: VisualFeature[]
+    targets: { features: VisualFeature[]; action: ActivityRect }[]
+    pauseConditions: { name: string; features: VisualFeature[] }[]
+  } | null
 }
 export type SafeAction =
   | { kind: 'page'; value: PageState }
   | { kind: 'realmRaidOpponent'; value: number }
   | { kind: 'realmRaidRefresh' }
   | { kind: 'realmRaidProgressReward'; value: number }
+  | { kind: 'explorationChapter' }
+  | { kind: 'explorationTarget'; value: number }
 export interface ActivitySession {
   configId: string; status: TaskStatus; currentState: PageState | null; targetRuns: number
   completedRuns: number; nextOpponentIndex: number; attemptedOpponents: number[]; failedOpponents: number[]; consecutiveFailures: number; retryCount: number; pauseReason: { code: string; message: string } | null; lastSafeAction: SafeAction | null
