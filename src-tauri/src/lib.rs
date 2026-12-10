@@ -5,8 +5,9 @@ mod diagnostics;
 mod emulator_discovery;
 mod preview;
 mod process;
+mod timeline;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use activity::{ActivityConfig, ActivitySession, RecognitionResult, Rect, VisualFeature};
 use click::ClickTarget;
@@ -287,7 +288,7 @@ fn open_diagnostics_directory(app: tauri::AppHandle) -> Result<(), AppError> {
 
 #[tauri::command]
 fn export_diagnostics(path: String) -> Result<(), AppError> {
-    diagnostics::export(std::path::Path::new(&path))
+    diagnostics::export(Path::new(&path))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -311,11 +312,10 @@ pub fn run() {
             } else {
                 (None, None)
             };
-            app.manage(DeviceManager::new(
-                config_path,
-                bundled_adb_path,
-                scrcpy_server_path,
-            ));
+            app.manage(
+                DeviceManager::new(config_path, bundled_adb_path, scrcpy_server_path)
+                    .with_timeline_directory(diagnostics::directory().ok().map(Path::to_path_buf)),
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

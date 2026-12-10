@@ -53,7 +53,9 @@ macOS 目前不提供原生应用或运行支持，但开发机可以交叉编�
 
 应用启动后默认在程序可执行文件所在目录的 `log/` 下写入 `diagnostics.jsonl`。窗口右上角可打开该目录或将当前轮转文件导出为一个 `.jsonl` 文件；导出前会提醒检查内容，取消导出不会改动日志。若程序目录不可写，界面会提示诊断日志不可用，设备操作仍可继续。
 
-每条记录包含运行会话和单次操作的关联 ID、步骤及结果；关键步骤记录耗时，失败时附稳定错误码和固定恢复建议。ADB 记录命令类别、超时、退出码和经过保守脱敏及截断的文本摘要；不会写入完整设备序列号、IP、用户目录、ADB 路径、配置、截图或视频字节。活动任务运行期间的高频轮询只记录失败，避免挤掉较早的记录。单个日志文件最多 1 MiB，最多保留 3 个文件。分享导出文件前仍请自行检查并删除不愿公开的信息；应用不会自动上传日志。
+每条记录包含运行会话和单次操作的关联 ID、步骤及结果；关键步骤记录耗时，失败时附稳定错误码和固定恢复建议。ADB 记录命令类别、超时、退出码和经过保守脱敏及截断的文本摘要；不会写入完整设备序列号、IP、用户目录、ADB 路径、配置、截图或视频字节。活动任务运行期间的高频轮询只记录失败，避免挤掉较早的记录。单个日志文件最多 1 MiB，最多保留 3 个文件。
+
+活动任务暂停或失败时，应用把本次任务会话最近 30 步的时间线写入同一目录的 `activity-timeline.jsonl`（只保留最近一次暂停或失败）：每步记录时间、识别状态与前三个候选评分、执行的安全动作类别、重试次数、错误码及暂停原因。暂停原因只保留应用自身的固定文字，冒号后的设备报错和用户填写的名称会被去掉；不保存截图。导出诊断日志时会一并附上该文件；写入失败只在诊断日志中记一条失败，不影响设备和任务。分享导出文件前仍请自行检查并删除不愿公开的信息；应用不会自动上传日志。
 
 ## 本地开发
 
@@ -104,6 +106,7 @@ src-tauri/src/activity.rs 活动配置、不可逆特征识别与任务状态转
 src-tauri/src/click.rs   单点/矩形随机落点策略
 src-tauri/src/lib.rs    受控 Tauri IPC 命令
 src-tauri/src/diagnostics.rs 本地结构化诊断日志与轮转
+src-tauri/src/timeline.rs 任务会话最近步骤时间线与暂停/失败时落盘
 docs/adr/               架构决策记录
 docs/agents/            代理约定与已裁决事项（decision-log.md）
 .github/                CI、Issue Form 与 PR 模板
@@ -111,7 +114,7 @@ docs/agents/            代理约定与已裁决事项（decision-log.md）
 
 `DeviceManager` 是设备域的唯一入口。Vue 只通过 `src-tauri/src/lib.rs` 注册的 Tauri 命令校准和控制；页面识别、重试、截止时间、任务计数、随机点击及取消均由 Rust 决定。截图与原型视频块均以二进制 IPC 传输，不做 Base64。
 
-领域术语见 [CONTEXT.md](CONTEXT.md)，桌面架构见 [ADR-0001](docs/adr/0001-rust-tauri-desktop.md)，内置 ADB 的来源、隔离和升级取舍见 [ADR-0002](docs/adr/0002-bundle-auditable-adb.md)，实时预览解码原型见 [ADR-0003](docs/adr/0003-prototype-webview2-h264-preview.md)，活动任务所有权见 [ADR-0004](docs/adr/0004-device-manager-owns-activity-runtime.md)，scrcpy-server 采集端见 [ADR-0005](docs/adr/0005-scrcpy-server-live-preview-capture.md)，诊断日志边界见 [ADR-0006](docs/adr/0006-local-diagnostics.md)。
+领域术语见 [CONTEXT.md](CONTEXT.md)，桌面架构见 [ADR-0001](docs/adr/0001-rust-tauri-desktop.md)，内置 ADB 的来源、隔离和升级取舍见 [ADR-0002](docs/adr/0002-bundle-auditable-adb.md)，实时预览解码原型见 [ADR-0003](docs/adr/0003-prototype-webview2-h264-preview.md)，活动任务所有权见 [ADR-0004](docs/adr/0004-device-manager-owns-activity-runtime.md)，scrcpy-server 采集端见 [ADR-0005](docs/adr/0005-scrcpy-server-live-preview-capture.md)，诊断日志边界见 [ADR-0006](docs/adr/0006-local-diagnostics.md)，任务时间线与截图取舍见 [ADR-0007](docs/adr/0007-activity-timeline-without-screenshots.md)。
 
 ## 安全边界
 
