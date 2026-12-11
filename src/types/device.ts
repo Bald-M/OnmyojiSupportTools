@@ -43,7 +43,7 @@ export type TaskStatus = 'idle' | 'navigating' | 'ready' | 'starting' | 'battlin
 export interface ActivityRect { left: number; top: number; width: number; height: number }
 export interface VisualFeature { region: ActivityRect; signature: number[] }
 export interface FeatureAction { features: VisualFeature[]; action: ActivityRect | null }
-export interface RealmRaidOpponent { availableFeatures: VisualFeature[]; action: ActivityRect }
+export interface RealmRaidOpponent { availableFeatures: VisualFeature[]; action: ActivityRect; detail?: FeatureAction | null }
 export type PageRef = { kind: 'state'; value: PageState } | { kind: 'custom'; value: string }
 export type TimingOverride = { minimumMs: number; maximumMs: number } | null
 export interface NavigationPage { id: string; name: string; features: VisualFeature[] }
@@ -64,7 +64,6 @@ export interface ActivityConfig {
     opponents: RealmRaidOpponent[]
     refresh: FeatureAction
     progressRewards: FeatureAction[]
-    attackRequirements: VisualFeature[]
     failureLimit: number
     pauseConditions: { name: string; features: VisualFeature[] }[]
   } | null

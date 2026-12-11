@@ -113,6 +113,7 @@ const jumpFromKey = ref('')
 const jumpToKey = ref('')
 const selectedConfigId = ref('')
 const selectedCalibrationState = ref<PageState>('activityEntry')
+const detailOpponentIndex = ref(0)
 const targetRuns = ref(1)
 const resumePreview = ref<RecognitionResult | null>(null)
 const recognitionPreview = ref<RecognitionResult | null>(null)
@@ -121,6 +122,9 @@ const overrideDelayMaximum = ref<number | null>(null)
 const overridePressMinimum = ref<number | null>(null)
 const overridePressMaximum = ref<number | null>(null)
 const draftConfig = ref<ActivityConfig | null>(null)
+watch(() => [draftConfig.value?.id, draftConfig.value?.realmRaid?.opponents.length ?? 0] as const, ([, count], previous) => {
+  if (draftConfig.value?.id !== previous?.[0] || detailOpponentIndex.value >= count) detailOpponentIndex.value = 0
+})
 const gaugeSourceName = ref('探索地图')
 const ticketReading = ref<TicketGaugeReading | null>(null)
 const nowMs = ref(Date.now())
@@ -371,7 +375,6 @@ function ensureDraft(): ActivityConfig | null {
       opponents: [],
       refresh: { features: [], action: null },
       progressRewards: [],
-      attackRequirements: [],
       failureLimit: 3,
       pauseConditions: [],
     },
@@ -472,12 +475,28 @@ function addProgressRewardFeature() {
   })
 }
 
+function detailOpponent() {
+  const draft = ensureDraft()
+  const opponent = draft?.kind === 'realmRaid' ? draft.realmRaid?.opponents[detailOpponentIndex.value] : undefined
+  if (!opponent) return null
+  opponent.detail ??= { features: [], action: null }
+  return opponent.detail
+}
+
+function setOpponentAttackAction() {
+  const rect = selectedRect(); const detail = rect ? detailOpponent() : null
+  if (!rect || !detail) { setStatus('error', '请先在九宫格添加对手区域，再在该对手的详情面板框选进攻按钮。'); return }
+  detail.action = rect
+  setStatus('success', `已设置第 ${detailOpponentIndex.value + 1} 个对手的进攻区域。`)
+}
+
 function addAttackRequirement() {
-  const rect = selectedRect(); const draft = ensureDraft()
-  if (!rect || draft?.kind !== 'realmRaid' || !draft.realmRaid) { setStatus('error', '请在对手详情页框选进攻门禁特征。'); return }
+  const rect = selectedRect(); const detail = rect ? detailOpponent() : null
+  if (!rect || !detail) { setStatus('error', '请先在九宫格添加对手区域，再在该对手的详情面板框选进攻门禁特征。'); return }
+  const index = detailOpponentIndex.value
   void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
-    draft.realmRaid!.attackRequirements.push(feature)
-    setStatus('success', `已添加第 ${draft.realmRaid!.attackRequirements.length} 项进攻门禁特征。`)
+    detail.features.push(feature)
+    setStatus('success', `已为第 ${index + 1} 个对手添加第 ${detail.features.length} 项进攻门禁特征。`)
   })
 }
 
@@ -1459,16 +1478,21 @@ onBeforeUnmount(() => {
           </select>
           <p class="safety-note">先刷新截图并框选稳定区域。特征只有 4×4 色彩统计，无法还原画面。</p>
           <p v-if="draftConfig?.kind === 'hardExploration' && selectedCalibrationState === 'reward'" class="safety-note">请框选只在胜利结算出现的内容（如掉落图标），避免失败页被识别为胜利。</p>
+          <p v-if="draftConfig?.kind === 'realmRaid' && selectedCalibrationState === 'opponent'" class="safety-note">详情面板会贴着被点的对手弹出：识别区域请选与面板位置无关的内容（如被压暗的标题）；再逐个点开九个对手，为每个对手设置进攻区域并添加目标详情和消耗 1 两项门禁。</p>
           <div class="activity-actions">
             <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addCalibrationFeature">添加识别区域</button>
-            <button v-if="!['battling', 'challenge', 'chapterMap'].includes(selectedCalibrationState)" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setCalibrationAction">设为动作区域</button>
+            <button v-if="!['battling', 'challenge', 'chapterMap'].includes(selectedCalibrationState) && !(selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid')" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setCalibrationAction">设为动作区域</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addRealmRaidOpponentAction">添加对手区域</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.realmRaid?.opponents.length || Boolean(busy)" @click="addOpponentAvailabilityFeature">添加当前对手可挑战特征</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setRealmRaidRefreshAction">设为刷新区域</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addRefreshAvailabilityFeature">添加刷新可用特征</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addProgressRewardAction">添加 3/6/9 奖励区域</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.realmRaid?.progressRewards.length || Boolean(busy)" @click="addProgressRewardFeature">添加当前奖励可领取特征</button>
-            <button v-if="selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addAttackRequirement">添加进攻门禁特征</button>
+            <select v-if="selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid'" id="detail-opponent" v-model.number="detailOpponentIndex" aria-label="详情面板所属对手" :disabled="!draftConfig.realmRaid?.opponents.length || Boolean(busy)">
+              <option v-for="(opponent, index) in draftConfig.realmRaid?.opponents" :key="index" :value="index">第 {{ index + 1 }} 个对手{{ opponent.detail?.action && opponent.detail.features.length >= 2 ? '（已校准）' : '' }}</option>
+            </select>
+            <button v-if="selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.realmRaid?.opponents.length || Boolean(busy)" @click="setOpponentAttackAction">设为该对手进攻区域</button>
+            <button v-if="selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.realmRaid?.opponents.length || Boolean(busy)" @click="addAttackRequirement">添加该对手进攻门禁特征</button>
             <button v-if="selectedCalibrationState === 'stageEntry' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationChapterEntryFeature">添加第 28 章入口特征</button>
             <button v-if="selectedCalibrationState === 'chapterEntry' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationChapterRequirement">添加章节与困难门禁特征</button>
             <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationTarget">添加普通目标区域</button>
@@ -1528,7 +1552,7 @@ onBeforeUnmount(() => {
           <label v-if="draftConfig?.kind === 'hardExploration' && draftConfig.exploration" for="exploration-failure-limit">连续失败暂停上限（需校准失败结算）</label>
           <input v-if="draftConfig?.kind === 'hardExploration' && draftConfig.exploration" id="exploration-failure-limit" v-model.number="draftConfig.exploration.failureLimit" type="number" min="1" max="9" step="1" />
           <ul v-if="draftConfig" class="calibration-summary">
-            <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ profile.action ? '进攻区域已设置' : '缺少进攻区域' }} · {{ draftConfig.realmRaid?.attackRequirements.length || 0 }} / 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} 个固定目标区域（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征） · {{ draftConfig.exploration?.markers.length || 0 }} 个目标标志 · {{ draftConfig.exploration?.searchArea ? '搜索区域已设置' : '未设搜索区域' }} · {{ draftConfig.exploration?.chapterEnd?.action && draftConfig.exploration.chapterEnd.features.length ? '章节结束宝箱已设置' : '未设章节结束宝箱' }}</span><span v-else-if="profile.state === 'defeat' && draftConfig.kind === 'hardExploration'"> · 可选 · {{ profile.action ? '动作已设置' : '缺少动作' }}</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span><span v-if="profile.requireStable"> · 等待稳定</span></li>
+            <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.filter(item => item.detail?.action && item.detail.features.length >= 2).length || 0 }} / 9 个对手已校准进攻区域和 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} 个固定目标区域（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征） · {{ draftConfig.exploration?.markers.length || 0 }} 个目标标志 · {{ draftConfig.exploration?.searchArea ? '搜索区域已设置' : '未设搜索区域' }} · {{ draftConfig.exploration?.chapterEnd?.action && draftConfig.exploration.chapterEnd.features.length ? '章节结束宝箱已设置' : '未设章节结束宝箱' }}</span><span v-else-if="profile.state === 'defeat' && draftConfig.kind === 'hardExploration'"> · 可选 · {{ profile.action ? '动作已设置' : '缺少动作' }}</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span><span v-if="profile.requireStable"> · 等待稳定</span></li>
             <li v-for="page in draftConfig.navigation.pages" :key="page.id">导航页面“{{ page.name }}”：{{ page.features.length }} 个识别区域 <button class="button secondary" type="button" @click="removeNavigationPage(page.id)">删除</button></li>
             <li v-for="(edge, index) in draftConfig.navigation.edges" :key="`${pageRefKey(edge.from)}>${pageRefKey(edge.to)}`">跳转：{{ pageRefLabel(edge.from, draftConfig) }} → {{ pageRefLabel(edge.to, draftConfig) }} <button class="button secondary" type="button" @click="removeNavigationJump(index)">删除</button></li>
             <li v-for="popup in draftConfig.knownPopups" :key="popup.name">弹窗“{{ popup.name }}”：{{ popup.page ? pageRefLabel(popup.page, draftConfig) : '全局' }}</li>

@@ -780,13 +780,17 @@ describe('desktop device workflow', () => {
           await wrapper.findAll('button').find((button) => button.text() === '添加当前奖励可领取特征')!.trigger('click')
           await flushPromises()
         }
-      } else if (state !== 'battling') {
-        await wrapper.findAll('button').find((button) => button.text() === '设为动作区域')!.trigger('click')
-        if (state === 'opponent') {
-          await wrapper.findAll('button').find((button) => button.text() === '添加进攻门禁特征')!.trigger('click')
-          await wrapper.findAll('button').find((button) => button.text() === '添加进攻门禁特征')!.trigger('click')
+      } else if (state === 'opponent') {
+        expect(wrapper.findAll('button').some((button) => button.text() === '设为动作区域')).toBe(false)
+        for (let index = 0; index < 9; index += 1) {
+          await wrapper.get('#detail-opponent').setValue(String(index))
+          await wrapper.findAll('button').find((button) => button.text() === '设为该对手进攻区域')!.trigger('click')
+          await wrapper.findAll('button').find((button) => button.text() === '添加该对手进攻门禁特征')!.trigger('click')
+          await wrapper.findAll('button').find((button) => button.text() === '添加该对手进攻门禁特征')!.trigger('click')
           await flushPromises()
         }
+      } else if (state !== 'battling') {
+        await wrapper.findAll('button').find((button) => button.text() === '设为动作区域')!.trigger('click')
       }
     }
     await wrapper.findAll('button').find(button => button.text() === '添加弹窗识别区域')!.trigger('click')
@@ -799,14 +803,15 @@ describe('desktop device workflow', () => {
     expect(saved.kind).toBe('realmRaid')
     expect(saved.states).toHaveLength(8)
     expect(saved.states.every((profile) => profile.features.length === 1)).toBe(true)
-    expect(saved.states.filter((profile) => !['battling', 'challenge'].includes(profile.state)).every((profile) => profile.action)).toBe(true)
+    expect(saved.states.filter((profile) => !['battling', 'challenge', 'opponent'].includes(profile.state)).every((profile) => profile.action)).toBe(true)
+    expect(saved.states.find((profile) => profile.state === 'opponent')?.action).toBeNull()
     expect(saved.states.find((profile) => profile.state === 'battling')?.action).toBeNull()
     expect(saved.realmRaid?.opponents).toHaveLength(9)
     expect(saved.realmRaid?.opponents.every((opponent) => opponent.availableFeatures.length === 1)).toBe(true)
     expect(saved.realmRaid?.refresh.action).toEqual({ left: 100, top: 50, width: 200, height: 100 })
     expect(saved.realmRaid?.refresh.features).toHaveLength(1)
     expect(saved.realmRaid?.progressRewards).toHaveLength(3)
-    expect(saved.realmRaid?.attackRequirements).toHaveLength(2)
+    expect(saved.realmRaid?.opponents.every((opponent) => opponent.detail?.action && opponent.detail.features.length === 2)).toBe(true)
     expect(saved.knownPopups[0]?.closeAction).toEqual({ left: 100, top: 50, width: 200, height: 100 })
     expect(saved.knownPopups[0]?.features).toHaveLength(1)
     expect(device.calibrateActivityFeature).toHaveBeenLastCalledWith({ left: 100, top: 50, width: 200, height: 100 })

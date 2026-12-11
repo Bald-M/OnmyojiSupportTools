@@ -200,6 +200,10 @@ pub struct FeatureAction {
 pub struct RealmRaidOpponent {
     pub available_features: Vec<VisualFeature>,
     pub action: Rect,
+    /// The detail panel the game opens next to this opponent's card: its features are the
+    /// attack requirements (target detail, "cost 1") and its action is the attack button.
+    #[serde(default)]
+    pub detail: Option<FeatureAction>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -215,7 +219,6 @@ pub struct RealmRaidConfig {
     pub opponents: Vec<RealmRaidOpponent>,
     pub refresh: FeatureAction,
     pub progress_rewards: Vec<FeatureAction>,
-    pub attack_requirements: Vec<VisualFeature>,
     pub failure_limit: u8,
     #[serde(default)]
     pub pause_conditions: Vec<RealmRaidPauseCondition>,
@@ -601,8 +604,10 @@ impl ActivityConfig {
             }
             let uses_dynamic_action = matches!(
                 (self.kind, profile.state),
-                (ActivityKind::RealmRaid, PageState::Challenge)
-                    | (ActivityKind::HardExploration, PageState::ChapterMap)
+                (
+                    ActivityKind::RealmRaid,
+                    PageState::Challenge | PageState::Opponent
+                ) | (ActivityKind::HardExploration, PageState::ChapterMap)
             );
             if profile.state != PageState::Battling
                 && !uses_dynamic_action
@@ -765,14 +770,24 @@ impl ActivityConfig {
                     reward_action.validate(self.frame)?;
                     validate_features(&reward.features, self.frame)?;
                 }
-                if realm_raid.attack_requirements.len() < 2 {
-                    return Err(AppError::new(
-                        "REALM_RAID_ATTACK_INVALID",
-                        "进攻前至少需要目标详情和消耗 1 两项特征",
-                        "请在对手详情页添加两项进攻门禁特征",
-                    ));
+                for (index, opponent) in realm_raid.opponents.iter().enumerate() {
+                    let detail = opponent
+                        .detail
+                        .as_ref()
+                        .filter(|detail| detail.features.len() >= 2 && detail.action.is_some())
+                        .ok_or_else(|| {
+                            AppError::new(
+                                "REALM_RAID_ATTACK_INVALID",
+                                format!(
+                                    "第 {} 个对手缺少详情面板的进攻区域或两项进攻门禁",
+                                    index + 1
+                                ),
+                                "请点开该对手，在对手详情页为它设置进攻区域并添加目标详情和消耗 1 两项门禁",
+                            )
+                        })?;
+                    detail.action.expect("checked above").validate(self.frame)?;
+                    validate_features(&detail.features, self.frame)?;
                 }
-                validate_features(&realm_raid.attack_requirements, self.frame)?;
                 if !(1..=9).contains(&realm_raid.failure_limit) {
                     return Err(AppError::new(
                         "REALM_RAID_FAILURE_LIMIT_INVALID",
@@ -2335,6 +2350,10 @@ mod tests {
                 RealmRaidOpponent {
                     available_features: config.states[0].features.clone(),
                     action: config.states[0].features[0].region,
+                    detail: Some(FeatureAction {
+                        features: vec![config.states[0].features[0].clone(); 2],
+                        action: Some(config.states[0].features[0].region),
+                    }),
                 };
                 8
             ],
@@ -2349,7 +2368,6 @@ mod tests {
                 };
                 3
             ],
-            attack_requirements: vec![config.states[0].features[0].clone(); 2],
             failure_limit: 3,
             pause_conditions: vec![],
         });
@@ -2366,7 +2384,25 @@ mod tests {
             .push(RealmRaidOpponent {
                 available_features: config.states[0].features.clone(),
                 action: config.states[0].features[0].region,
+                detail: None,
             });
+        let error = config.validate().unwrap_err();
+        assert_eq!(error.code, "REALM_RAID_ATTACK_INVALID");
+        assert!(error.message.contains("第 9 个对手"));
+        config.realm_raid.as_mut().unwrap().opponents[8].detail = Some(FeatureAction {
+            features: vec![config.states[0].features[0].clone()],
+            action: Some(config.states[0].features[0].region),
+        });
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "REALM_RAID_ATTACK_INVALID"
+        );
+        config.realm_raid.as_mut().unwrap().opponents[8]
+            .detail
+            .as_mut()
+            .unwrap()
+            .features
+            .push(config.states[0].features[0].clone());
         assert!(config.validate().is_ok());
     }
 
