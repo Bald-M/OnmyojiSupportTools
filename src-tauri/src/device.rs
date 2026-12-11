@@ -50,6 +50,9 @@ const STABLE_WAIT_LIMIT: Duration = Duration::from_secs(10);
 /// Taps start in-game transitions (battle entry, result animations) whose frames belong to
 /// no calibrated page; no input is sent while waiting.
 const TRANSITION_GRACE: Duration = Duration::from_secs(30);
+/// How long the task stays on the chapter map after tapping a target before it searches and taps
+/// once more; by then the character has long stopped walking without starting a battle.
+const CHAPTER_MAP_RETRY_AFTER: Duration = Duration::from_secs(15);
 
 #[async_trait]
 trait ActivityRuntime: Send + Sync {
@@ -406,6 +409,10 @@ struct RuntimeState {
     unrecognized_since: Option<tokio::time::Instant>,
     /// Whether the task has sent a tap since it started, switched loop phase or resumed.
     tapped_since_resume: bool,
+    /// When the last chapter map target was tapped, for the single retry after a missed tap.
+    chapter_map_tapped_at: Option<tokio::time::Instant>,
+    /// Whether the single retry on the current chapter map was already sent.
+    chapter_map_retried: bool,
     handled_popups: u8,
     /// Consecutive failed or invalid captures in the activity session. Unlike the
     /// shared `retry_count`, any valid capture resets it, so isolated black frames
@@ -488,6 +495,8 @@ impl RuntimeState {
         self.stable_wait = None;
         self.unrecognized_since = None;
         self.tapped_since_resume = false;
+        self.chapter_map_tapped_at = None;
+        self.chapter_map_retried = false;
     }
 
     /// Resets per-step runtime state and applies `config`'s timing when a session or loop phase
@@ -503,6 +512,8 @@ impl RuntimeState {
         self.stable_wait = None;
         self.unrecognized_since = None;
         self.tapped_since_resume = false;
+        self.chapter_map_tapped_at = None;
+        self.chapter_map_retried = false;
         self.handled_popups = 0;
         self.capture_failures = 0;
         self.ticket_waits = 0;
@@ -1527,6 +1538,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.tapped_since_resume = false;
+        state.chapter_map_tapped_at = None;
+        state.chapter_map_retried = false;
         state.activity_session.clone()
     }
 
@@ -1540,6 +1553,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.tapped_since_resume = false;
+        state.chapter_map_tapped_at = None;
+        state.chapter_map_retried = false;
         state.handled_popups = 0;
         state.activity_session.clone()
     }
@@ -1665,6 +1680,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.tapped_since_resume = false;
+        state.chapter_map_tapped_at = None;
+        state.chapter_map_retried = false;
         Ok(state.activity_session.clone())
     }
 
@@ -2014,28 +2031,48 @@ impl DeviceManager {
         } else if let Some(exploration) = config.exploration.as_ref()
             && page == crate::activity::PageState::ChapterMap
         {
+            // Set when the retry did not start a battle either: leave and enter the chapter again.
+            let mut leave_now = false;
             {
                 // A target or the chapter-end chest was already tapped on this chapter map: wait
                 // for the next page instead of tapping again while the character is walking.
-                let state = self.state.read().await;
+                // One retry is allowed once the character has had time to reach the target
+                // without a battle starting; after a failed retry the task leaves the chapter.
+                // Leaving the chapter is never retried.
+                let mut state = self.state.write().await;
                 if state.activity_session.current_state == Some(page)
-                    && state
-                        .activity_session
-                        .last_safe_action
-                        .as_ref()
-                        .is_some_and(is_chapter_map_action)
+                    && let Some(action) = state.activity_session.last_safe_action.clone()
+                    && is_chapter_map_action(&action)
                 {
-                    return Ok(state.activity_session.clone());
+                    let missed = action != SafeAction::ExplorationLeave
+                        && state.chapter_map_tapped_at.is_some_and(|at| {
+                            self.activity_runtime.now().saturating_duration_since(at)
+                                >= CHAPTER_MAP_RETRY_AFTER
+                        });
+                    if !missed {
+                        return Ok(state.activity_session.clone());
+                    }
+                    if state.chapter_map_retried {
+                        leave_now = true;
+                    } else {
+                        state.chapter_map_retried = true;
+                        // The same target may be chosen again.
+                        state.activity_session.last_safe_action = None;
+                    }
                 }
             }
             let mut chosen = None;
             for (index, target) in exploration.targets.iter().enumerate() {
+                if leave_now {
+                    break;
+                }
                 if features_match(&bytes, &target.features, config.matching.threshold)? {
                     chosen = Some((target.action, SafeAction::ExplorationTarget(index as u8)));
                     break;
                 }
             }
             if chosen.is_none()
+                && !leave_now
                 && let Some(area) = exploration.search_area
                 && !exploration.markers.is_empty()
             {
@@ -2067,6 +2104,7 @@ impl DeviceManager {
                 }
             }
             if chosen.is_none()
+                && !leave_now
                 && let Some(chapter_end) = &exploration.chapter_end
                 && features_match(&bytes, &chapter_end.features, config.matching.threshold)?
             {
@@ -2074,7 +2112,35 @@ impl DeviceManager {
                     .action
                     .map(|action| (action, SafeAction::ExplorationChapterEnd));
             }
+            if chosen.is_none() {
+                // Nothing left in view: leave through the calibrated jump back to the chapter
+                // popup, which enters the chapter again like the chest does.
+                chosen = config
+                    .navigation_edges()
+                    .into_iter()
+                    .find(|edge| {
+                        edge.from == PageRef::State(crate::activity::PageState::ChapterMap)
+                            && edge.to == PageRef::State(crate::activity::PageState::ChapterEntry)
+                    })
+                    .map(|edge| (edge.action, SafeAction::ExplorationLeave));
+                if chosen.is_some()
+                    && self
+                        .state
+                        .read()
+                        .await
+                        .activity_session
+                        .left_chapter_without_battle()
+                {
+                    return Ok(self
+                        .pause_activity("退出并重新进入章节后仍没有可信目标")
+                        .await);
+                }
+            }
             let Some((action, key)) = chosen else {
+                if leave_now {
+                    // No calibrated way out: keep waiting until the step deadline pauses.
+                    return Ok(self.state.read().await.activity_session.clone());
+                }
                 {
                     // Count a settlement that returned to this empty map before pausing, so the
                     // last run of the budget completes instead of pausing one run short.
@@ -2148,6 +2214,8 @@ impl DeviceManager {
                     state.pause_activity_session("连续失败达到安全上限，请检查阵容或对手");
                 }
                 state.handled_popups = 0;
+                state.chapter_map_tapped_at = None;
+                state.chapter_map_retried = false;
                 state.activity_deadline = Some(
                     self.activity_runtime.now()
                         + Duration::from_secs(match page {
@@ -2169,7 +2237,10 @@ impl DeviceManager {
             let phase_ended = (session.status != TaskStatus::Paused
                 && page == crate::activity::PageState::ChapterEntry
                 && in_loop_phase(LoopPhase::Exploration)
-                && session.last_safe_action == Some(SafeAction::ExplorationChapterEnd))
+                && matches!(
+                    session.last_safe_action,
+                    Some(SafeAction::ExplorationChapterEnd | SafeAction::ExplorationLeave)
+                ))
                 || (session.status == TaskStatus::Completed && in_loop_phase(LoopPhase::RealmRaid));
             if phase_ended {
                 session.status = TaskStatus::Navigating;
@@ -2252,6 +2323,9 @@ impl DeviceManager {
             state.activity_session.record_click(click);
             state.tapped_since_resume = true;
             state.activity_session.last_safe_action = Some(action_key.clone());
+            if is_chapter_map_action(&action_key) {
+                state.chapter_map_tapped_at = Some(self.activity_runtime.now());
+            }
             let runtime = &mut *state;
             runtime
                 .activity_timeline
@@ -2405,6 +2479,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.tapped_since_resume = false;
+        state.chapter_map_tapped_at = None;
+        state.chapter_map_retried = false;
         Ok(state.activity_session.clone())
     }
 
@@ -3154,6 +3230,7 @@ fn is_chapter_map_action(action: &SafeAction) -> bool {
         SafeAction::ExplorationTarget(_)
             | SafeAction::ExplorationMarker(_)
             | SafeAction::ExplorationChapterEnd
+            | SafeAction::ExplorationLeave
     )
 }
 
@@ -3604,11 +3681,11 @@ mod tests {
     use super::ProcessRunner;
     use super::{
         ActivityRuntime, AdbCandidate, AdbServerIdentity, AdbServerProbe, AdbServerStatusProto,
-        AdbSource, AppError, BundledAdbDistribution, BundledAdbFile, CommandOutput, CommandRunner,
-        ConnectEndpoint, DeviceManager, DeviceStatus, DeviceSummary, DiscoveredMuMuInstance,
-        LocalEmulatorDiscovery, MuMuDiscovery, Point, TRANSITION_GRACE, enrich_devices,
-        ensure_bundled_server_port_available, ensure_success, ensure_visible_frame, parse_devices,
-        parse_endpoint, query_adb_server_identity, select_initial_adb, strings,
+        AdbSource, AppError, BundledAdbDistribution, BundledAdbFile, CHAPTER_MAP_RETRY_AFTER,
+        CommandOutput, CommandRunner, ConnectEndpoint, DeviceManager, DeviceStatus, DeviceSummary,
+        DiscoveredMuMuInstance, LocalEmulatorDiscovery, MuMuDiscovery, Point, TRANSITION_GRACE,
+        enrich_devices, ensure_bundled_server_port_available, ensure_success, ensure_visible_frame,
+        parse_devices, parse_endpoint, query_adb_server_identity, select_initial_adb, strings,
         validate_bundled_adb_files, validate_png,
     };
     use crate::activity::{
@@ -6491,6 +6568,163 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hard_exploration_leaves_an_empty_chapter_map_and_enters_the_chapter_again() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        let leave = Rect {
+            left: 0,
+            top: 12,
+            width: 4,
+            height: 4,
+        };
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: leave,
+            click_delay: None,
+            press_duration: None,
+        });
+        // The exit confirmation only belongs to the chapter map.
+        let confirm = solid_png([90, 30, 160]);
+        config.known_popups.push(KnownPopup {
+            name: "退出确认".into(),
+            features: vec![whole_frame_feature(&confirm)],
+            close_action: Rect {
+                left: 8,
+                top: 8,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::ChapterMap)),
+        });
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            // Nothing left in view: tap the calibrated exit and confirm it.
+            (chapter_map(None, false), true),
+            (confirm.clone(), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((5, 8)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            (chapter_map(Some((1, 1)), false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-leave.json", config, 2, &script).await;
+
+        assert_eq!(session.completed_runs, 2);
+        assert_eq!(session.status, TaskStatus::Completed);
+        assert_eq!(taps.len(), 12);
+        assert!(inside(tap_point(&taps[6]), 0, 12));
+        assert!(inside(tap_point(&taps[7]), 8, 8));
+        assert!(inside(tap_point(&taps[9]), 5, 8));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_waits_after_leaving_instead_of_tapping_the_exit_again() {
+        let pages = exploration_pages();
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: Rect {
+                left: 0,
+                top: 12,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+        });
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(None, false), true),
+            // Still on the map while the exit animates: no second tap.
+            (chapter_map(None, false), false),
+            (chapter_map(Some((2, 2)), false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-leave-wait.json", config, 1, &script).await;
+
+        assert_ne!(session.status, TaskStatus::Paused);
+        assert_eq!(taps.len(), 4);
+        assert!(inside(tap_point(&taps[3]), 0, 12));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_when_the_chapter_is_still_empty_after_re_entering() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: Rect {
+                left: 0,
+                top: 12,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+        });
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(None, false), true),
+            (page(PageState::ChapterEntry), true),
+            // Entered again and still nothing to fight: pause before leaving a second time.
+            (chapter_map(None, false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-leave-empty.json", config, 1, &script).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("重新进入"));
+        assert_eq!(taps.len(), 5);
+    }
+
+    #[tokio::test]
     async fn hard_exploration_completes_the_last_run_on_a_map_with_nothing_left_to_tap() {
         let pages = exploration_pages();
         let page = |state: PageState| {
@@ -6667,6 +6901,204 @@ mod tests {
         )
         .await;
         (manager, runner, runtime)
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_retries_a_missed_target_once_after_the_character_stops() {
+        let directory = tempfile::tempdir().unwrap();
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let map = page(PageState::ChapterMap);
+        let frames = [
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (map.clone(), true),
+            (map.clone(), false),
+            (map.clone(), true),
+            (map.clone(), false),
+            (page(PageState::BattleReady), true),
+        ];
+        let mut outputs = Vec::new();
+        for (frame, tapped) in &frames {
+            outputs.push(success_bytes(frame));
+            if *tapped {
+                outputs.push(success(""));
+            }
+        }
+        // A tap area wide enough for the retry to land on a different final point.
+        let mut config = exploration_config(&pages);
+        config.exploration.as_mut().unwrap().targets[0].action = Rect {
+            left: 8,
+            top: 8,
+            width: 4,
+            height: 4,
+        };
+        let runtime = Arc::new(FakeActivityRuntime::new(5));
+        let (manager, runner) =
+            navigation_session(&directory, config, outputs, Some(runtime.clone())).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(swipe_count(&runner).await, 4);
+
+        // Still walking: no second tap before the retry delay.
+        runtime.advance(CHAPTER_MAP_RETRY_AFTER - Duration::from_millis(1));
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 4);
+
+        // Still on the map once the character has stopped: search and tap once more.
+        runtime.advance(Duration::from_millis(1));
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 5);
+
+        // Only one retry per map arrival.
+        runtime.advance(CHAPTER_MAP_RETRY_AFTER * 2);
+        let waiting = manager.advance_activity().await.unwrap();
+        assert_ne!(waiting.status, TaskStatus::Paused);
+        assert_eq!(swipe_count(&runner).await, 5);
+
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.current_state, Some(PageState::BattleReady));
+        assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_leaves_and_re_enters_when_the_retry_starts_no_battle_either() {
+        let directory = tempfile::tempdir().unwrap();
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: Rect {
+                left: 0,
+                top: 12,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+        });
+        // A marker that never starts a battle, like a false match on an empty map.
+        let map = chapter_map(Some((2, 2)), false);
+        let frames = [
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (map.clone(), true),
+            (map.clone(), true),
+            (map.clone(), true),
+            (page(PageState::ChapterEntry), true),
+            (map.clone(), true),
+            (map.clone(), true),
+            (map.clone(), false),
+        ];
+        let mut outputs = Vec::new();
+        for (frame, tapped) in &frames {
+            outputs.push(success_bytes(frame));
+            if *tapped {
+                outputs.push(success(""));
+            }
+        }
+        let runtime = Arc::new(FakeActivityRuntime::new(5));
+        let (manager, runner) =
+            navigation_session(&directory, config, outputs, Some(runtime.clone())).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
+        // The retry 15 s after the first tap.
+        runtime.advance(CHAPTER_MAP_RETRY_AFTER);
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 5);
+
+        // The retry started no battle either: leave the chapter instead of waiting to time out.
+        runtime.advance(CHAPTER_MAP_RETRY_AFTER);
+        let leaving = manager.advance_activity().await.unwrap();
+        assert_eq!(leaving.last_safe_action, Some(SafeAction::ExplorationLeave));
+        let calls = swipes(&runner.calls().await);
+        assert_eq!(calls.len(), 6);
+        assert!(inside(tap_point(&calls[5]), 0, 12));
+
+        // Enter again; the same miss after re-entering pauses instead of leaving again.
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        runtime.advance(CHAPTER_MAP_RETRY_AFTER);
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 9);
+        runtime.advance(CHAPTER_MAP_RETRY_AFTER);
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("重新进入"));
+        assert_eq!(swipe_count(&runner).await, 9);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_never_retries_leaving_the_chapter() {
+        let directory = tempfile::tempdir().unwrap();
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: Rect {
+                left: 0,
+                top: 12,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+        });
+        let frames = [
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(None, false), true),
+            (chapter_map(None, false), false),
+        ];
+        let mut outputs = Vec::new();
+        for (frame, tapped) in &frames {
+            outputs.push(success_bytes(frame));
+            if *tapped {
+                outputs.push(success(""));
+            }
+        }
+        let runtime = Arc::new(FakeActivityRuntime::new(5));
+        let (manager, runner) =
+            navigation_session(&directory, config, outputs, Some(runtime.clone())).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
+        runtime.advance(CHAPTER_MAP_RETRY_AFTER * 2);
+        let session = manager.advance_activity().await.unwrap();
+        assert_ne!(session.status, TaskStatus::Paused);
+        assert_eq!(swipe_count(&runner).await, 4);
     }
 
     #[tokio::test]
