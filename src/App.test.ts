@@ -808,6 +808,39 @@ describe('desktop device workflow', () => {
     expect(wrapper.get('[data-testid="capture-button"]').attributes('disabled')).toBeUndefined()
   })
 
+  it('records other ticket counts over the full reading region only after the full reading', async () => {
+    device.calibrateActivityFeature.mockResolvedValue({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(12) })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    const image = wrapper.get('img').element as HTMLImageElement
+    Object.defineProperties(image, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 500 } })
+    await wrapper.get('img').trigger('load')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500, x: 0, y: 0, toJSON: () => ({}) })
+    await pointer(stage.element, 'pointerdown', 100, 50)
+    await pointer(stage.element, 'pointerup', 300, 150)
+    await wrapper.findAll('button').find((button) => button.text() === '新建配置')!.trigger('click')
+    await wrapper.get('#gauge-source').setValue('探索地图')
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+
+    await button('记录其他张数读数').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.status-bar').text()).toContain('请先在 30/30 时记录满额读数')
+    expect(device.calibrateActivityFeature).not.toHaveBeenCalled()
+
+    await button('记录 30/30 读数').trigger('click')
+    await flushPromises()
+    await pointer(stage.element, 'pointerdown', 400, 300)
+    await pointer(stage.element, 'pointerup', 500, 400)
+    await button('记录其他张数读数').trigger('click')
+    await flushPromises()
+    expect(device.calibrateActivityFeature).toHaveBeenLastCalledWith({ left: 100, top: 50, width: 200, height: 100 })
+    expect(wrapper.text()).toContain('其他张数 1 个')
+    wrapper.unmount()
+  })
+
   it('reads the ticket gauge on a second frame and marks stale evidence', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'Date'] })
     try {

@@ -401,16 +401,21 @@ struct RuntimeState {
     activity_timeline: ActivityTimeline,
     /// Increments on every stored screenshot frame so two reads can tell frames apart.
     frame_generation: u64,
+    /// Runtime clock when the current frame was captured; confirmation windows use it.
+    frame_instant: Option<tokio::time::Instant>,
+    /// Increments on every activity configuration save or delete.
+    config_revision: u64,
     ticket_gauge: Option<TicketGaugeObservation>,
 }
 
 /// How long a ticket gauge reading counts as current evidence after its frame was captured.
 const TICKET_EVIDENCE_TTL_MS: u64 = 10_000;
-/// Longest gap between two reads whose frames may confirm each other.
+/// Longest gap between the captures of two consecutive frames that may confirm each other.
 const TICKET_CONFIRMATION_WINDOW: Duration = Duration::from_secs(5);
 
 struct TicketGaugeObservation {
     config_id: String,
+    config_revision: u64,
     frame_generation: u64,
     observed_at: tokio::time::Instant,
     raw: TicketGaugeEvaluation,
@@ -1056,6 +1061,7 @@ impl DeviceManager {
         });
         state.last_frame_bytes = Some(output.stdout.clone());
         state.frame_generation = state.frame_generation.wrapping_add(1);
+        state.frame_instant = Some(self.activity_runtime.now());
         Ok(output.stdout)
     }
 
@@ -1197,6 +1203,7 @@ impl DeviceManager {
             .retain(|item| item.id != config.id);
         state.config.activity_configs.push(config);
         state.ticket_gauge = None;
+        state.config_revision = state.config_revision.wrapping_add(1);
         if changed_active {
             state.pause_activity_session("正在使用的活动配置已修改");
             state.click_generation = state.click_generation.wrapping_add(1);
@@ -1215,6 +1222,7 @@ impl DeviceManager {
         }
         state.config.activity_configs.retain(|item| item.id != id);
         state.ticket_gauge = None;
+        state.config_revision = state.config_revision.wrapping_add(1);
         self.save_config(&state.config)?;
         Ok(state.config.activity_configs.clone())
     }
@@ -1261,7 +1269,7 @@ impl DeviceManager {
     /// Judges the current frame's ticket counter. A definite verdict needs this frame and the
     /// previously read frame, captured within the confirmation window, to agree.
     pub async fn read_ticket_gauge(&self, config_id: &str) -> Result<TicketGaugeReading, AppError> {
-        let (config, bytes, frame, generation, cached) = {
+        let (config, bytes, frame, generation, revision, frame_instant, cached) = {
             let state = self.state.read().await;
             let config = state
                 .config
@@ -1283,15 +1291,36 @@ impl DeviceManager {
                     "请刷新截图",
                 ));
             };
+            if state.active_device_serial.as_deref() != Some(frame.device_serial.as_str()) {
+                return Err(AppError::new(
+                    "FRAME_REQUIRED",
+                    "当前截图不属于活动设备",
+                    "请刷新截图后再读取挑战券",
+                ));
+            }
             let generation = state.frame_generation;
+            let revision = state.config_revision;
+            let frame_instant = state
+                .frame_instant
+                .unwrap_or_else(|| self.activity_runtime.now());
             let cached = state
                 .ticket_gauge
                 .as_ref()
                 .filter(|observation| {
-                    observation.config_id == config_id && observation.frame_generation == generation
+                    observation.config_id == config_id
+                        && observation.config_revision == revision
+                        && observation.frame_generation == generation
                 })
                 .map(|observation| observation.reading.clone());
-            (config, bytes.clone(), frame.clone(), generation, cached)
+            (
+                config,
+                bytes.clone(),
+                frame.clone(),
+                generation,
+                revision,
+                frame_instant,
+                cached,
+            )
         };
         if let Some(mut reading) = cached {
             reading.switch_allowed = reading.allows_switch(epoch_millis());
@@ -1301,26 +1330,24 @@ impl DeviceManager {
         // configuration changed meanwhile.
         let raw = evaluate_ticket_gauge(&bytes, &config)?;
         let mut state = self.state.write().await;
-        if state.frame_generation != generation
-            || !state
-                .config
-                .activity_configs
-                .iter()
-                .any(|item| item.id == config_id)
-        {
+        if state.frame_generation != generation || state.config_revision != revision {
             return Err(AppError::new(
                 "FRAME_CHANGED",
                 "读取挑战券期间截图或配置已变化",
                 "请重新读取挑战券",
             ));
         }
-        let now = self.activity_runtime.now();
+        // Only the directly preceding capture, taken under the same configuration and recently
+        // enough, may confirm this frame.
         let previous = state
             .ticket_gauge
             .as_ref()
             .filter(|observation| {
                 observation.config_id == config_id
-                    && now.duration_since(observation.observed_at) <= TICKET_CONFIRMATION_WINDOW
+                    && observation.config_revision == revision
+                    && observation.frame_generation.wrapping_add(1) == generation
+                    && frame_instant.duration_since(observation.observed_at)
+                        <= TICKET_CONFIRMATION_WINDOW
             })
             .map(|observation| &observation.raw);
         let mut reading = TicketGaugeReading {
@@ -1333,8 +1360,9 @@ impl DeviceManager {
         reading.switch_allowed = reading.allows_switch(epoch_millis());
         state.ticket_gauge = Some(TicketGaugeObservation {
             config_id: config_id.to_owned(),
+            config_revision: revision,
             frame_generation: generation,
-            observed_at: now,
+            observed_at: frame_instant,
             raw,
             reading: reading.clone(),
         });
@@ -4029,6 +4057,7 @@ mod tests {
                 anchor_features: vec![extract_feature(&at_cap, rect(8, 0, 8, 8)).unwrap()],
                 full: Some(extract_feature(&at_cap, rect(0, 8, 16, 8)).unwrap()),
                 one_below_full: Some(extract_feature(&one_below, rect(0, 8, 16, 8)).unwrap()),
+                other_counts: vec![],
             }],
         });
         config
@@ -4126,6 +4155,71 @@ mod tests {
                 .any(|args| args.iter().any(|arg| arg == "input")),
             "reading the ticket gauge never sends input"
         );
+    }
+
+    #[tokio::test]
+    async fn ticket_gauge_confirms_only_consecutive_captures_under_the_same_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let full = ticket_frame(TICKET_ICON, TICKETS_AT_CAP);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+        ]));
+        let runtime = Arc::new(FakeActivityRuntime::new(1));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner,
+            runtime.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(ticket_gauge_config())
+            .await
+            .unwrap();
+        let reason = || async {
+            manager
+                .read_ticket_gauge("config")
+                .await
+                .unwrap()
+                .evaluation
+                .reason
+        };
+        let awaiting = Some(TicketUnknownReason::AwaitingConfirmation);
+
+        // A capture nobody read sits between the two reads: they are not consecutive frames.
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
+        manager.capture_screen().await.unwrap();
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
+
+        // The window counts from capture, not from the read: a late read of the first frame does
+        // not let a frame captured six seconds later confirm it.
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, None);
+        manager.capture_screen().await.unwrap();
+        runtime.advance(Duration::from_secs(4));
+        assert_eq!(reason().await, None);
+        runtime.advance(Duration::from_secs(2));
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
+
+        // Saving the configuration discards evidence gathered under the old one.
+        manager
+            .save_activity_config(ticket_gauge_config())
+            .await
+            .unwrap();
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
     }
 
     #[tokio::test]

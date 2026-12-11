@@ -240,6 +240,10 @@ pub struct TicketGaugeSource {
     /// Counter reading one ticket below the cap, over the same region as `full`.
     #[serde(default)]
     pub one_below_full: Option<VisualFeature>,
+    /// Further non-full readings over the same region, such as 20/30, whose digits can average
+    /// close to the cap in 4x4 cells. Full must stay clear of every one of them.
+    #[serde(default)]
+    pub other_counts: Vec<VisualFeature>,
 }
 
 fn validate_ticket_gauge(gauge: &TicketGaugeConfig, frame: FrameSpec) -> Result<(), AppError> {
@@ -273,20 +277,37 @@ fn validate_ticket_gauge(gauge: &TicketGaugeConfig, frame: FrameSpec) -> Result<
             .cloned()
             .collect();
         validate_features(&references, frame)?;
-        if let (Some(full), Some(one_below)) = (&source.full, &source.one_below_full) {
-            if full.region != one_below.region {
-                return Err(invalid(
-                    "满额与满额前一张必须使用同一读数区域",
-                    "请用同一个框选区域重新记录两种读数",
-                ));
+        validate_features(&source.other_counts, frame)?;
+        if let Some(full) = &source.full {
+            for (index, reading) in source
+                .one_below_full
+                .iter()
+                .chain(&source.other_counts)
+                .enumerate()
+            {
+                if full.region != reading.region {
+                    return Err(invalid(
+                        "满额与其他张数读数必须使用同一读数区域",
+                        "请用同一个框选区域重新记录各张数读数",
+                    ));
+                }
+                if 1.0 - feature_score(reading, full) < TICKET_GAUGE_MIN_REFERENCE_GAP {
+                    return Err(AppError::new(
+                        "TICKET_GAUGE_INDISTINGUISHABLE",
+                        if index == 0 && source.one_below_full.is_some() {
+                            "该区域无法区分满额与满额前一张"
+                        } else {
+                            "该区域无法区分满额与已记录的其他张数"
+                        },
+                        "请把读数区域缩小到券数数字上再重新记录",
+                    ));
+                }
             }
-            if 1.0 - feature_score(one_below, full) < TICKET_GAUGE_MIN_REFERENCE_GAP {
-                return Err(AppError::new(
-                    "TICKET_GAUGE_INDISTINGUISHABLE",
-                    "该区域无法区分满额与满额前一张",
-                    "请把读数区域缩小到券数数字上再重新记录",
-                ));
-            }
+        } else if !source.other_counts.is_empty() {
+            return Err(invalid(
+                "记录其他张数读数前需要先记录满额读数",
+                "请在 30/30 时先记录满额读数",
+            ));
         }
     }
     Ok(())
@@ -1010,15 +1031,36 @@ pub fn evaluate_ticket_gauge(
     let actual = extract_feature(png, full.region)?;
     let full_distance = 1.0 - feature_score(&actual, full);
     let one_below_distance = 1.0 - feature_score(&actual, one_below);
-    let gap = 1.0 - feature_score(one_below, full);
-    // A reading inside a quarter of the reference gap belongs to that reference; the two bands
-    // cannot overlap. Full additionally needs the absolute tolerance. Anything at least as far
-    // from full as the one-below reading is not full.
+    // Every calibrated non-full reading: its distance to the cap reference and to this frame.
+    let negatives: Vec<(f32, f32)> = std::iter::once(one_below)
+        .chain(&source.other_counts)
+        .map(|reading| {
+            (
+                1.0 - feature_score(reading, full),
+                1.0 - feature_score(&actual, reading),
+            )
+        })
+        .collect();
+    // The closest non-full reference bounds how close to the cap a reading must be.
+    let gap = negatives
+        .iter()
+        .map(|(gap, _)| *gap)
+        .fold(f32::INFINITY, f32::min);
+    // A reading inside a quarter of a reference's gap belongs to that reference; bands cannot
+    // overlap. Full additionally needs the absolute tolerance. Anything at least as far from full
+    // as the closest non-full reference is not full.
+    let near_negative = negatives
+        .iter()
+        .any(|(reference_gap, distance)| *distance <= reference_gap / 4.0);
     let (verdict, reason, matches_one_below_full) =
         if full_distance <= (gap / 4.0).min(TICKET_GAUGE_FULL_TOLERANCE) {
             (TicketVerdict::Full, None, false)
-        } else if one_below_distance <= gap / 4.0 {
-            (TicketVerdict::NotFull, None, true)
+        } else if near_negative {
+            (
+                TicketVerdict::NotFull,
+                None,
+                one_below_distance <= negatives[0].0 / 4.0,
+            )
         } else if full_distance >= gap {
             (TicketVerdict::NotFull, None, false)
         } else {
@@ -1880,6 +1922,7 @@ mod tests {
             anchor_features: vec![extract_feature(&at_cap, ANCHOR).unwrap()],
             full: Some(extract_feature(&at_cap, DIGITS).unwrap()),
             one_below_full: Some(extract_feature(&one_below, DIGITS).unwrap()),
+            other_counts: vec![],
         }
     }
 
@@ -2017,6 +2060,52 @@ mod tests {
                 .validate()
                 .unwrap_err()
                 .code,
+            "TICKET_GAUGE_INVALID"
+        );
+    }
+
+    #[test]
+    fn ticket_gauge_other_count_references_narrow_the_full_band() {
+        // Like 20/30 against 30/30: only one digit differs, so the reading sits close to the cap
+        // even though the one-below reference is far away.
+        let near_cap = gauge_frame(MAP, ICON, [197, 197, 197]);
+        let without = gauge_config(vec![gauge_source("探索地图", MAP)]);
+        assert_eq!(evaluate(&near_cap, &without), (TicketVerdict::Full, None));
+
+        let mut source = gauge_source("探索地图", MAP);
+        source.other_counts =
+            vec![extract_feature(&gauge_frame(MAP, ICON, [194, 194, 194]), DIGITS).unwrap()];
+        let config = gauge_config(vec![source]);
+        config.validate().unwrap();
+        assert_eq!(
+            evaluate(&near_cap, &config),
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::LowConfidence)
+            )
+        );
+        let other =
+            evaluate_ticket_gauge(&gauge_frame(MAP, ICON, [194, 194, 194]), &config).unwrap();
+        assert_eq!(other.verdict, TicketVerdict::NotFull);
+        assert!(!other.matches_one_below_full);
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, AT_CAP), &config),
+            (TicketVerdict::Full, None)
+        );
+
+        let mut source = gauge_source("探索地图", MAP);
+        source.other_counts =
+            vec![extract_feature(&gauge_frame(MAP, ICON, [198, 198, 198]), DIGITS).unwrap()];
+        assert_eq!(
+            gauge_config(vec![source]).validate().unwrap_err().code,
+            "TICKET_GAUGE_INDISTINGUISHABLE"
+        );
+        let mut source = gauge_source("探索地图", MAP);
+        source.full = None;
+        source.other_counts =
+            vec![extract_feature(&gauge_frame(MAP, ICON, [20, 20, 20]), DIGITS).unwrap()];
+        assert_eq!(
+            gauge_config(vec![source]).validate().unwrap_err().code,
             "TICKET_GAUGE_INVALID"
         );
     }

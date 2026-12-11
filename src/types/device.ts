@@ -78,6 +78,7 @@ export interface TicketGaugeSource {
   anchorFeatures: VisualFeature[]
   full: VisualFeature | null
   oneBelowFull: VisualFeature | null
+  otherCounts: VisualFeature[]
 }
 export interface TicketGaugeConfig { sources: TicketGaugeSource[] }
 export type TicketVerdict = 'notFull' | 'full' | 'unknown'

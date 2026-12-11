@@ -484,7 +484,7 @@ function gaugeSource(draft: ActivityConfig, name: string): TicketGaugeSource {
   draft.ticketGauge ??= { sources: [] }
   let source = draft.ticketGauge.sources.find((item) => item.name === name)
   if (!source) {
-    source = { name, pageFeatures: [], anchorFeatures: [], full: null, oneBelowFull: null }
+    source = { name, pageFeatures: [], anchorFeatures: [], full: null, oneBelowFull: null, otherCounts: [] }
     draft.ticketGauge.sources.push(source)
   }
   return source
@@ -499,16 +499,19 @@ function addGaugeFeature(kind: 'pageFeatures' | 'anchorFeatures') {
   })
 }
 
-function recordGaugeReading(kind: 'full' | 'oneBelowFull') {
+function recordGaugeReading(kind: 'full' | 'oneBelowFull' | 'otherCounts') {
   const draft = ensureDraft(); const name = gaugeSourceName.value.trim()
   if (!draft || !name) { setStatus('error', '请先输入来源页面名称。'); return }
   const existing = draft.ticketGauge?.sources.find((item) => item.name === name)
+  if (kind === 'otherCounts' && !existing?.full) { setStatus('error', '请先在 30/30 时记录满额读数。'); return }
   const other = kind === 'full' ? existing?.oneBelowFull : existing?.full
   const rect = other?.region ?? selectedRect()
   if (!rect) { setStatus('error', '请先框选券数数字区域。'); return }
   void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
-    gaugeSource(draft, name)[kind] = feature
-    setStatus('success', `已记录“${name}”的${kind === 'full' ? '满额 30/30' : '满额前一张 29/30'}读数。`)
+    const source = gaugeSource(draft, name)
+    if (kind === 'otherCounts') source.otherCounts.push(feature)
+    else source[kind] = feature
+    setStatus('success', `已记录“${name}”的${kind === 'full' ? '满额 30/30' : kind === 'oneBelowFull' ? '满额前一张 29/30' : '其他张数'}读数。`)
   })
 }
 
@@ -1376,11 +1379,12 @@ onBeforeUnmount(() => {
             <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addGaugeFeature('anchorFeatures')">添加券图标锚点</button>
             <button class="button secondary" type="button" :disabled="!hasVisualFrame || Boolean(busy)" @click="recordGaugeReading('oneBelowFull')">记录 29/30 读数</button>
             <button class="button secondary" type="button" :disabled="!hasVisualFrame || Boolean(busy)" @click="recordGaugeReading('full')">记录 30/30 读数</button>
+            <button class="button secondary" type="button" :disabled="!hasVisualFrame || Boolean(busy)" @click="recordGaugeReading('otherCounts')">记录其他张数读数</button>
           </div>
-          <p class="safety-note">读数区域只框券数数字；第二次记录自动沿用第一次的区域。校准后点“保存配置”。</p>
+          <p class="safety-note">读数区域只框券数数字；第二次记录自动沿用第一次的区域。20/30、10/30 等与 30/30 只差一位数字的张数在 4×4 特征下可能接近满额，建议在这些张数时各点一次“记录其他张数读数”，满额判定会避开它们。校准后点“保存配置”。</p>
           <ul v-if="draftConfig?.ticketGauge?.sources.length" class="calibration-summary">
             <li v-for="source in draftConfig.ticketGauge.sources" :key="source.name">
-              {{ source.name }}：{{ source.pageFeatures.length }} 个页面特征 · {{ source.anchorFeatures.length }} 个锚点 · 29/30 {{ source.oneBelowFull ? '已记录' : '未记录' }} · 30/30 {{ source.full ? '已记录' : '未记录' }}
+              {{ source.name }}：{{ source.pageFeatures.length }} 个页面特征 · {{ source.anchorFeatures.length }} 个锚点 · 29/30 {{ source.oneBelowFull ? '已记录' : '未记录' }} · 30/30 {{ source.full ? '已记录' : '未记录' }} · 其他张数 {{ source.otherCounts.length }} 个
               <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="removeGaugeSource(source.name)">移除</button>
             </li>
           </ul>
