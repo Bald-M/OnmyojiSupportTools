@@ -17,7 +17,7 @@ const device = vi.hoisted(() => ({
   startPreview: vi.fn(),
   stopPreview: vi.fn(),
   diagnosticsStatus: vi.fn(), openDiagnosticsDirectory: vi.fn(), exportDiagnostics: vi.fn(), reportPreviewError: vi.fn(),
-  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
+  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
 }))
 
 vi.mock('./lib/device', () => device)
@@ -558,6 +558,37 @@ describe('desktop device workflow', () => {
     await confirm!.trigger('click')
     await flushPromises()
     expect(device.resumeActivity).toHaveBeenCalledOnce()
+  })
+
+  it('starts a bounded farming loop from an exploration and a realm raid config and shows its phase', async () => {
+    const exploration = { ...activityConfig, id: 'exploration-1', name: '困28', kind: 'hardExploration' as const }
+    const raid = { ...activityConfig, id: 'raid-1', name: '突破', kind: 'realmRaid' as const }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [exploration, raid] })
+    device.startFarmingLoop.mockResolvedValue({
+      ...readyState.activitySession, configId: 'raid-1', status: 'paused', completedRuns: 2, targetRuns: 30,
+      pauseReason: { code: 'safetyPause', message: '用户暂停' },
+      farmingLoop: { explorationConfigId: 'exploration-1', raidConfigId: 'raid-1', phase: 'realmRaid', explorationTarget: 40, raidRunsPerRound: 30, maxMinutes: 90, explorationRuns: 12, raidRuns: 0, raidRounds: 1, ticketVerdict: 'full' },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#loop-raid-runs').setValue(31)
+    await wrapper.get('[data-testid="farming-loop-start"]').trigger('click')
+    await flushPromises()
+    expect(device.startFarmingLoop).not.toHaveBeenCalled()
+
+    await wrapper.get('#loop-exploration-config').setValue('exploration-1')
+    await wrapper.get('#loop-raid-config').setValue('raid-1')
+    await wrapper.get('#loop-exploration-runs').setValue(40)
+    await wrapper.get('#loop-raid-runs').setValue(30)
+    await wrapper.get('#loop-max-minutes').setValue(90)
+    await wrapper.get('[data-testid="farming-loop-start"]').trigger('click')
+    await flushPromises()
+
+    expect(device.startFarmingLoop).toHaveBeenCalledWith('exploration-1', 'raid-1', 40, 30, 90)
+    const text = wrapper.text()
+    expect(text).toContain('结界突破')
+    expect(text).toContain('12 / 40')
+    expect(text).toContain('2（第 1 轮）')
   })
 
   it('rejects a target above the thirty-ticket capacity before invoking Tauri', async () => {

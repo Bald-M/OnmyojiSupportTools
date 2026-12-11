@@ -204,6 +204,30 @@ async fn start_activity(
 }
 
 #[tauri::command]
+async fn start_farming_loop(
+    exploration_config_id: String,
+    raid_config_id: String,
+    exploration_runs: u32,
+    raid_runs_per_round: u32,
+    max_minutes: u32,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<ActivitySession, AppError> {
+    diagnostics::operation(
+        "start_farming_loop",
+        trace_id,
+        manager.start_farming_loop(
+            exploration_config_id,
+            raid_config_id,
+            exploration_runs,
+            raid_runs_per_round,
+            max_minutes,
+        ),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn pause_activity(
     trace_id: Option<String>,
     manager: State<'_, DeviceManager>,
@@ -363,6 +387,7 @@ pub fn run() {
             preview_activity_recognition,
             read_ticket_gauge,
             start_activity,
+            start_farming_loop,
             pause_activity,
             resume_activity,
             stop_activity,

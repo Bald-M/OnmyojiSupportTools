@@ -19,13 +19,13 @@ use tokio::{
 };
 
 use crate::activity::{
-    ActivityConfig, ActivityKind, ActivitySession, ClickRecord, MAX_NAVIGATION_SECONDS,
-    MAX_NAVIGATION_STEPS, MarkerSearch, NavigationProgress, PageRef, RecognitionResult,
-    Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent, TaskStatus,
-    TicketGaugeEvaluation, TicketVerdict, VisualFeature, confirm_ticket_gauge,
-    ensure_frame_matches, evaluate_ticket_gauge, extract_feature, features_match,
-    navigation_targets, next_navigation_step, recognize, recognize_popup, regions_stable,
-    sample_regions, transition_allowed,
+    ActivityConfig, ActivityKind, ActivitySession, ClickRecord, FarmingLoop, LoopPhase,
+    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, MarkerSearch, NavigationProgress, PageRef,
+    RecognitionResult, Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent,
+    TaskStatus, TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict, VisualFeature,
+    confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge, extract_feature,
+    features_match, next_navigation_step, recognize, recognize_popup, regions_stable,
+    sample_regions, session_targets, transition_allowed, validate_farming_loop,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -412,7 +412,14 @@ struct RuntimeState {
     /// Increments on every activity configuration save or delete.
     config_revision: u64,
     ticket_gauge: Option<TicketGaugeObservation>,
+    /// End of the farming loop's total time budget.
+    loop_deadline: Option<tokio::time::Instant>,
+    /// Consecutive polls at the explore map whose ticket reading awaited confirmation.
+    ticket_waits: u8,
 }
+
+/// Polls a farming loop may wait at the explore map for a confirmed ticket reading.
+const LOOP_TICKET_WAIT_LIMIT: u8 = 4;
 
 /// How long a ticket gauge reading counts as current evidence after its frame was captured.
 const TICKET_EVIDENCE_TTL_MS: u64 = 10_000;
@@ -471,6 +478,22 @@ impl RuntimeState {
             self.activity_deadline = None;
         }
         self.stable_wait = None;
+    }
+
+    /// Resets per-step runtime state and applies `config`'s timing when a session or loop phase
+    /// starts on it.
+    fn begin_phase(&mut self, config: &ActivityConfig, now: tokio::time::Instant) {
+        let settings = &mut self.config.click_settings;
+        settings.delay_minimum_ms = config.click_delay.minimum_ms;
+        settings.delay_maximum_ms = config.click_delay.maximum_ms;
+        settings.press_minimum_ms = config.press_duration.minimum_ms;
+        settings.press_maximum_ms = config.press_duration.maximum_ms;
+        self.activity_deadline = Some(now + Duration::from_secs(60));
+        self.navigation_deadline = None;
+        self.stable_wait = None;
+        self.handled_popups = 0;
+        self.capture_failures = 0;
+        self.ticket_waits = 0;
     }
 
     fn record_retry(&mut self, code: &'static str) {
@@ -1218,7 +1241,7 @@ impl DeviceManager {
     ) -> Result<Vec<ActivityConfig>, AppError> {
         config.validate()?;
         let mut state = self.state.write().await;
-        let changed_active = state.activity_session.config_id == config.id
+        let changed_active = state.activity_session.uses_config(&config.id)
             && state.activity_session.status != TaskStatus::Idle;
         state
             .config
@@ -1237,7 +1260,7 @@ impl DeviceManager {
 
     pub async fn delete_activity_config(&self, id: &str) -> Result<Vec<ActivityConfig>, AppError> {
         let mut state = self.state.write().await;
-        if state.activity_session.config_id == id
+        if state.activity_session.uses_config(id)
             && state.activity_session.status != TaskStatus::Idle
         {
             state.pause_activity_session("正在使用的活动配置已删除");
@@ -1421,15 +1444,66 @@ impl DeviceManager {
         }
         state.activity_session = ActivitySession::start_for(config.kind, config_id, target_runs)?;
         state.activity_timeline.clear();
-        state.config.click_settings.delay_minimum_ms = config.click_delay.minimum_ms;
-        state.config.click_settings.delay_maximum_ms = config.click_delay.maximum_ms;
-        state.config.click_settings.press_minimum_ms = config.press_duration.minimum_ms;
-        state.config.click_settings.press_maximum_ms = config.press_duration.maximum_ms;
-        state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
-        state.navigation_deadline = None;
-        state.stable_wait = None;
-        state.handled_popups = 0;
-        state.capture_failures = 0;
+        state.loop_deadline = None;
+        state.begin_phase(&config, self.activity_runtime.now());
+        Ok(state.activity_session.clone())
+    }
+
+    /// Starts hard exploration alternating with realm raid. The loop first walks to the explore
+    /// map and reads the ticket gauge there before choosing a phase.
+    pub async fn start_farming_loop(
+        &self,
+        exploration_config_id: String,
+        raid_config_id: String,
+        exploration_target: u32,
+        raid_runs_per_round: u32,
+        max_minutes: u32,
+    ) -> Result<ActivitySession, AppError> {
+        let mut state = self.state.write().await;
+        let find = |id: &str| {
+            state
+                .config
+                .activity_configs
+                .iter()
+                .find(|item| item.id == id)
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::new(
+                        "ACTIVITY_CONFIG_NOT_FOUND",
+                        "活动配置不存在",
+                        "请选择有效配置",
+                    )
+                })
+        };
+        let exploration = find(&exploration_config_id)?;
+        let raid = find(&raid_config_id)?;
+        validate_farming_loop(&exploration, &raid)?;
+        let farming_loop = FarmingLoop::new(
+            exploration_config_id.clone(),
+            raid_config_id,
+            exploration_target,
+            raid_runs_per_round,
+            max_minutes,
+        )?;
+        if state.active_device_serial.is_none() {
+            return Err(AppError::new(
+                "DEVICE_NOT_FOUND",
+                "尚未选择活动设备",
+                "请先选择在线设备",
+            ));
+        }
+        let mut session = ActivitySession::start_for(
+            ActivityKind::HardExploration,
+            exploration_config_id,
+            exploration_target,
+        )?;
+        session.return_to = Some(crate::activity::PageState::StageEntry);
+        session.farming_loop = Some(farming_loop);
+        state.activity_session = session;
+        state.activity_timeline.clear();
+        let now = self.activity_runtime.now();
+        state.loop_deadline = Some(now + Duration::from_secs(u64::from(max_minutes) * 60));
+        state.begin_phase(&exploration, now);
         Ok(state.activity_session.clone())
     }
 
@@ -1447,6 +1521,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         state.activity_session = ActivitySession::idle();
         state.activity_deadline = None;
+        state.loop_deadline = None;
         state.navigation_deadline = None;
         state.stable_wait = None;
         state.handled_popups = 0;
@@ -1512,14 +1587,16 @@ impl DeviceManager {
         }
         resumed.navigation = None;
         match page {
-            PageRef::State(state) if resumed.current_state == Some(state) => {}
             PageRef::State(state)
-                if transition_allowed(config.kind, resumed.current_state, state) =>
+                if resumed.current_state == Some(state) || resumed.return_to == Some(state) => {}
+            PageRef::State(state)
+                if resumed.return_to.is_none()
+                    && transition_allowed(config.kind, resumed.current_state, state) =>
             {
                 resumed.observe_for(config.kind, state)?;
             }
             _ => {
-                let targets = navigation_targets(config.kind, resumed.current_state);
+                let targets = session_targets(config.kind, &resumed);
                 if next_navigation_step(&config, &page, &targets).is_none() {
                     return Err(AppError::new(
                         "ACTIVITY_TRANSITION_INVALID",
@@ -1592,6 +1669,15 @@ impl DeviceManager {
                     .is_some_and(|deadline| now >= deadline),
             )
         };
+        let loop_expired = {
+            let state = self.state.read().await;
+            state
+                .loop_deadline
+                .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
+        };
+        if loop_expired {
+            return Ok(self.pause_activity("绘卷循环已达到总时长上限").await);
+        }
         if navigation_expired {
             return Ok(self.pause_activity("页面跳转总耗时超过安全上限").await);
         }
@@ -1744,6 +1830,16 @@ impl DeviceManager {
             NavigationOutcome::Proceed(page) => page,
             NavigationOutcome::Done(session) => return Ok(*session),
         };
+        if page == crate::activity::PageState::StageEntry {
+            let checkpoint = {
+                let state = self.state.read().await;
+                state.activity_session.farming_loop.is_some()
+                    && state.activity_session.return_to == Some(page)
+            };
+            if checkpoint {
+                return self.farming_loop_checkpoint(&bytes).await;
+            }
+        }
         let profile = config.states.iter().find(|profile| profile.state == page);
         let (action, action_key) = if config.kind == ActivityKind::RealmRaid
             && page == crate::activity::PageState::Challenge
@@ -1983,6 +2079,28 @@ impl DeviceManager {
                         }),
                 );
             }
+            let session = &mut state.activity_session;
+            let in_loop_phase = |phase| {
+                session
+                    .farming_loop
+                    .as_ref()
+                    .is_some_and(|farming_loop| farming_loop.phase == phase)
+            };
+            // A finished chapter or raid round returns to the explore map, where the loop reads
+            // the ticket gauge and picks the next phase; nothing is tapped on this page.
+            let phase_ended = (page == crate::activity::PageState::ChapterEntry
+                && in_loop_phase(LoopPhase::Exploration)
+                && session.last_safe_action == Some(SafeAction::ExplorationChapterEnd))
+                || (session.status == TaskStatus::Completed && in_loop_phase(LoopPhase::RealmRaid));
+            if phase_ended {
+                session.status = TaskStatus::Navigating;
+                session.return_to = Some(crate::activity::PageState::StageEntry);
+                session.last_event = Some(TaskEvent {
+                    kind: "loopReturning".into(),
+                    detail: "返回探索地图读取挑战券".into(),
+                });
+                return Ok(session.clone());
+            }
             if matches!(
                 state.activity_session.status,
                 TaskStatus::Completed | TaskStatus::Paused
@@ -2130,6 +2248,181 @@ impl DeviceManager {
         Ok(Some(state.activity_session.clone()))
     }
 
+    /// Runs at the explore map once a loop phase has returned there: after realm raid it
+    /// switches back to exploration; during exploration it reads the ticket gauge and switches
+    /// to realm raid on a confirmed full reading, continues exploring on a confirmed non-full one,
+    /// and pauses when the count stays unknown.
+    async fn farming_loop_checkpoint(&self, bytes: &[u8]) -> Result<ActivitySession, AppError> {
+        let farming_loop = {
+            let state = self.state.read().await;
+            state
+                .activity_session
+                .farming_loop
+                .clone()
+                .expect("checked farming loop")
+        };
+        if farming_loop.phase == LoopPhase::RealmRaid {
+            return self.switch_loop_phase(LoopPhase::Exploration, bytes).await;
+        }
+        let reading = match self
+            .read_ticket_gauge(&farming_loop.exploration_config_id)
+            .await
+        {
+            Ok(reading) => reading,
+            Err(error) => {
+                return Ok(self
+                    .pause_activity(&format!("读取挑战券失败：{}", error.message))
+                    .await);
+            }
+        };
+        let evaluation = &reading.evaluation;
+        {
+            let mut state = self.state.write().await;
+            if let Some(farming_loop) = state.activity_session.farming_loop.as_mut() {
+                farming_loop.ticket_verdict = Some(evaluation.verdict);
+            }
+        }
+        if reading.switch_allowed {
+            return self.switch_loop_phase(LoopPhase::RealmRaid, bytes).await;
+        }
+        let mut state = self.state.write().await;
+        if evaluation.verdict == TicketVerdict::NotFull {
+            let session = &mut state.activity_session;
+            session.return_to = None;
+            session.current_state = Some(crate::activity::PageState::StageEntry);
+            session.current_page = Some(PageRef::State(crate::activity::PageState::StageEntry));
+            session.last_safe_action = None;
+            session.status = TaskStatus::Navigating;
+            session.last_event = Some(TaskEvent {
+                kind: "loopContinue".into(),
+                detail: "挑战券未满，继续探索".into(),
+            });
+            state.ticket_waits = 0;
+            return Ok(state.activity_session.clone());
+        }
+        let waiting = matches!(
+            evaluation.reason,
+            Some(TicketUnknownReason::AwaitingConfirmation | TicketUnknownReason::Unstable)
+        );
+        if waiting && state.ticket_waits < LOOP_TICKET_WAIT_LIMIT {
+            state.ticket_waits += 1;
+            return Ok(state.activity_session.clone());
+        }
+        let reason = evaluation
+            .reason
+            .map_or("读数已过期", TicketUnknownReason::message);
+        drop(state);
+        Ok(self
+            .pause_activity(&format!("无法确定挑战券张数：{reason}"))
+            .await)
+    }
+
+    /// Hands the session to the other loop phase at the explore map after both configurations
+    /// still form a valid loop and the next phase's configuration recognizes the explore map.
+    async fn switch_loop_phase(
+        &self,
+        next: LoopPhase,
+        bytes: &[u8],
+    ) -> Result<ActivitySession, AppError> {
+        let (farming_loop, exploration, raid) = {
+            let state = self.state.read().await;
+            let farming_loop = state
+                .activity_session
+                .farming_loop
+                .clone()
+                .expect("checked farming loop");
+            let find = |id: &str| {
+                state
+                    .config
+                    .activity_configs
+                    .iter()
+                    .find(|item| item.id == id)
+                    .cloned()
+            };
+            (
+                farming_loop.clone(),
+                find(&farming_loop.exploration_config_id),
+                find(&farming_loop.raid_config_id),
+            )
+        };
+        let (Some(exploration), Some(raid)) = (exploration, raid) else {
+            return Ok(self.pause_activity("绘卷循环的配置已删除").await);
+        };
+        if let Err(error) = validate_farming_loop(&exploration, &raid) {
+            return Ok(self.pause_activity(&error.message).await);
+        }
+        let next_config = match next {
+            LoopPhase::Exploration => exploration,
+            LoopPhase::RealmRaid => raid,
+        };
+        let recognized = recognize(bytes, &next_config)?.matched_page;
+        if recognized != Some(PageRef::State(crate::activity::PageState::StageEntry)) {
+            return Ok(self
+                .pause_activity("切换阶段前，下一阶段的配置未能确认当前是探索地图")
+                .await);
+        }
+        self.cancel_pending_click().await;
+        let mut state = self.state.write().await;
+        let current = &state.activity_session;
+        // A stop, pause or config change while switching owns the session now.
+        if current.status != TaskStatus::Navigating
+            || current.farming_loop.as_ref().map(|item| item.phase) != Some(farming_loop.phase)
+        {
+            return Ok(current.clone());
+        }
+        let mut farming_loop = farming_loop;
+        let started = match next {
+            LoopPhase::RealmRaid => {
+                farming_loop.exploration_runs += current.completed_runs;
+                farming_loop.raid_rounds += 1;
+                ActivitySession::start_for(
+                    ActivityKind::RealmRaid,
+                    farming_loop.raid_config_id.clone(),
+                    farming_loop.raid_runs_per_round,
+                )
+                .map(|mut session| {
+                    session.current_state = Some(crate::activity::PageState::StageEntry);
+                    session
+                })
+            }
+            LoopPhase::Exploration => {
+                farming_loop.raid_runs += current.completed_runs;
+                ActivitySession::start_for(
+                    ActivityKind::HardExploration,
+                    farming_loop.exploration_config_id.clone(),
+                    farming_loop
+                        .exploration_target
+                        .saturating_sub(farming_loop.exploration_runs),
+                )
+                .map(|mut session| {
+                    session.return_to = Some(crate::activity::PageState::StageEntry);
+                    session
+                })
+            }
+        };
+        let mut session = match started {
+            Ok(session) => session,
+            Err(error) => {
+                state.pause_activity_session(&error.message);
+                return Ok(state.activity_session.clone());
+            }
+        };
+        farming_loop.phase = next;
+        session.current_page = Some(PageRef::State(crate::activity::PageState::StageEntry));
+        session.farming_loop = Some(farming_loop);
+        session.last_event = Some(TaskEvent {
+            kind: "loopPhaseChanged".into(),
+            detail: match next {
+                LoopPhase::RealmRaid => "挑战券已满，切换到结界突破",
+                LoopPhase::Exploration => "本轮结界突破完成，切换回探索",
+            }
+            .into(),
+        });
+        state.activity_session = session;
+        state.begin_phase(&next_config, self.activity_runtime.now());
+        Ok(state.activity_session.clone())
+    }
+
     async fn navigate_activity(
         &self,
         config: &ActivityConfig,
@@ -2146,12 +2439,13 @@ impl DeviceManager {
                 ..
             } = &mut *state;
             session.current_page = Some(recognized.clone());
-            let in_flow = match recognized {
-                PageRef::State(page) => {
+            let in_flow = match (recognized.clone(), session.return_to) {
+                (PageRef::State(page), Some(target)) => page == target,
+                (PageRef::State(page), None) => {
                     session.current_state == Some(page)
                         || transition_allowed(config.kind, session.current_state, page)
                 }
-                PageRef::Custom(_) => false,
+                (PageRef::Custom(_), _) => false,
             };
             if let Some(progress) = session.navigation.clone() {
                 if recognized == progress.from {
@@ -2187,7 +2481,7 @@ impl DeviceManager {
             // The total navigation time limit is checked before capturing in `advance_activity`.
             let reason = (steps >= MAX_NAVIGATION_STEPS).then_some("页面跳转步数超过安全上限");
             let edge = reason.is_none().then(|| {
-                let targets = navigation_targets(config.kind, state.activity_session.current_state);
+                let targets = session_targets(config.kind, &state.activity_session);
                 next_navigation_step(config, &recognized, &targets)
             });
             match (reason, edge.flatten()) {
@@ -3215,8 +3509,8 @@ mod tests {
     };
     use crate::activity::{
         ActivityConfig, ActivityKind, ActivitySession, ClickRecord, ExplorationConfig,
-        ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, NavigationEdge, NavigationPage,
-        Orientation, PageRef, PageState, RealmRaidConfig, RealmRaidOpponent,
+        ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, LoopPhase, NavigationEdge,
+        NavigationPage, Orientation, PageRef, PageState, RealmRaidConfig, RealmRaidOpponent,
         RealmRaidPauseCondition, Rect, SafeAction, StateProfile, TargetMarker, TaskStatus,
         TicketGaugeConfig, TicketGaugeSource, TicketUnknownReason, TicketVerdict, TimingRange,
         extract_feature,
@@ -8141,5 +8435,389 @@ mod tests {
                 .contains("第 28 章入口")
         );
         assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    fn explore_map(tickets: [u8; 3]) -> Vec<u8> {
+        ticket_frame(TICKET_ICON, tickets)
+    }
+
+    fn loop_rect(left: u32, top: u32, width: u32, height: u32) -> Rect {
+        Rect {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    /// Recognizes the explore map by its ticket-independent upper-left corner in `config`.
+    fn use_explore_map(config: &mut ActivityConfig) {
+        let feature = extract_feature(&explore_map(TICKETS_AT_CAP), loop_rect(0, 0, 8, 8)).unwrap();
+        config
+            .states
+            .iter_mut()
+            .find(|profile| profile.state == PageState::StageEntry)
+            .unwrap()
+            .features = vec![feature.clone()];
+        if let Some(exploration) = config.exploration.as_mut() {
+            exploration.chapter_entry = vec![feature];
+        }
+    }
+
+    fn return_edge(from: PageState, action: Rect) -> NavigationEdge {
+        NavigationEdge {
+            from: PageRef::State(from),
+            to: PageRef::State(PageState::StageEntry),
+            action,
+            click_delay: None,
+            press_duration: None,
+        }
+    }
+
+    fn loop_exploration_config() -> ActivityConfig {
+        let mut config = marker_exploration_config(&exploration_pages());
+        config.id = "exploration".into();
+        use_explore_map(&mut config);
+        config.ticket_gauge = ticket_gauge_config().ticket_gauge;
+        config.navigation.edges.push(return_edge(
+            PageState::ChapterEntry,
+            loop_rect(14, 14, 1, 1),
+        ));
+        config
+    }
+
+    fn loop_raid_pages() -> Vec<(PageState, Vec<u8>)> {
+        vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Opponent, solid_png([240, 120, 10])),
+            (PageState::BattleReady, solid_png([120, 240, 10])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::Defeat, solid_png([10, 240, 240])),
+        ]
+    }
+
+    fn loop_raid_config() -> ActivityConfig {
+        let mut config = realm_raid_config(&loop_raid_pages());
+        config.id = "raid".into();
+        use_explore_map(&mut config);
+        config
+            .navigation
+            .edges
+            .push(return_edge(PageState::Challenge, loop_rect(14, 0, 1, 1)));
+        config
+    }
+
+    fn raid_page(state: PageState) -> Vec<u8> {
+        loop_raid_pages()
+            .into_iter()
+            .find(|(candidate, _)| *candidate == state)
+            .unwrap()
+            .1
+    }
+
+    fn exploration_page(state: PageState) -> Vec<u8> {
+        exploration_pages()
+            .into_iter()
+            .find(|(candidate, _)| *candidate == state)
+            .unwrap()
+            .1
+    }
+
+    /// Runs a farming loop over `script` (frame, whether a tap is expected after it) and checks
+    /// that exactly the expected captures and taps were sent.
+    async fn run_loop_script(
+        exploration_runs: u32,
+        raid_runs_per_round: u32,
+        script: &[(Vec<u8>, bool)],
+    ) -> ActivitySession {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        for (frame, tap) in script {
+            outputs.push(success_bytes(frame));
+            if *tap {
+                outputs.push(success(""));
+            }
+        }
+        let steps = outputs.len();
+        let expected_taps = script.iter().filter(|(_, tap)| *tap).count();
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("loop.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(loop_exploration_config())
+            .await
+            .unwrap();
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        manager
+            .start_farming_loop(
+                "exploration".into(),
+                "raid".into(),
+                exploration_runs,
+                raid_runs_per_round,
+                60,
+            )
+            .await
+            .unwrap();
+        for _ in script {
+            manager.advance_activity().await.unwrap();
+        }
+        let calls = runner.calls().await;
+        assert_eq!(calls.len(), steps, "every queued output is consumed");
+        assert_eq!(swipes(&calls).len(), expected_taps);
+        manager.state.read().await.activity_session.clone()
+    }
+
+    #[tokio::test]
+    async fn farming_loop_switches_to_raid_on_full_tickets_and_back_after_the_round() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let script = vec![
+            // Two agreeing full readings at the explore map switch to realm raid, untapped.
+            (full(), false),
+            (full(), false),
+            (full(), true),
+            (raid_page(PageState::Challenge), true),
+            (raid_page(PageState::Opponent), true),
+            (raid_page(PageState::BattleReady), true),
+            (raid_page(PageState::Battling), false),
+            // A defeat is not counted.
+            (raid_page(PageState::Defeat), true),
+            (raid_page(PageState::Challenge), true),
+            (raid_page(PageState::Opponent), true),
+            (raid_page(PageState::BattleReady), true),
+            (raid_page(PageState::Battling), false),
+            (raid_page(PageState::Reward), true),
+            // The round's win settles at the challenge page; no opponent is tapped.
+            (raid_page(PageState::Challenge), false),
+            (raid_page(PageState::Challenge), true),
+            // Back at the explore map: switch to exploration, then read two non-full frames.
+            (below(), false),
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+            (exploration_page(PageState::Reward), true),
+            (chapter_map(None, true), true),
+            // The chapter is done: return to the explore map instead of re-entering.
+            (exploration_page(PageState::ChapterEntry), false),
+            (exploration_page(PageState::ChapterEntry), true),
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((5, 8)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+            (exploration_page(PageState::Reward), true),
+            (chapter_map(Some((1, 1)), false), false),
+        ];
+
+        let session = run_loop_script(2, 1, &script).await;
+
+        let farming_loop = session.farming_loop.clone().unwrap();
+        assert_eq!(session.status, TaskStatus::Completed);
+        assert_eq!(session.config_id, "exploration");
+        assert_eq!(session.completed_runs, 2);
+        assert_eq!(farming_loop.phase, LoopPhase::Exploration);
+        assert_eq!(farming_loop.raid_rounds, 1);
+        assert_eq!(farming_loop.raid_runs, 1);
+        assert_eq!(farming_loop.ticket_verdict, Some(TicketVerdict::NotFull));
+    }
+
+    #[tokio::test]
+    async fn farming_loop_pauses_without_input_when_the_ticket_count_is_unknown() {
+        let session =
+            run_loop_script(2, 1, &[(ticket_frame([10, 10, 60], TICKETS_AT_CAP), false)]).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("无法确定挑战券张数")
+        );
+    }
+
+    #[tokio::test]
+    async fn farming_loop_pauses_without_input_when_readings_keep_disagreeing() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let session = run_loop_script(
+            2,
+            1,
+            &[
+                (full(), false),
+                (below(), false),
+                (full(), false),
+                (below(), false),
+                (full(), false),
+            ],
+        )
+        .await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("不一致"));
+    }
+
+    #[tokio::test]
+    async fn farming_loop_rejects_configs_that_cannot_return_and_unbounded_budgets() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ]));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("loop.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        let mut raid = loop_raid_config();
+        raid.navigation.edges.clear();
+        let mut exploration = loop_exploration_config();
+        exploration.ticket_gauge = None;
+        manager.save_activity_config(exploration).await.unwrap();
+        manager.save_activity_config(raid).await.unwrap();
+        let start = |runs, raids, minutes| {
+            manager.start_farming_loop("exploration".into(), "raid".into(), runs, raids, minutes)
+        };
+        assert_eq!(
+            start(2, 1, 60).await.unwrap_err().code,
+            "FARMING_LOOP_CONFIG_INVALID"
+        );
+
+        manager
+            .save_activity_config(loop_exploration_config())
+            .await
+            .unwrap();
+        let error = start(2, 1, 60).await.unwrap_err();
+        assert_eq!(error.code, "FARMING_LOOP_CONFIG_INVALID");
+        assert!(error.message.contains("九宫格"));
+
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        for (runs, raids, minutes) in [(0, 1, 60), (2, 31, 60), (2, 1, 0), (201, 1, 60)] {
+            assert_eq!(
+                start(runs, raids, minutes).await.unwrap_err().code,
+                "FARMING_LOOP_BUDGET_INVALID"
+            );
+        }
+        assert!(start(2, 30, 600).await.is_ok());
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_pauses_at_its_time_limit_and_stays_idle_after_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ]));
+        let runtime = Arc::new(FakeActivityRuntime::new(3));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("loop.json"),
+            runner.clone(),
+            runtime.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(loop_exploration_config())
+            .await
+            .unwrap();
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 1)
+            .await
+            .unwrap();
+        runtime.advance(Duration::from_secs(61));
+
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("总时长"));
+
+        manager.stop_activity().await;
+        assert_eq!(
+            manager.advance_activity().await.unwrap_err().code,
+            "ACTIVITY_NOT_RUNNING"
+        );
+        assert_eq!(
+            runner.calls().await.len(),
+            2,
+            "no capture or tap after the limit"
+        );
+    }
+
+    #[tokio::test]
+    async fn farming_loop_resumes_after_a_user_pause_at_the_explore_map_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let full = explore_map(TICKETS_AT_CAP);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+        ]));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("loop.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(loop_exploration_config())
+            .await
+            .unwrap();
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.pause_activity("用户暂停").await.status,
+            TaskStatus::Paused
+        );
+
+        let resumed = manager.resume_activity().await.unwrap();
+        assert_eq!(resumed.return_to, Some(PageState::StageEntry));
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+
+        assert_eq!(session.config_id, "raid");
+        assert_eq!(session.farming_loop.unwrap().phase, LoopPhase::RealmRaid);
+        assert_eq!(swipe_count(&runner).await, 0);
+
+        // Editing the idle exploration phase's configuration also pauses the loop.
+        manager
+            .save_activity_config(loop_exploration_config())
+            .await
+            .unwrap();
+        let paused = manager.state.read().await.activity_session.clone();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert!(paused.pause_reason.unwrap().message.contains("已修改"));
     }
 }

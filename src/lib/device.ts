@@ -77,6 +77,9 @@ export function calibrateActivityFeature(region: ActivityRect): Promise<VisualFe
 export function previewActivityRecognition(configId: string): Promise<RecognitionResult> { return tracedInvoke('preview_activity_recognition', { configId }) }
 export function readTicketGauge(configId: string): Promise<TicketGaugeReading> { return tracedInvoke('read_ticket_gauge', { configId }) }
 export function startActivity(configId: string, targetRuns: number): Promise<ActivitySession> { return tracedInvoke('start_activity', { configId, targetRuns }) }
+export function startFarmingLoop(explorationConfigId: string, raidConfigId: string, explorationRuns: number, raidRunsPerRound: number, maxMinutes: number): Promise<ActivitySession> {
+  return tracedInvoke('start_farming_loop', { explorationConfigId, raidConfigId, explorationRuns, raidRunsPerRound, maxMinutes })
+}
 export function pauseActivity(): Promise<ActivitySession> { return tracedInvoke('pause_activity') }
 export function resumeActivity(): Promise<ActivitySession> { return tracedInvoke('resume_activity') }
 export function stopActivity(): Promise<ActivitySession> { return tracedInvoke('stop_activity') }
