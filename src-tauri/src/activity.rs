@@ -7,7 +7,11 @@ use std::{
 
 use crate::device::AppError;
 
-pub const ACTIVITY_CONFIG_VERSION: u32 = 1;
+pub const ACTIVITY_CONFIG_VERSION: u32 = 2;
+/// Upper bound on page jumps taken while navigating back to a page the session needs.
+pub const MAX_NAVIGATION_STEPS: u8 = 8;
+/// Upper bound on the total time spent navigating before the session pauses.
+pub const MAX_NAVIGATION_SECONDS: u64 = 120;
 
 /// Recent clicks kept per activity session for loop detection, including the candidate click.
 const CLICK_HISTORY_WINDOW: usize = 15;
@@ -85,6 +89,15 @@ pub enum PageState {
     ChapterMap,
 }
 
+/// A calibrated page: either a page state of the activity flow or a user-calibrated
+/// navigation-only page.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum PageRef {
+    State(PageState),
+    Custom(String),
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisualFeature {
@@ -129,6 +142,40 @@ pub struct KnownPopup {
     pub click_delay: Option<TimingRange>,
     #[serde(default)]
     pub press_duration: Option<TimingRange>,
+    /// The page this popup belongs to. `None` keeps the popup global.
+    #[serde(default)]
+    pub page: Option<PageRef>,
+}
+
+/// A user-calibrated page that only takes part in navigation.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationPage {
+    pub id: String,
+    pub name: String,
+    pub features: Vec<VisualFeature>,
+}
+
+/// A page jump: tapping `action` on `from` is expected to arrive at `to`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationEdge {
+    pub from: PageRef,
+    pub to: PageRef,
+    pub action: Rect,
+    #[serde(default)]
+    pub click_delay: Option<TimingRange>,
+    #[serde(default)]
+    pub press_duration: Option<TimingRange>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationConfig {
+    #[serde(default)]
+    pub pages: Vec<NavigationPage>,
+    #[serde(default)]
+    pub edges: Vec<NavigationEdge>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -207,6 +254,8 @@ pub struct ActivityConfig {
     pub exploration: Option<ExplorationConfig>,
     #[serde(default)]
     pub ticket_gauge: Option<TicketGaugeConfig>,
+    #[serde(default)]
+    pub navigation: NavigationConfig,
 }
 
 /// Most pages a ticket gauge may be calibrated on; the counter sits elsewhere on each page.
@@ -313,6 +362,18 @@ fn validate_ticket_gauge(gauge: &TicketGaugeConfig, frame: FrameSpec) -> Result<
     Ok(())
 }
 
+fn validate_timing_override(timing: Option<TimingRange>) -> Result<(), AppError> {
+    if timing.is_some_and(|timing| timing.minimum_ms > timing.maximum_ms || timing.maximum_ms == 0)
+    {
+        return Err(AppError::new(
+            "ACTIVITY_CONFIG_INVALID",
+            "逐动作时序覆盖无效",
+            "请修正该动作的时序范围",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_features(features: &[VisualFeature], frame: FrameSpec) -> Result<(), AppError> {
     for feature in features {
         feature.region.validate(frame)?;
@@ -328,6 +389,81 @@ fn validate_features(features: &[VisualFeature], frame: FrameSpec) -> Result<(),
 }
 
 impl ActivityConfig {
+    /// Upgrades a stored configuration to the current version. Version 1 has no navigation
+    /// pages, jumps or page-scoped popups, so its behavior is unchanged after the upgrade.
+    /// Unknown versions are left untouched and rejected by [`Self::validate`].
+    pub fn migrate(mut self) -> Self {
+        if self.version == 1 {
+            self.version = ACTIVITY_CONFIG_VERSION;
+        }
+        self
+    }
+
+    fn has_page(&self, page: &PageRef) -> bool {
+        match page {
+            PageRef::State(state) => self.states.iter().any(|profile| profile.state == *state),
+            PageRef::Custom(id) => self.navigation.pages.iter().any(|item| item.id == *id),
+        }
+    }
+
+    /// Every jump the session may take: the entry jumps implied by the activity flow's own
+    /// page actions, followed by the user-calibrated jumps.
+    pub fn navigation_edges(&self) -> Vec<NavigationEdge> {
+        let entry_jumps: &[(PageState, PageState)] = match self.kind {
+            ActivityKind::Generic | ActivityKind::RealmRaid => &[
+                (PageState::ActivityEntry, PageState::StageEntry),
+                (PageState::StageEntry, PageState::Challenge),
+            ],
+            ActivityKind::HardExploration => &[
+                (PageState::ActivityEntry, PageState::StageEntry),
+                (PageState::StageEntry, PageState::ChapterEntry),
+                (PageState::ChapterEntry, PageState::ChapterMap),
+            ],
+        };
+        let mut edges = Vec::new();
+        for &(from, to) in entry_jumps {
+            if let Some(profile) = self.states.iter().find(|profile| profile.state == from)
+                && let Some(action) = profile.action
+            {
+                edges.push(NavigationEdge {
+                    from: PageRef::State(from),
+                    to: PageRef::State(to),
+                    action,
+                    click_delay: profile.click_delay,
+                    press_duration: profile.press_duration,
+                });
+            }
+        }
+        edges.extend(self.navigation.edges.iter().cloned());
+        edges
+    }
+
+    /// Features that must all match before a jump from `from` to `to` may be tapped, with the
+    /// pause reason when they do not. These are the same gates the activity flow applies to
+    /// that page action, so navigation can never tap past a check the flow would refuse.
+    pub fn navigation_gate(
+        &self,
+        from: &PageRef,
+        to: &PageRef,
+    ) -> Option<(&[VisualFeature], &'static str)> {
+        let exploration = self.exploration.as_ref()?;
+        match (from, to) {
+            (PageRef::State(PageState::StageEntry), PageRef::State(PageState::ChapterEntry)) => {
+                Some((
+                    &exploration.chapter_entry,
+                    "探索地图上未找到已校准的第 28 章入口",
+                ))
+            }
+            (PageRef::State(PageState::ChapterEntry), PageRef::State(PageState::ChapterMap)) => {
+                Some((
+                    &exploration.chapter_requirements,
+                    "章节弹窗不是困难第 28 章，未发送输入",
+                ))
+            }
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), AppError> {
         if self.version != ACTIVITY_CONFIG_VERSION {
             return Err(AppError::new(
@@ -471,6 +607,54 @@ impl ActivityConfig {
                     ));
                 }
             }
+        }
+        let mut page_ids = HashSet::new();
+        for page in &self.navigation.pages {
+            if page.id.trim().is_empty()
+                || page.name.trim().is_empty()
+                || page.features.is_empty()
+                || !page_ids.insert(page.id.as_str())
+            {
+                return Err(AppError::new(
+                    "ACTIVITY_NAVIGATION_INVALID",
+                    "导航页面缺少名称、识别区域或标识重复",
+                    "请重新校准该导航页面",
+                ));
+            }
+            validate_features(&page.features, self.frame)?;
+        }
+        let mut jumps = HashSet::new();
+        for edge in &self.navigation.edges {
+            let touches_battle = [&edge.from, &edge.to].into_iter().any(
+                |page| matches!(page, PageRef::State(state) if is_battle_or_settlement(*state)),
+            );
+            if edge.from == edge.to
+                || touches_battle
+                || !self.has_page(&edge.from)
+                || !self.has_page(&edge.to)
+                || !jumps.insert((&edge.from, &edge.to))
+            {
+                return Err(AppError::new(
+                    "ACTIVITY_NAVIGATION_INVALID",
+                    "页面跳转引用了不存在的页面、指向自身、重复，或涉及战斗与结算页面",
+                    "请检查跳转的起点与预期到达页面",
+                ));
+            }
+            edge.action.validate(self.frame)?;
+            validate_timing_override(edge.click_delay)?;
+            validate_timing_override(edge.press_duration)?;
+        }
+        if self
+            .known_popups
+            .iter()
+            .filter_map(|popup| popup.page.as_ref())
+            .any(|page| !self.has_page(page))
+        {
+            return Err(AppError::new(
+                "ACTIVITY_NAVIGATION_INVALID",
+                "已知弹窗所属页面不存在",
+                "请重新选择弹窗所属页面或设为全局",
+            ));
         }
         match (&self.kind, &self.realm_raid, &self.exploration) {
             (ActivityKind::Generic, None, None) => {}
@@ -622,7 +806,7 @@ impl ActivityConfig {
         })
         .collect();
         Self {
-            version: 1,
+            version: ACTIVITY_CONFIG_VERSION,
             id: "config".into(),
             name: "test".into(),
             kind: ActivityKind::Generic,
@@ -644,6 +828,7 @@ impl ActivityConfig {
             realm_raid: None,
             exploration: None,
             ticket_gauge: None,
+            navigation: NavigationConfig::default(),
         }
     }
 }
@@ -726,13 +911,14 @@ fn rects_overlap(a: Rect, b: Rect) -> bool {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateScore {
-    pub state: PageState,
+    pub page: PageRef,
     pub score: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecognitionResult {
+    pub matched_page: Option<PageRef>,
     pub matched_state: Option<PageState>,
     pub scores: Vec<CandidateScore>,
     pub reason: Option<String>,
@@ -872,23 +1058,33 @@ pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResul
     config.validate()?;
     let image = decode_png(png)?;
     ensure_frame_matches(image.width(), image.height(), config.frame)?;
-    let mut scores = Vec::with_capacity(config.states.len());
+    let mut scores = Vec::with_capacity(config.states.len() + config.navigation.pages.len());
     for profile in &config.states {
         scores.push(CandidateScore {
-            state: profile.state,
+            page: PageRef::State(profile.state),
             score: score_features(png, &profile.features)?,
+        });
+    }
+    for page in &config.navigation.pages {
+        scores.push(CandidateScore {
+            page: PageRef::Custom(page.id.clone()),
+            score: score_features(png, &page.features)?,
         });
     }
     scores.sort_by(|a, b| b.score.total_cmp(&a.score));
     let best = scores.first();
     let second = scores.get(1).map_or(0.0, |score| score.score);
-    let matched_state = best
+    let matched_page = best
         .filter(|score| {
             score.score >= config.matching.threshold
                 && score.score - second >= config.matching.minimum_margin
         })
-        .map(|score| score.state);
-    let reason = matched_state.is_none().then(|| {
+        .map(|score| score.page.clone());
+    let matched_state = match matched_page {
+        Some(PageRef::State(state)) => Some(state),
+        _ => None,
+    };
+    let reason = matched_page.is_none().then(|| {
         if best.is_none_or(|score| score.score < config.matching.threshold) {
             "lowConfidence".to_owned()
         } else {
@@ -896,18 +1092,27 @@ pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResul
         }
     });
     Ok(RecognitionResult {
+        matched_page,
         matched_state,
         scores,
         reason,
     })
 }
 
+/// Finds the unique known popup on the frame. Global popups always apply; a page-scoped
+/// popup applies only when its page is one of `pages` (the page last recognized and the
+/// destination of a pending jump).
 pub fn recognize_popup<'a>(
     png: &[u8],
     config: &'a ActivityConfig,
+    pages: &[PageRef],
 ) -> Result<Option<&'a KnownPopup>, AppError> {
     let mut matches = Vec::new();
-    for popup in &config.known_popups {
+    for popup in config
+        .known_popups
+        .iter()
+        .filter(|popup| popup.page.as_ref().is_none_or(|page| pages.contains(page)))
+    {
         if score_features(png, &popup.features)? >= config.matching.threshold {
             matches.push(popup);
         }
@@ -1105,6 +1310,127 @@ pub fn confirm_ticket_gauge(
     }
 }
 
+/// Whether the activity flow allows moving from `previous` to `next`.
+pub fn transition_allowed(
+    kind: ActivityKind,
+    previous: Option<PageState>,
+    next: PageState,
+) -> bool {
+    match kind {
+        ActivityKind::Generic => matches!(
+            (previous, next),
+            (None, PageState::ActivityEntry)
+                | (Some(PageState::ActivityEntry), PageState::StageEntry)
+                | (Some(PageState::StageEntry), PageState::Challenge)
+                | (Some(PageState::Challenge), PageState::Battling)
+                | (Some(PageState::Battling), PageState::Reward)
+                | (Some(PageState::Reward), PageState::ReturnChallenge)
+                | (Some(PageState::ReturnChallenge), PageState::Battling)
+        ),
+        ActivityKind::RealmRaid => matches!(
+            (previous, next),
+            (None, PageState::ActivityEntry)
+                | (Some(PageState::ActivityEntry), PageState::StageEntry)
+                | (Some(PageState::StageEntry), PageState::Challenge)
+                | (Some(PageState::Challenge), PageState::Opponent)
+                | (Some(PageState::Opponent), PageState::BattleReady)
+                | (Some(PageState::BattleReady), PageState::Battling)
+                | (Some(PageState::Battling), PageState::Reward)
+                | (Some(PageState::Battling), PageState::Defeat)
+                | (Some(PageState::Reward), PageState::Challenge)
+                | (Some(PageState::Defeat), PageState::Challenge)
+        ),
+        ActivityKind::HardExploration => matches!(
+            (previous, next),
+            (None, PageState::ActivityEntry)
+                | (Some(PageState::ActivityEntry), PageState::StageEntry)
+                | (Some(PageState::StageEntry), PageState::ChapterEntry)
+                | (Some(PageState::ChapterEntry), PageState::ChapterMap)
+                | (Some(PageState::ChapterMap), PageState::BattleReady)
+                | (Some(PageState::BattleReady), PageState::Battling)
+                | (Some(PageState::Battling), PageState::Reward)
+                | (Some(PageState::Reward), PageState::ChapterMap)
+        ),
+    }
+}
+
+fn status_for(state: PageState) -> TaskStatus {
+    match state {
+        PageState::ActivityEntry | PageState::StageEntry | PageState::ChapterEntry => {
+            TaskStatus::Navigating
+        }
+        PageState::Challenge
+        | PageState::ReturnChallenge
+        | PageState::Opponent
+        | PageState::ChapterMap => TaskStatus::Ready,
+        PageState::BattleReady => TaskStatus::Starting,
+        PageState::Battling => TaskStatus::Battling,
+        PageState::Reward | PageState::Defeat => TaskStatus::Rewarding,
+    }
+}
+
+/// Battle and settlement pages: navigation never targets them, enters them, or leaves them,
+/// so a battle can never be started, skipped or counted by navigating.
+fn is_battle_or_settlement(state: PageState) -> bool {
+    matches!(
+        state,
+        PageState::Battling | PageState::Reward | PageState::Defeat
+    )
+}
+
+/// Pages the session needs next: the page it was last on, or a page the flow allows next.
+pub fn navigation_targets(kind: ActivityKind, current: Option<PageState>) -> Vec<PageState> {
+    if current.is_some_and(is_battle_or_settlement) {
+        return Vec::new();
+    }
+    let all = [
+        PageState::ActivityEntry,
+        PageState::StageEntry,
+        PageState::Challenge,
+        PageState::Opponent,
+        PageState::BattleReady,
+        PageState::ReturnChallenge,
+        PageState::ChapterEntry,
+        PageState::ChapterMap,
+    ];
+    all.into_iter()
+        .filter(|state| current == Some(*state) || transition_allowed(kind, current, *state))
+        .collect()
+}
+
+/// The first jump of a shortest path from `from` to any of `targets`, or `None` when
+/// `from` is a target or no path exists.
+pub fn next_navigation_step(
+    config: &ActivityConfig,
+    from: &PageRef,
+    targets: &[PageState],
+) -> Option<NavigationEdge> {
+    let is_target =
+        |page: &PageRef| matches!(page, PageRef::State(state) if targets.contains(state));
+    if is_target(from) {
+        return None;
+    }
+    let edges = config.navigation_edges();
+    let mut visited = HashSet::from([from.clone()]);
+    let mut queue = VecDeque::new();
+    for edge in edges.iter().filter(|edge| edge.from == *from) {
+        if visited.insert(edge.to.clone()) {
+            queue.push_back((edge.to.clone(), edge));
+        }
+    }
+    while let Some((page, first)) = queue.pop_front() {
+        if is_target(&page) {
+            return Some(first.clone());
+        }
+        for edge in edges.iter().filter(|edge| edge.from == page) {
+            if visited.insert(edge.to.clone()) {
+                queue.push_back((edge.to.clone(), first));
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskStatus {
@@ -1128,6 +1454,18 @@ pub enum SafeAction {
     RealmRaidProgressReward(u8),
     ExplorationChapter,
     ExplorationTarget(u8),
+    /// A page jump taken while navigating; the value is the expected destination.
+    Navigation(PageRef),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NavigationProgress {
+    /// The page the last jump was taken from.
+    pub from: PageRef,
+    /// The page the last jump must arrive at.
+    pub expected: PageRef,
+    pub steps: u8,
 }
 
 /// A click sent by the activity session: only the action category, never screenshot data.
@@ -1165,6 +1503,12 @@ impl ClickRecord {
             Self::Safe(SafeAction::ExplorationTarget(index)) => {
                 format!("普通目标 {}", u32::from(*index) + 1)
             }
+            Self::Safe(SafeAction::Navigation(page)) => match page {
+                PageRef::State(state) => {
+                    format!("跳转到{}", Self::Safe(SafeAction::Page(*state)).label())
+                }
+                PageRef::Custom(_) => "跳转到导航页面".into(),
+            },
             Self::ClosePopup(name) => format!("关闭弹窗 {name}"),
         }
     }
@@ -1176,6 +1520,11 @@ pub struct ActivitySession {
     pub config_id: String,
     pub status: TaskStatus,
     pub current_state: Option<PageState>,
+    /// The page most recently recognized, including navigation-only pages.
+    #[serde(default)]
+    pub current_page: Option<PageRef>,
+    #[serde(default)]
+    pub navigation: Option<NavigationProgress>,
     pub target_runs: u32,
     pub completed_runs: u32,
     #[serde(default)]
@@ -1214,6 +1563,8 @@ impl ActivitySession {
             config_id: String::new(),
             status: TaskStatus::Idle,
             current_state: None,
+            current_page: None,
+            navigation: None,
             target_runs: 0,
             completed_runs: 0,
             next_opponent_index: 0,
@@ -1240,6 +1591,8 @@ impl ActivitySession {
             config_id,
             status: TaskStatus::Navigating,
             current_state: None,
+            current_page: None,
+            navigation: None,
             target_runs,
             completed_runs: 0,
             next_opponent_index: 0,
@@ -1269,62 +1622,14 @@ impl ActivitySession {
             ));
         }
         let previous = self.current_state;
-        let valid = match kind {
-            ActivityKind::Generic => matches!(
-                (previous, state),
-                (None, PageState::ActivityEntry)
-                    | (Some(PageState::ActivityEntry), PageState::StageEntry)
-                    | (Some(PageState::StageEntry), PageState::Challenge)
-                    | (Some(PageState::Challenge), PageState::Battling)
-                    | (Some(PageState::Battling), PageState::Reward)
-                    | (Some(PageState::Reward), PageState::ReturnChallenge)
-                    | (Some(PageState::ReturnChallenge), PageState::Battling)
-            ),
-            ActivityKind::RealmRaid => matches!(
-                (previous, state),
-                (None, PageState::ActivityEntry)
-                    | (Some(PageState::ActivityEntry), PageState::StageEntry)
-                    | (Some(PageState::StageEntry), PageState::Challenge)
-                    | (Some(PageState::Challenge), PageState::Opponent)
-                    | (Some(PageState::Opponent), PageState::BattleReady)
-                    | (Some(PageState::BattleReady), PageState::Battling)
-                    | (Some(PageState::Battling), PageState::Reward)
-                    | (Some(PageState::Battling), PageState::Defeat)
-                    | (Some(PageState::Reward), PageState::Challenge)
-                    | (Some(PageState::Defeat), PageState::Challenge)
-            ),
-            ActivityKind::HardExploration => matches!(
-                (previous, state),
-                (None, PageState::ActivityEntry)
-                    | (Some(PageState::ActivityEntry), PageState::StageEntry)
-                    | (Some(PageState::StageEntry), PageState::ChapterEntry)
-                    | (Some(PageState::ChapterEntry), PageState::ChapterMap)
-                    | (Some(PageState::ChapterMap), PageState::BattleReady)
-                    | (Some(PageState::BattleReady), PageState::Battling)
-                    | (Some(PageState::Battling), PageState::Reward)
-                    | (Some(PageState::Reward), PageState::ChapterMap)
-            ),
-        };
-        if !valid {
+        if !transition_allowed(kind, previous, state) {
             return Err(AppError::new(
                 "ACTIVITY_TRANSITION_INVALID",
                 "识别到的页面不符合安全状态转换",
                 "任务已停止输入，请检查当前页面",
             ));
         }
-        self.status = match state {
-            PageState::ActivityEntry | PageState::StageEntry | PageState::ChapterEntry => {
-                TaskStatus::Navigating
-            }
-            PageState::Challenge
-            | PageState::ReturnChallenge
-            | PageState::Opponent
-            | PageState::ChapterMap => TaskStatus::Ready,
-            PageState::BattleReady => TaskStatus::Starting,
-            PageState::Battling => TaskStatus::Battling,
-            PageState::Reward => TaskStatus::Rewarding,
-            PageState::Defeat => TaskStatus::Rewarding,
-        };
+        self.status = status_for(state);
         let settled = previous == Some(PageState::Reward)
             && matches!(
                 (kind, state),
@@ -1348,6 +1653,7 @@ impl ActivitySession {
             }
         }
         self.current_state = Some(state);
+        self.current_page = Some(PageRef::State(state));
         self.retry_count = 0;
         self.last_event = Some(TaskEvent {
             kind: "stateObserved".into(),
@@ -1391,6 +1697,15 @@ impl ActivitySession {
         }
     }
 
+    /// Restores the page status after navigation arrived back at the page the session was on.
+    pub fn arrive_at_current(&mut self, state: PageState) {
+        self.status = status_for(state);
+        self.last_event = Some(TaskEvent {
+            kind: "navigationArrived".into(),
+            detail: format!("{:?}", state),
+        });
+    }
+
     pub fn pause(&mut self, reason: impl Into<String>) {
         let message = reason.into();
         self.recent_clicks.clear();
@@ -1428,7 +1743,7 @@ mod tests {
     #[test]
     fn rejects_unknown_versions_and_out_of_bounds_regions() {
         let mut config = ActivityConfig::example_for_test();
-        config.version = 2;
+        config.version = ACTIVITY_CONFIG_VERSION + 1;
         assert_eq!(
             config.validate().unwrap_err().code,
             "ACTIVITY_CONFIG_VERSION"
@@ -2140,6 +2455,215 @@ mod tests {
         assert_eq!(
             confirm_ticket_gauge(Some(&one_below), occluded).reason,
             Some(TicketUnknownReason::Occluded)
+        );
+    }
+
+    fn custom_page(id: &str) -> NavigationPage {
+        NavigationPage {
+            id: id.into(),
+            name: id.into(),
+            features: ActivityConfig::example_for_test().states[0]
+                .features
+                .clone(),
+        }
+    }
+
+    fn jump(from: PageRef, to: PageRef) -> NavigationEdge {
+        NavigationEdge {
+            from,
+            to,
+            action: Rect {
+                left: 2,
+                top: 2,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+        }
+    }
+
+    fn custom(id: &str) -> PageRef {
+        PageRef::Custom(id.into())
+    }
+
+    #[test]
+    fn navigation_takes_the_first_jump_of_a_shortest_path() {
+        let mut config = ActivityConfig::example_for_test();
+        config.navigation.pages = ["town", "shop", "map"].map(custom_page).to_vec();
+        config.navigation.edges = vec![
+            jump(custom("town"), custom("shop")),
+            jump(custom("shop"), custom("map")),
+            jump(custom("map"), PageRef::State(PageState::ActivityEntry)),
+            jump(custom("town"), PageRef::State(PageState::ActivityEntry)),
+        ];
+        config.validate().unwrap();
+        let targets = navigation_targets(ActivityKind::Generic, None);
+        assert_eq!(targets, vec![PageState::ActivityEntry]);
+        let step = next_navigation_step(&config, &custom("town"), &targets).unwrap();
+        assert_eq!(step.to, PageRef::State(PageState::ActivityEntry));
+        assert_eq!(
+            next_navigation_step(&config, &custom("shop"), &targets)
+                .unwrap()
+                .to,
+            custom("map")
+        );
+        assert!(
+            next_navigation_step(&config, &PageRef::State(PageState::ActivityEntry), &targets)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entry_page_actions_are_implicit_jumps_back_to_the_challenge_page() {
+        let config = ActivityConfig::example_for_test();
+        let targets = navigation_targets(ActivityKind::Generic, Some(PageState::Challenge));
+        assert!(targets.contains(&PageState::Challenge));
+        let step =
+            next_navigation_step(&config, &PageRef::State(PageState::ActivityEntry), &targets)
+                .unwrap();
+        assert_eq!(step.to, PageRef::State(PageState::StageEntry));
+        assert_eq!(step.action, config.states[0].action.unwrap());
+    }
+
+    #[test]
+    fn battle_and_settlement_pages_are_never_navigation_targets() {
+        for state in [PageState::Battling, PageState::Reward, PageState::Defeat] {
+            assert!(navigation_targets(ActivityKind::RealmRaid, Some(state)).is_empty());
+        }
+        assert_eq!(
+            navigation_targets(ActivityKind::Generic, Some(PageState::Challenge)),
+            vec![PageState::Challenge]
+        );
+        assert_eq!(
+            navigation_targets(ActivityKind::RealmRaid, Some(PageState::BattleReady)),
+            vec![PageState::BattleReady]
+        );
+        let config = ActivityConfig::example_for_test();
+        assert!(
+            next_navigation_step(
+                &config,
+                &PageRef::State(PageState::ActivityEntry),
+                &navigation_targets(ActivityKind::Generic, Some(PageState::Reward)),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_jumps_and_popups_that_reference_missing_pages() {
+        let mut config = ActivityConfig::example_for_test();
+        config.navigation.edges = vec![jump(custom("town"), custom("map"))];
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_NAVIGATION_INVALID"
+        );
+        config.navigation.pages = ["town", "map"].map(custom_page).to_vec();
+        config.validate().unwrap();
+        config
+            .navigation
+            .edges
+            .push(jump(custom("town"), custom("map")));
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_NAVIGATION_INVALID"
+        );
+        config.navigation.edges.pop();
+        config
+            .navigation
+            .edges
+            .push(jump(custom("map"), custom("map")));
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_NAVIGATION_INVALID"
+        );
+        config.navigation.edges.pop();
+        config
+            .navigation
+            .edges
+            .push(jump(custom("map"), PageRef::State(PageState::Battling)));
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_NAVIGATION_INVALID"
+        );
+        config.navigation.edges.pop();
+        config.known_popups.push(KnownPopup {
+            name: "popup".into(),
+            features: config.states[0].features.clone(),
+            close_action: config.states[0].features[0].region,
+            click_delay: None,
+            press_duration: None,
+            page: Some(custom("missing")),
+        });
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_NAVIGATION_INVALID"
+        );
+        config.known_popups[0].page = Some(custom("map"));
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn version_one_configs_migrate_and_unknown_versions_stay_rejected() {
+        let mut json = serde_json::to_value(ActivityConfig::example_for_test()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.insert("version".into(), 1.into());
+        object.remove("navigation");
+        let legacy: ActivityConfig = serde_json::from_value(json.clone()).unwrap();
+        let migrated = legacy.migrate();
+        assert_eq!(migrated.version, ACTIVITY_CONFIG_VERSION);
+        assert!(migrated.navigation.pages.is_empty() && migrated.navigation.edges.is_empty());
+        migrated.validate().unwrap();
+
+        json["version"] = (ACTIVITY_CONFIG_VERSION + 1).into();
+        let future: ActivityConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            future.migrate().validate().unwrap_err().code,
+            "ACTIVITY_CONFIG_VERSION"
+        );
+    }
+
+    #[test]
+    fn page_scoped_popups_only_apply_on_their_page() {
+        let gray = solid_png(16, 16, [120, 120, 120]);
+        let region = Rect {
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+        };
+        let mut config = ActivityConfig::example_for_test();
+        config.frame = FrameSpec {
+            width: 16,
+            height: 16,
+            orientation: Orientation::Landscape,
+        };
+        config.known_popups.push(KnownPopup {
+            name: "scoped".into(),
+            features: vec![extract_feature(&gray, region).unwrap()],
+            close_action: region,
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::Challenge)),
+        });
+        let challenge = PageRef::State(PageState::Challenge);
+        let stage = PageRef::State(PageState::StageEntry);
+        assert!(recognize_popup(&gray, &config, &[]).unwrap().is_none());
+        assert!(
+            recognize_popup(&gray, &config, std::slice::from_ref(&stage))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recognize_popup(&gray, &config, &[stage.clone(), challenge])
+                .unwrap()
+                .is_some()
+        );
+        config.known_popups[0].page = None;
+        assert!(
+            recognize_popup(&gray, &config, std::slice::from_ref(&stage))
+                .unwrap()
+                .is_some()
         );
     }
 }

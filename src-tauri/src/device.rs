@@ -19,10 +19,12 @@ use tokio::{
 };
 
 use crate::activity::{
-    ActivityConfig, ActivityKind, ActivitySession, ClickRecord, RecognitionResult,
-    Rect as ActivityRect, SafeAction, TaskStatus, TicketGaugeEvaluation, TicketVerdict,
-    VisualFeature, confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge,
-    extract_feature, features_match, recognize, recognize_popup,
+    ActivityConfig, ActivityKind, ActivitySession, ClickRecord, MAX_NAVIGATION_SECONDS,
+    MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, RecognitionResult, Rect as ActivityRect,
+    SafeAction, TaskStatus, TicketGaugeEvaluation, TicketVerdict, VisualFeature,
+    confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge, extract_feature,
+    features_match, navigation_targets, next_navigation_step, recognize, recognize_popup,
+    transition_allowed,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -392,6 +394,7 @@ struct RuntimeState {
     last_frame_bytes: Option<Vec<u8>>,
     activity_session: ActivitySession,
     activity_deadline: Option<tokio::time::Instant>,
+    navigation_deadline: Option<tokio::time::Instant>,
     handled_popups: u8,
     /// Consecutive failed or invalid captures in the activity session. Unlike the
     /// shared `retry_count`, any valid capture resets it, so isolated black frames
@@ -466,9 +469,17 @@ impl RuntimeState {
 
     fn pause_activity_session(&mut self, reason: &str) {
         self.activity_session.pause(reason);
+        self.navigation_deadline = None;
         self.activity_timeline
             .paused(&self.activity_session, reason);
     }
+}
+
+enum NavigationOutcome {
+    /// The recognized page belongs to the activity flow; continue with its page action.
+    Proceed(crate::activity::PageState),
+    /// This step is finished: a jump was taken, the session waits, or it paused.
+    Done(Box<ActivitySession>),
 }
 
 pub struct DeviceManager {
@@ -1403,6 +1414,7 @@ impl DeviceManager {
         state.config.click_settings.press_minimum_ms = config.press_duration.minimum_ms;
         state.config.click_settings.press_maximum_ms = config.press_duration.maximum_ms;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
+        state.navigation_deadline = None;
         state.handled_popups = 0;
         state.capture_failures = 0;
         Ok(state.activity_session.clone())
@@ -1421,6 +1433,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         state.activity_session = ActivitySession::idle();
         state.activity_deadline = None;
+        state.navigation_deadline = None;
         state.handled_popups = 0;
         state.activity_session.clone()
     }
@@ -1457,7 +1470,7 @@ impl DeviceManager {
                     )
                 })?
         };
-        if recognize_popup(&bytes, &config)?.is_some() {
+        if recognize_popup(&bytes, &config, resumed.current_page.as_slice())?.is_some() {
             return Err(AppError::new(
                 "ACTIVITY_RESUME_INVALID",
                 "当前仍有已知弹窗，不能恢复",
@@ -1465,7 +1478,7 @@ impl DeviceManager {
             ));
         }
         let result = recognize(&bytes, &config)?;
-        let page = result.matched_state.ok_or_else(|| {
+        let page = result.matched_page.ok_or_else(|| {
             AppError::new(
                 "ACTIVITY_RESUME_UNSAFE",
                 "当前页面无法唯一识别",
@@ -1481,9 +1494,26 @@ impl DeviceManager {
         ) {
             resumed.last_safe_action = None;
         }
-        if resumed.current_state != Some(page) {
-            resumed.observe_for(config.kind, page)?;
+        resumed.navigation = None;
+        match page {
+            PageRef::State(state) if resumed.current_state == Some(state) => {}
+            PageRef::State(state)
+                if transition_allowed(config.kind, resumed.current_state, state) =>
+            {
+                resumed.observe_for(config.kind, state)?;
+            }
+            _ => {
+                let targets = navigation_targets(config.kind, resumed.current_state);
+                if next_navigation_step(&config, &page, &targets).is_none() {
+                    return Err(AppError::new(
+                        "ACTIVITY_TRANSITION_INVALID",
+                        "识别到的页面不符合安全状态转换，也没有通往任务所需页面的跳转",
+                        "请手动回到任务所需页面，或在校准中配置页面跳转",
+                    ));
+                }
+            }
         }
+        resumed.current_page = Some(page);
         let mut state = self.state.write().await;
         if state.activity_session.status != TaskStatus::Paused
             || state.activity_session.config_id != config_id
@@ -1497,6 +1527,7 @@ impl DeviceManager {
         state.activity_session = resumed;
         state.capture_failures = 0;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
+        state.navigation_deadline = None;
         Ok(state.activity_session.clone())
     }
 
@@ -1532,13 +1563,22 @@ impl DeviceManager {
                 "请开始任务或确认恢复",
             ));
         }
-        if self
-            .state
-            .read()
-            .await
-            .activity_deadline
-            .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
-        {
+        let (step_expired, navigation_expired) = {
+            let state = self.state.read().await;
+            let now = self.activity_runtime.now();
+            (
+                state
+                    .activity_deadline
+                    .is_some_and(|deadline| now >= deadline),
+                state
+                    .navigation_deadline
+                    .is_some_and(|deadline| now >= deadline),
+            )
+        };
+        if navigation_expired {
+            return Ok(self.pause_activity("页面跳转总耗时超过安全上限").await);
+        }
+        if step_expired {
             return Ok(self.pause_activity("等待页面状态转换超时").await);
         }
         let config = {
@@ -1587,7 +1627,22 @@ impl DeviceManager {
                 return Ok(state.activity_session.clone());
             }
         };
-        if let Some(popup) = recognize_popup(&bytes, &config)? {
+        let popup_pages: Vec<PageRef> = {
+            let state = self.state.read().await;
+            let session = &state.activity_session;
+            session
+                .current_page
+                .iter()
+                .chain(
+                    session
+                        .navigation
+                        .as_ref()
+                        .map(|progress| &progress.expected),
+                )
+                .cloned()
+                .collect()
+        };
+        if let Some(popup) = recognize_popup(&bytes, &config, &popup_pages)? {
             let (allowed, close) = {
                 let mut state = self.state.write().await;
                 state.handled_popups += 1;
@@ -1653,7 +1708,7 @@ impl DeviceManager {
                 &recognition.scores,
             );
         }
-        let Some(page) = recognition.matched_state else {
+        let Some(recognized) = recognition.matched_page else {
             return Ok(self
                 .pause_activity(
                     recognition
@@ -1662,6 +1717,10 @@ impl DeviceManager {
                         .unwrap_or("无法唯一识别当前页面"),
                 )
                 .await);
+        };
+        let page = match self.navigate_activity(&config, &bytes, recognized).await? {
+            NavigationOutcome::Proceed(page) => page,
+            NavigationOutcome::Done(session) => return Ok(*session),
         };
         let profile = config.states.iter().find(|profile| profile.state == page);
         let (action, action_key) = if config.kind == ActivityKind::RealmRaid
@@ -1936,6 +1995,171 @@ impl DeviceManager {
             }
         }
         Ok(self.state.read().await.activity_session.clone())
+    }
+
+    /// Keeps the session on the pages it needs. A recognized page the flow accepts proceeds;
+    /// any other calibrated page takes one jump of a shortest path back, and the next frame
+    /// must be uniquely recognized as that jump's destination.
+    async fn navigate_activity(
+        &self,
+        config: &ActivityConfig,
+        bytes: &[u8],
+        recognized: PageRef,
+    ) -> Result<NavigationOutcome, AppError> {
+        let config_id = config.id.clone();
+        let edge = {
+            let mut state = self.state.write().await;
+            let RuntimeState {
+                activity_session: session,
+                navigation_deadline,
+                ..
+            } = &mut *state;
+            session.current_page = Some(recognized.clone());
+            let in_flow = match recognized {
+                PageRef::State(page) => {
+                    session.current_state == Some(page)
+                        || transition_allowed(config.kind, session.current_state, page)
+                }
+                PageRef::Custom(_) => false,
+            };
+            if let Some(progress) = session.navigation.clone() {
+                if recognized == progress.from {
+                    // The jump has not taken effect yet; wait without further input.
+                    return Ok(NavigationOutcome::Done(Box::new(session.clone())));
+                }
+                if recognized != progress.expected {
+                    drop(state);
+                    return Ok(NavigationOutcome::Done(Box::new(
+                        self.pause_activity("页面跳转后到达非预期页面").await,
+                    )));
+                }
+                if in_flow {
+                    if let PageRef::State(page) = recognized
+                        && session.current_state == Some(page)
+                    {
+                        session.arrive_at_current(page);
+                    }
+                    session.navigation = None;
+                    *navigation_deadline = None;
+                }
+            }
+            if in_flow {
+                let PageRef::State(page) = recognized else {
+                    unreachable!("only page states belong to the activity flow")
+                };
+                return Ok(NavigationOutcome::Proceed(page));
+            }
+            let steps = session
+                .navigation
+                .as_ref()
+                .map_or(0, |progress| progress.steps);
+            // The total navigation time limit is checked before capturing in `advance_activity`.
+            let reason = (steps >= MAX_NAVIGATION_STEPS).then_some("页面跳转步数超过安全上限");
+            let edge = reason.is_none().then(|| {
+                let targets = navigation_targets(config.kind, state.activity_session.current_state);
+                next_navigation_step(config, &recognized, &targets)
+            });
+            match (reason, edge.flatten()) {
+                (Some(reason), _) => {
+                    drop(state);
+                    return Ok(NavigationOutcome::Done(Box::new(
+                        self.pause_activity(reason).await,
+                    )));
+                }
+                (None, None) => {
+                    drop(state);
+                    return Ok(NavigationOutcome::Done(Box::new(
+                        self.pause_activity("当前页面没有通往任务所需页面的跳转")
+                            .await,
+                    )));
+                }
+                (None, Some(edge)) => {
+                    let delay = edge.click_delay.unwrap_or(config.click_delay);
+                    let press = edge.press_duration.unwrap_or(config.press_duration);
+                    let settings = &mut state.config.click_settings;
+                    settings.delay_minimum_ms = delay.minimum_ms;
+                    settings.delay_maximum_ms = delay.maximum_ms;
+                    settings.press_minimum_ms = press.minimum_ms;
+                    settings.press_maximum_ms = press.maximum_ms;
+                    edge
+                }
+            }
+        };
+        if let Some((features, reason)) = config.navigation_gate(&edge.from, &edge.to)
+            && !features_match(bytes, features, config.matching.threshold)?
+        {
+            return Ok(NavigationOutcome::Done(Box::new(
+                self.pause_activity(reason).await,
+            )));
+        }
+        let click = ClickRecord::Safe(SafeAction::Navigation(edge.to.clone()));
+        let repeated = self
+            .state
+            .read()
+            .await
+            .activity_session
+            .repeated_click(&click);
+        if let Some(reason) = repeated {
+            return Ok(NavigationOutcome::Done(Box::new(
+                self.pause_activity(&reason).await,
+            )));
+        }
+        let tapped = self
+            .tap_screen(ClickTarget::Rect {
+                left: edge.action.left,
+                top: edge.action.top,
+                width: edge.action.width,
+                height: edge.action.height,
+            })
+            .await;
+        let mut state = self.state.write().await;
+        // A stop, pause or config change while the jump was pending owns the session now.
+        let still_running = state.activity_session.config_id == config_id
+            && !matches!(
+                state.activity_session.status,
+                TaskStatus::Idle | TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed
+            );
+        if !still_running {
+            return Ok(NavigationOutcome::Done(Box::new(
+                state.activity_session.clone(),
+            )));
+        }
+        if let Err(error) = tapped {
+            drop(state);
+            return Ok(NavigationOutcome::Done(Box::new(
+                self.pause_activity(&format!("页面跳转动作失败：{}", error.message))
+                    .await,
+            )));
+        }
+        let now = self.activity_runtime.now();
+        let steps = state
+            .activity_session
+            .navigation
+            .as_ref()
+            .map_or(0, |progress| progress.steps);
+        state.activity_session.navigation = Some(NavigationProgress {
+            from: edge.from,
+            expected: edge.to.clone(),
+            steps: steps + 1,
+        });
+        state.activity_session.status = TaskStatus::Navigating;
+        state.activity_session.retry_count = 0;
+        state.activity_session.record_click(click);
+        let action = SafeAction::Navigation(edge.to);
+        state.activity_session.last_safe_action = Some(action.clone());
+        let runtime = &mut *state;
+        runtime
+            .activity_timeline
+            .push(&runtime.activity_session, TimelineStep::Action)
+            .action = Some(action);
+        state.handled_popups = 0;
+        state.activity_deadline = Some(now + Duration::from_secs(60));
+        state
+            .navigation_deadline
+            .get_or_insert(now + Duration::from_secs(MAX_NAVIGATION_SECONDS));
+        Ok(NavigationOutcome::Done(Box::new(
+            state.activity_session.clone(),
+        )))
     }
 
     pub async fn start_preview(
@@ -2245,13 +2469,22 @@ impl DeviceManager {
 
     fn load_config(&self) -> Result<StoredConfig, AppError> {
         match fs::read(&self.config_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                AppError::new(
-                    "CONFIG_INVALID",
-                    format!("应用配置无法读取：{error}"),
-                    "请移除损坏的 config.json 后重新启动应用",
-                )
-            }),
+            Ok(bytes) => serde_json::from_slice::<StoredConfig>(&bytes)
+                .map(|mut config| {
+                    config.activity_configs = config
+                        .activity_configs
+                        .into_iter()
+                        .map(ActivityConfig::migrate)
+                        .collect();
+                    config
+                })
+                .map_err(|error| {
+                    AppError::new(
+                        "CONFIG_INVALID",
+                        format!("应用配置无法读取：{error}"),
+                        "请移除损坏的 config.json 后重新启动应用",
+                    )
+                }),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(StoredConfig::default())
             }
@@ -2829,10 +3062,10 @@ mod tests {
     };
     use crate::activity::{
         ActivityConfig, ActivityKind, ActivitySession, ClickRecord, ExplorationConfig,
-        ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, Orientation, PageState,
-        RealmRaidConfig, RealmRaidOpponent, RealmRaidPauseCondition, Rect, SafeAction,
-        StateProfile, TaskStatus, TicketGaugeConfig, TicketGaugeSource, TicketUnknownReason,
-        TicketVerdict, TimingRange, extract_feature,
+        ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, NavigationEdge, NavigationPage,
+        Orientation, PageRef, PageState, RealmRaidConfig, RealmRaidOpponent,
+        RealmRaidPauseCondition, Rect, SafeAction, StateProfile, TaskStatus, TicketGaugeConfig,
+        TicketGaugeSource, TicketUnknownReason, TicketVerdict, TimingRange, extract_feature,
     };
     use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
     use crate::timeline::TimelineStep;
@@ -5717,6 +5950,7 @@ mod tests {
             },
             click_delay: None,
             press_duration: None,
+            page: None,
         });
         manager.save_activity_config(config).await.unwrap();
         manager.start_activity("config".into(), 1).await.unwrap();
@@ -5784,6 +6018,7 @@ mod tests {
             },
             click_delay: None,
             press_duration: None,
+            page: None,
         });
         manager.save_activity_config(config).await.unwrap();
         manager.start_activity("config".into(), 1).await.unwrap();
@@ -6595,5 +6830,557 @@ mod tests {
                 .iter()
                 .all(|args| !args.iter().any(|arg| arg == "swipe"))
         );
+    }
+
+    fn generic_pages() -> Vec<(PageState, Vec<u8>)> {
+        vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ]
+    }
+
+    fn page_png(state: PageState) -> Vec<u8> {
+        generic_pages()
+            .into_iter()
+            .find(|(page, _)| *page == state)
+            .unwrap()
+            .1
+    }
+
+    fn gray_png(level: u8) -> Vec<u8> {
+        solid_png([level, level, level])
+    }
+
+    fn whole_frame_feature(png: &[u8]) -> super::VisualFeature {
+        extract_feature(
+            png,
+            Rect {
+                left: 0,
+                top: 0,
+                width: 16,
+                height: 16,
+            },
+        )
+        .unwrap()
+    }
+
+    fn navigation_page(id: &str, png: &[u8]) -> NavigationPage {
+        NavigationPage {
+            id: id.into(),
+            name: id.into(),
+            features: vec![whole_frame_feature(png)],
+        }
+    }
+
+    fn navigation_jump(from: PageRef, to: PageRef) -> NavigationEdge {
+        NavigationEdge {
+            from,
+            to,
+            action: Rect {
+                left: 2,
+                top: 2,
+                width: 6,
+                height: 6,
+            },
+            click_delay: None,
+            press_duration: None,
+        }
+    }
+
+    fn custom(id: &str) -> PageRef {
+        PageRef::Custom(id.into())
+    }
+
+    fn entry() -> PageRef {
+        PageRef::State(PageState::ActivityEntry)
+    }
+
+    /// A generic config with the given navigation-only pages (gray levels) and jumps.
+    fn navigation_config(pages: &[(&str, u8)], jumps: Vec<NavigationEdge>) -> ActivityConfig {
+        let mut config = activity_config(&generic_pages());
+        config.navigation.pages = pages
+            .iter()
+            .map(|(id, level)| navigation_page(id, &gray_png(*level)))
+            .collect();
+        config.navigation.edges = jumps;
+        config
+    }
+
+    fn frame(png: Vec<u8>) -> CommandOutput {
+        success_bytes(&png)
+    }
+
+    fn tap() -> CommandOutput {
+        success("")
+    }
+
+    async fn navigation_session(
+        directory: &tempfile::TempDir,
+        config: ActivityConfig,
+        outputs: Vec<CommandOutput>,
+        runtime: Option<Arc<FakeActivityRuntime>>,
+    ) -> (DeviceManager, Arc<FakeRunner>) {
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mut queued = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        queued.extend(outputs);
+        let runner = Arc::new(FakeRunner::with_outputs(queued));
+        let config_path = directory.path().join("config.json");
+        let manager = match runtime {
+            Some(runtime) => DeviceManager::with_runner_and_activity_runtime(
+                config_path,
+                runner.clone(),
+                runtime,
+            ),
+            None => DeviceManager::with_runner(config_path, runner.clone()),
+        };
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+        (manager, runner)
+    }
+
+    async fn swipe_count(runner: &FakeRunner) -> usize {
+        runner
+            .calls()
+            .await
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "swipe"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_session_kicked_back_to_the_entry_page_navigates_to_the_challenge_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut outputs = Vec::new();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::Challenge,
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::Challenge,
+        ] {
+            outputs.push(frame(page_png(state)));
+            outputs.push(tap());
+        }
+        let (manager, runner) =
+            navigation_session(&directory, activity_config(&generic_pages()), outputs, None).await;
+        for _ in 0..3 {
+            manager.advance_activity().await.unwrap();
+        }
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(session.current_state, Some(PageState::Challenge));
+        let progress = session.navigation.unwrap();
+        assert_eq!(
+            (progress.from, progress.expected, progress.steps),
+            (entry(), PageRef::State(PageState::StageEntry), 1)
+        );
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.navigation, None);
+        assert_eq!(session.current_state, Some(PageState::Challenge));
+        assert_eq!(
+            session.last_safe_action,
+            Some(SafeAction::Page(PageState::Challenge))
+        );
+        assert_eq!(session.status, TaskStatus::Starting);
+        assert_eq!(session.completed_runs, 0);
+        assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn a_calibrated_navigation_page_jumps_back_into_the_activity_flow() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        let outputs = vec![
+            frame(gray_png(120)),
+            tap(),
+            frame(page_png(PageState::ActivityEntry)),
+            tap(),
+        ];
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.current_page, Some(custom("town")));
+        assert_eq!(session.current_state, None);
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.current_state, Some(PageState::ActivityEntry));
+        assert_eq!(session.navigation, None);
+        assert_eq!(swipe_count(&runner).await, 2);
+        let calls = runner.calls().await;
+        let jump = calls
+            .iter()
+            .find(|args| args.iter().any(|arg| arg == "swipe"));
+        let x: u32 = jump.unwrap()[jump.unwrap().len() - 5].parse().unwrap();
+        assert!((2..8).contains(&x), "jump taps inside its action rect");
+    }
+
+    #[tokio::test]
+    async fn arriving_at_an_unexpected_page_pauses_without_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        let outputs = vec![
+            frame(gray_png(120)),
+            tap(),
+            frame(page_png(PageState::StageEntry)),
+        ];
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("非预期"));
+        assert_eq!(swipe_count(&runner).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_jump_that_has_not_taken_effect_waits_without_repeating_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        let outputs = vec![frame(gray_png(120)), tap(), frame(gray_png(120))];
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(swipe_count(&runner).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_calibrated_page_without_a_path_pauses_without_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(&[("town", 120)], vec![]);
+        let outputs = vec![frame(gray_png(120))];
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn navigation_pauses_at_the_step_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let ids: Vec<String> = (0..9).map(|index| format!("page-{index}")).collect();
+        let pages: Vec<(&str, u8)> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), (index * 28 + 24) as u8))
+            .collect();
+        let mut jumps: Vec<_> = ids
+            .windows(2)
+            .map(|pair| navigation_jump(custom(&pair[0]), custom(&pair[1])))
+            .collect();
+        jumps.push(navigation_jump(custom(&ids[8]), entry()));
+        let config = navigation_config(&pages, jumps);
+        let mut outputs = Vec::new();
+        for (_, level) in &pages[..8] {
+            outputs.push(frame(gray_png(*level)));
+            outputs.push(tap());
+        }
+        outputs.push(frame(gray_png(pages[8].1)));
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        for _ in 0..8 {
+            assert_eq!(
+                manager.advance_activity().await.unwrap().status,
+                TaskStatus::Navigating
+            );
+        }
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("步数"));
+        assert_eq!(swipe_count(&runner).await, 8);
+    }
+
+    #[tokio::test]
+    async fn navigation_pauses_when_the_total_time_limit_expires() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 30), ("shop", 90), ("map", 150)],
+            vec![
+                navigation_jump(custom("town"), custom("shop")),
+                navigation_jump(custom("shop"), custom("map")),
+                navigation_jump(custom("map"), entry()),
+            ],
+        );
+        let outputs = vec![
+            frame(gray_png(30)),
+            tap(),
+            frame(gray_png(90)),
+            tap(),
+            frame(gray_png(150)),
+            tap(),
+        ];
+        let runtime = Arc::new(FakeActivityRuntime::new(5));
+        let (manager, runner) =
+            navigation_session(&directory, config, outputs, Some(runtime.clone())).await;
+        for _ in 0..3 {
+            manager.advance_activity().await.unwrap();
+            runtime.advance(Duration::from_secs(50));
+        }
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("总耗时"));
+        assert_eq!(swipe_count(&runner).await, 3);
+        assert_eq!(runner.calls().await.len(), 2 + 6);
+    }
+
+    #[tokio::test]
+    async fn a_page_scoped_popup_is_only_closed_on_its_page() {
+        for (scope, closed) in [
+            (custom("town"), true),
+            (PageRef::State(PageState::StageEntry), false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let popup_png = gray_png(200);
+            let mut config = navigation_config(
+                &[("town", 120)],
+                vec![navigation_jump(custom("town"), entry())],
+            );
+            config.known_popups.push(KnownPopup {
+                name: "popup".into(),
+                features: vec![whole_frame_feature(&popup_png)],
+                close_action: Rect {
+                    left: 1,
+                    top: 1,
+                    width: 4,
+                    height: 4,
+                },
+                click_delay: None,
+                press_duration: None,
+                page: Some(scope),
+            });
+            let mut outputs = vec![frame(gray_png(120)), tap(), frame(popup_png)];
+            if closed {
+                outputs.push(tap());
+            }
+            let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+            manager.advance_activity().await.unwrap();
+            let session = manager.advance_activity().await.unwrap();
+            assert_eq!(session.status == TaskStatus::Paused, !closed);
+            if !closed {
+                assert_eq!(session.pause_reason.unwrap().message, "lowConfidence");
+            }
+            assert_eq!(swipe_count(&runner).await, if closed { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_accepts_a_calibrated_page_only_when_a_path_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        let outputs = vec![
+            frame(page_png(PageState::StageEntry)),
+            frame(page_png(PageState::StageEntry)),
+            frame(gray_png(120)),
+        ];
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        assert_eq!(
+            manager.advance_activity().await.unwrap().status,
+            TaskStatus::Paused
+        );
+        assert_eq!(
+            manager.resume_activity().await.unwrap_err().code,
+            "ACTIVITY_TRANSITION_INVALID"
+        );
+        let session = manager.resume_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(session.current_page, Some(custom("town")));
+        assert_eq!(session.current_state, None);
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn stored_version_one_activity_configs_load_as_the_current_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut legacy = serde_json::to_value(activity_config(&generic_pages())).unwrap();
+        legacy["version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("navigation");
+        let path = directory.path().join("config.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({ "activityConfigs": [legacy] })).unwrap(),
+        )
+        .unwrap();
+        let manager =
+            DeviceManager::with_runner(path, Arc::new(FakeRunner::with_outputs(Vec::new())));
+        let stored = manager.load_config().unwrap();
+        assert_eq!(
+            stored.activity_configs[0].version,
+            crate::activity::ACTIVITY_CONFIG_VERSION
+        );
+        stored.activity_configs[0].validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopping_while_a_jump_is_pending_keeps_the_session_idle() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut jump = navigation_jump(custom("town"), entry());
+        jump.click_delay = Some(TimingRange {
+            minimum_ms: 300,
+            maximum_ms: 300,
+        });
+        let config = navigation_config(&[("town", 120)], vec![jump]);
+        let (manager, runner) =
+            navigation_session(&directory, config, vec![frame(gray_png(120))], None).await;
+        let (advanced, _) = tokio::join!(manager.advance_activity(), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            manager.stop_activity().await
+        });
+        assert_eq!(advanced.unwrap().status, TaskStatus::Idle);
+        let session = manager.state.read().await.activity_session.clone();
+        assert_eq!(session.status, TaskStatus::Idle);
+        assert_eq!(session.navigation, None);
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_popup_scoped_to_the_jump_destination_is_closed_while_navigating() {
+        let directory = tempfile::tempdir().unwrap();
+        let popup_png = gray_png(200);
+        let mut config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        config.known_popups.push(KnownPopup {
+            name: "announcement".into(),
+            features: vec![whole_frame_feature(&popup_png)],
+            close_action: Rect {
+                left: 1,
+                top: 1,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+            page: Some(entry()),
+        });
+        let outputs = vec![frame(gray_png(120)), tap(), frame(popup_png), tap()];
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(swipe_count(&runner).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_jump_landing_on_another_flow_page_pauses_without_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut outputs = Vec::new();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::Challenge,
+            PageState::ActivityEntry,
+        ] {
+            outputs.push(frame(page_png(state)));
+            outputs.push(tap());
+        }
+        // The jump from the entry page expects the stage page, but the challenge page
+        // (the session's own page) appears instead.
+        outputs.push(frame(page_png(PageState::Challenge)));
+        let (manager, runner) =
+            navigation_session(&directory, activity_config(&generic_pages()), outputs, None).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("非预期"));
+        assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    async fn kicked_exploration_session(
+        directory: &tempfile::TempDir,
+        kicked: &[PageState],
+    ) -> (DeviceManager, Arc<FakeRunner>) {
+        let pages = exploration_pages();
+        let page = |state: PageState| pages.iter().find(|(s, _)| *s == state).unwrap().1.clone();
+        let mut outputs = Vec::new();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+        ]
+        .iter()
+        .chain(kicked)
+        {
+            outputs.push(success_bytes(&page(*state)));
+            outputs.push(success(""));
+        }
+        let (manager, runner) =
+            navigation_session(directory, exploration_config(&pages), outputs, None).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
+        (manager, runner)
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_navigates_back_through_the_gated_chapter_28_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let kicked = [
+            PageState::StageEntry,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+        ];
+        let (manager, runner) = kicked_exploration_session(&directory, &kicked).await;
+        let mut session = manager.state.read().await.activity_session.clone();
+        for _ in kicked {
+            session = manager.advance_activity().await.unwrap();
+        }
+
+        assert_eq!(session.current_state, Some(PageState::ChapterMap));
+        assert!(session.navigation.is_none());
+        // Four flow taps, two gated jumps, then one target tap back on the chapter map.
+        assert_eq!(swipe_count(&runner).await, 7);
+        assert!(matches!(
+            session.last_safe_action,
+            Some(SafeAction::ExplorationTarget(0))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_navigation_pauses_without_input_when_the_chapter_28_gate_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, runner) =
+            kicked_exploration_session(&directory, &[PageState::StageEntry]).await;
+        {
+            // The chapter 28 entry is no longer on the exploration map.
+            let mut state = manager.state.write().await;
+            let config = &mut state.config.activity_configs[0];
+            let other = config.states[0].features.clone();
+            config.exploration.as_mut().unwrap().chapter_entry = other;
+        }
+
+        let session = manager.advance_activity().await.unwrap();
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("第 28 章入口")
+        );
+        assert_eq!(swipe_count(&runner).await, 4);
     }
 }
