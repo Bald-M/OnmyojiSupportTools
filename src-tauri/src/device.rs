@@ -1588,6 +1588,17 @@ impl DeviceManager {
                 "请处理页面后重新识别",
             )
         })?;
+        // While paused the user may have opened another card by hand, so the panel shown may not
+        // belong to the opponent tapped last; only resume from the grid.
+        if config.kind == crate::activity::ActivityKind::RealmRaid
+            && page == PageRef::State(crate::activity::PageState::Opponent)
+        {
+            return Err(AppError::new(
+                "ACTIVITY_RESUME_INVALID",
+                "对手详情页无法确认是哪个对手，不能恢复",
+                "请关闭对手详情回到九宫格后再恢复",
+            ));
+        }
         resumed.status = TaskStatus::Navigating;
         resumed.pause_reason = None;
         // The user confirmed the chapter map again, so a target tap that missed may be retried.
@@ -2044,19 +2055,26 @@ impl DeviceManager {
                 .realm_raid
                 .as_ref()
                 .expect("validated realm raid config");
-            if !features_match(
-                &bytes,
-                &realm_raid.attack_requirements,
-                config.matching.threshold,
-            )? {
+            // The detail panel opens next to the tapped card, so each opponent has its own
+            // attack button and requirements; use the opponent tapped last in this round.
+            let tapped = {
+                let state = self.state.read().await;
+                state.activity_session.attempted_opponents.last().copied()
+            };
+            let Some(detail) = tapped
+                .and_then(|index| realm_raid.opponents.get(index as usize))
+                .and_then(|opponent| opponent.detail.as_ref())
+            else {
+                return Ok(self
+                    .pause_activity("无法确定当前打开的是哪个对手的详情，未进攻")
+                    .await);
+            };
+            if !features_match(&bytes, &detail.features, config.matching.threshold)? {
                 return Ok(self
                     .pause_activity("对手详情或消耗 1 未通过进攻前安全检查")
                     .await);
             }
-            (
-                profile.and_then(|profile| profile.action),
-                SafeAction::Page(page),
-            )
+            (detail.action, SafeAction::Page(page))
         } else {
             (
                 profile.and_then(|profile| profile.action),
@@ -3902,6 +3920,24 @@ mod tests {
                         width: 1,
                         height: 1,
                     },
+                    detail: Some(FeatureAction {
+                        features: vec![
+                            config
+                                .states
+                                .iter()
+                                .find(|profile| profile.state == PageState::Opponent)
+                                .unwrap()
+                                .features[0]
+                                .clone();
+                            2
+                        ],
+                        action: Some(Rect {
+                            left: index + 1,
+                            top: 4,
+                            width: 1,
+                            height: 1,
+                        }),
+                    }),
                 })
                 .collect(),
             refresh: FeatureAction {
@@ -3942,16 +3978,6 @@ mod tests {
                 }),
             })
             .collect(),
-            attack_requirements: vec![
-                config
-                    .states
-                    .iter()
-                    .find(|profile| profile.state == PageState::Opponent)
-                    .unwrap()
-                    .features[0]
-                    .clone();
-                2
-            ],
             failure_limit: 3,
             pause_conditions: vec![],
         });
@@ -5646,19 +5672,16 @@ mod tests {
             (PageState::Defeat, solid_png([10, 240, 240])),
         ];
         let mut config = realm_raid_config(&pages);
-        config.realm_raid.as_mut().unwrap().attack_requirements = config.states[config
+        let wrong_panel = config.states[config
             .states
             .iter()
             .position(|profile| profile.state == PageState::ActivityEntry)
             .unwrap()]
-        .features
-        .clone();
-        config
-            .realm_raid
-            .as_mut()
-            .unwrap()
-            .attack_requirements
-            .push(config.states[0].features[0].clone());
+        .features[0]
+            .clone();
+        for opponent in &mut config.realm_raid.as_mut().unwrap().opponents {
+            opponent.detail.as_mut().unwrap().features = vec![wrong_panel.clone(); 2];
+        }
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
@@ -5668,6 +5691,7 @@ mod tests {
             success(""),
             success_bytes(&pages[2].1),
             success(""),
+            success_bytes(&pages[3].1),
             success_bytes(&pages[3].1),
         ]));
         let manager = DeviceManager::with_runner(
@@ -5684,6 +5708,10 @@ mod tests {
         let session = manager.state.read().await.activity_session.clone();
         assert_eq!(session.status, TaskStatus::Paused);
         assert!(session.pause_reason.unwrap().message.contains("消耗 1"));
+        // The open panel may belong to a card the user tapped while paused.
+        let error = manager.resume_activity().await.unwrap_err();
+        assert_eq!(error.code, "ACTIVITY_RESUME_INVALID");
+        assert!(error.message.contains("对手详情"));
         assert_eq!(
             runner
                 .calls()
@@ -5693,6 +5721,71 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[tokio::test]
+    async fn realm_raid_attacks_through_the_detail_panel_of_the_tapped_opponent() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Opponent, solid_png([240, 120, 10])),
+            (PageState::BattleReady, solid_png([120, 240, 10])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::Defeat, solid_png([10, 240, 240])),
+        ];
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&pages[0].1),
+            success(""),
+            success_bytes(&pages[1].1),
+            success(""),
+            success_bytes(&pages[2].1),
+            success(""),
+            success_bytes(&pages[3].1),
+            success(""),
+        ]));
+        let manager = DeviceManager::with_runner(
+            directory.path().join("realm-opponent-detail.json"),
+            runner.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(realm_raid_config(&pages))
+            .await
+            .unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+        for _ in 0..2 {
+            manager.advance_activity().await.unwrap();
+        }
+        manager
+            .state
+            .write()
+            .await
+            .activity_session
+            .attempted_opponents = vec![0, 1, 2, 3];
+
+        for _ in 0..2 {
+            manager.advance_activity().await.unwrap();
+        }
+
+        let session = manager.state.read().await.activity_session.clone();
+        assert_ne!(session.status, TaskStatus::Paused);
+        let taps: Vec<_> = runner
+            .calls()
+            .await
+            .into_iter()
+            .filter(|args| args.iter().any(|arg| arg == "swipe"))
+            .collect();
+        assert_eq!(taps.len(), 4);
+        // Opponent 5's card, then the attack button of opponent 5's own detail panel.
+        assert!(taps[2].windows(3).any(|items| items == ["swipe", "5", "2"]));
+        assert!(taps[3].windows(3).any(|items| items == ["swipe", "5", "4"]));
     }
 
     #[tokio::test]
@@ -8517,7 +8610,7 @@ mod tests {
         config.ticket_gauge = ticket_gauge_config().ticket_gauge;
         config.navigation.edges.push(return_edge(
             PageState::ChapterEntry,
-            loop_rect(14, 14, 1, 1),
+            loop_rect(14, 14, 2, 2),
         ));
         config
     }
@@ -8542,7 +8635,7 @@ mod tests {
         config
             .navigation
             .edges
-            .push(return_edge(PageState::Challenge, loop_rect(14, 0, 1, 1)));
+            .push(return_edge(PageState::Challenge, loop_rect(14, 0, 2, 2)));
         config
     }
 
