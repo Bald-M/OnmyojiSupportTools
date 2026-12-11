@@ -1640,13 +1640,30 @@ impl DeviceManager {
                 && !exploration.markers.is_empty()
             {
                 let search = MarkerSearch::new(&bytes)?;
-                for (index, marker) in exploration.markers.iter().enumerate() {
-                    if let Some(best) =
-                        search.best(&marker.feature, area, config.matching.threshold)?
-                    {
-                        chosen = Some((best.region, SafeAction::ExplorationMarker(index as u8)));
-                        break;
+                let mut hits = Vec::with_capacity(exploration.markers.len());
+                for marker in &exploration.markers {
+                    hits.push(search.best(&marker.feature, area, config.matching.threshold)?);
+                }
+                if let Some((index, best)) = hits
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, hit)| hit.map(|hit| (index, hit)))
+                {
+                    // Another marker scoring about as well on the same place means the target's
+                    // kind is not unique in this frame: pause instead of guessing.
+                    let ambiguous = hits.iter().enumerate().any(|(other, hit)| {
+                        other != index
+                            && hit.is_some_and(|hit| {
+                                hit.region.overlaps(best.region)
+                                    && best.score - hit.score < config.matching.minimum_margin
+                            })
+                    });
+                    if ambiguous {
+                        return Ok(self
+                            .pause_activity("章节内地图上的目标标志不唯一，无法判断目标类型")
+                            .await);
                     }
+                    chosen = Some((best.region, SafeAction::ExplorationMarker(index as u8)));
                 }
             }
             if chosen.is_none()
@@ -5204,6 +5221,37 @@ mod tests {
         assert!(inside(tap_point(&taps[6]), 9, 6));
         assert!(inside(tap_point(&taps[9]), 12, 12));
         assert!(inside(tap_point(&taps[11]), 5, 8));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_without_input_when_two_markers_claim_one_target() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        let exploration = config.exploration.as_mut().unwrap();
+        let mut boss = exploration.markers[0].clone();
+        boss.name = "首领".into();
+        exploration.markers.push(boss);
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((6, 6)), false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-ambiguous.json", config, 1, &script).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("不唯一"));
+        assert_eq!(taps.len(), 3);
     }
 
     #[tokio::test]

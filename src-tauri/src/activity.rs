@@ -67,6 +67,13 @@ impl Rect {
         }
         Ok(())
     }
+
+    pub fn overlaps(self, other: Rect) -> bool {
+        self.left < other.left + other.width
+            && other.left < self.left + self.width
+            && self.top < other.top + other.height
+            && other.top < self.top + self.height
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
