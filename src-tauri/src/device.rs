@@ -49,7 +49,7 @@ const STABLE_WAIT_LIMIT: Duration = Duration::from_secs(10);
 /// How long frames that match no single page may follow a sent tap before the task pauses.
 /// Taps start in-game transitions (battle entry, result animations) whose frames belong to
 /// no calibrated page; no input is sent while waiting.
-const TRANSITION_GRACE: Duration = Duration::from_secs(10);
+const TRANSITION_GRACE: Duration = Duration::from_secs(30);
 
 #[async_trait]
 trait ActivityRuntime: Send + Sync {
