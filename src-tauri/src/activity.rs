@@ -123,6 +123,9 @@ pub struct StateProfile {
     pub click_delay: Option<TimingRange>,
     #[serde(default)]
     pub press_duration: Option<TimingRange>,
+    /// Act only after the recognized page's regions match across two consecutive frames.
+    #[serde(default)]
+    pub require_stable: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -844,6 +847,7 @@ impl ActivityConfig {
             action: (state != PageState::Battling).then_some(feature.region),
             click_delay: None,
             press_duration: None,
+            require_stable: false,
         })
         .collect();
         Self {
@@ -1284,6 +1288,33 @@ impl MarkerSearch {
         }
         Ok(best)
     }
+}
+
+/// Minimum per-region similarity between two consecutive frames for the screen to count as stable.
+pub const STABLE_FRAME_THRESHOLD: f32 = 0.98;
+
+/// Re-samples the regions of `features` from `png`; only the irreversible signatures are kept.
+pub fn sample_regions(
+    png: &[u8],
+    features: &[VisualFeature],
+) -> Result<Vec<VisualFeature>, AppError> {
+    features
+        .iter()
+        .map(|feature| extract_feature(png, feature.region))
+        .collect()
+}
+
+/// Two samples of the same regions are stable when every region stays at or above `threshold`.
+pub fn regions_stable(
+    previous: &[VisualFeature],
+    current: &[VisualFeature],
+    threshold: f32,
+) -> bool {
+    !current.is_empty()
+        && previous.len() == current.len()
+        && previous.iter().zip(current).all(|(before, after)| {
+            before.region == after.region && feature_score(after, before) >= threshold
+        })
 }
 
 pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResult, AppError> {
@@ -2126,6 +2157,7 @@ mod tests {
             action: (state != PageState::Battling).then_some(config.states[0].features[0].region),
             click_delay: None,
             press_duration: None,
+            require_stable: false,
         })
         .collect();
         config.realm_raid = Some(RealmRaidConfig {
@@ -2232,6 +2264,7 @@ mod tests {
                 .then_some(feature.region),
             click_delay: None,
             press_duration: None,
+            require_stable: false,
         })
         .collect();
         config.exploration = Some(ExplorationConfig {
@@ -2471,6 +2504,7 @@ mod tests {
             action: Some(feature.region),
             click_delay: None,
             press_duration: None,
+            require_stable: false,
         });
         assert!(config.validate().is_ok(), "the defeat page is optional");
         config.states.push(config.states.last().unwrap().clone());
@@ -3102,5 +3136,47 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn consecutive_frames_are_stable_only_within_the_threshold() {
+        let region = Rect {
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+        };
+        let calibrated =
+            vec![extract_feature(&solid_png(16, 16, [100, 100, 100]), region).unwrap()];
+        let sample = |color| sample_regions(&solid_png(16, 16, color), &calibrated).unwrap();
+        let previous = sample([100, 100, 100]);
+
+        assert!(regions_stable(
+            &previous,
+            &sample([100, 100, 100]),
+            STABLE_FRAME_THRESHOLD
+        ));
+        // Shifting every channel by 5 keeps the score at 1 - 5/255 ≈ 0.980, just above the threshold.
+        assert!(regions_stable(
+            &previous,
+            &sample([105, 105, 105]),
+            STABLE_FRAME_THRESHOLD
+        ));
+        // Shifting every channel by 6 drops it to ≈ 0.976, so the frame is still changing.
+        assert!(!regions_stable(
+            &previous,
+            &sample([106, 106, 106]),
+            STABLE_FRAME_THRESHOLD
+        ));
+        assert!(!regions_stable(
+            &previous,
+            &sample([200, 30, 30]),
+            STABLE_FRAME_THRESHOLD
+        ));
+        assert!(!regions_stable(&[], &[], STABLE_FRAME_THRESHOLD));
+
+        let mut moved = sample([100, 100, 100]);
+        moved[0].region.left = 1;
+        assert!(!regions_stable(&previous, &moved, STABLE_FRAME_THRESHOLD));
     }
 }

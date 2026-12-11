@@ -21,10 +21,11 @@ use tokio::{
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, MAX_NAVIGATION_SECONDS,
     MAX_NAVIGATION_STEPS, MarkerSearch, NavigationProgress, PageRef, RecognitionResult,
-    Rect as ActivityRect, SafeAction, TaskStatus, TicketGaugeEvaluation, TicketVerdict,
-    VisualFeature, confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge,
-    extract_feature, features_match, navigation_targets, next_navigation_step, recognize,
-    recognize_popup, transition_allowed,
+    Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent, TaskStatus,
+    TicketGaugeEvaluation, TicketVerdict, VisualFeature, confirm_ticket_gauge,
+    ensure_frame_matches, evaluate_ticket_gauge, extract_feature, features_match,
+    navigation_targets, next_navigation_step, recognize, recognize_popup, regions_stable,
+    sample_regions, transition_allowed,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -44,6 +45,7 @@ const BUNDLED_ADB_SERVER_PORT: u16 = 5038;
 const BUNDLED_ADB_DISTRIBUTION_JSON: &str = include_str!("../adb-distribution.json");
 const MAX_ADB_SERVER_STATUS_BYTES: usize = 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const STABLE_WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 #[async_trait]
 trait ActivityRuntime: Send + Sync {
@@ -395,6 +397,7 @@ struct RuntimeState {
     activity_session: ActivitySession,
     activity_deadline: Option<tokio::time::Instant>,
     navigation_deadline: Option<tokio::time::Instant>,
+    stable_wait: Option<StableWait>,
     handled_popups: u8,
     /// Consecutive failed or invalid captures in the activity session. Unlike the
     /// shared `retry_count`, any valid capture resets it, so isolated black frames
@@ -446,6 +449,14 @@ impl TicketGaugeReading {
     }
 }
 
+/// Previous frame's region signatures while waiting for a page to stop changing; never pixels.
+#[derive(Debug)]
+struct StableWait {
+    page: crate::activity::PageState,
+    sample: Vec<VisualFeature>,
+    deadline: tokio::time::Instant,
+}
+
 impl RuntimeState {
     fn invalidate_device_context(&mut self, reason: &str) {
         self.click_generation = self.click_generation.wrapping_add(1);
@@ -459,6 +470,7 @@ impl RuntimeState {
             self.pause_activity_session(reason);
             self.activity_deadline = None;
         }
+        self.stable_wait = None;
     }
 
     fn record_retry(&mut self, code: &'static str) {
@@ -1415,6 +1427,7 @@ impl DeviceManager {
         state.config.click_settings.press_maximum_ms = config.press_duration.maximum_ms;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         state.navigation_deadline = None;
+        state.stable_wait = None;
         state.handled_popups = 0;
         state.capture_failures = 0;
         Ok(state.activity_session.clone())
@@ -1425,6 +1438,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         state.pause_activity_session(reason);
         state.activity_deadline = None;
+        state.stable_wait = None;
         state.activity_session.clone()
     }
 
@@ -1434,6 +1448,7 @@ impl DeviceManager {
         state.activity_session = ActivitySession::idle();
         state.activity_deadline = None;
         state.navigation_deadline = None;
+        state.stable_wait = None;
         state.handled_popups = 0;
         state.activity_session.clone()
     }
@@ -1529,6 +1544,7 @@ impl DeviceManager {
         state.capture_failures = 0;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         state.navigation_deadline = None;
+        state.stable_wait = None;
         Ok(state.activity_session.clone())
     }
 
@@ -1582,6 +1598,8 @@ impl DeviceManager {
         if step_expired {
             return Ok(self.pause_activity("等待页面状态转换超时").await);
         }
+        // Only the immediately preceding poll's sample may be compared; any other path drops it.
+        let mut previous_wait = self.state.write().await.stable_wait.take();
         let config = {
             let state = self.state.read().await;
             state
@@ -1719,7 +1737,10 @@ impl DeviceManager {
                 )
                 .await);
         };
-        let page = match self.navigate_activity(&config, &bytes, recognized).await? {
+        let page = match self
+            .navigate_activity(&config, &bytes, recognized, &mut previous_wait)
+            .await?
+        {
             NavigationOutcome::Proceed(page) => page,
             NavigationOutcome::Done(session) => return Ok(*session),
         };
@@ -1976,6 +1997,13 @@ impl DeviceManager {
             let Some(rect) = action else {
                 return Ok(self.pause_activity("当前页面缺少安全动作区域").await);
             };
+            if let Some(profile) = profile.filter(|profile| profile.require_stable)
+                && let Some(session) = self
+                    .wait_for_stable_frame(previous_wait.take(), &bytes, page, &profile.features)
+                    .await?
+            {
+                return Ok(session);
+            }
             let click = ClickRecord::Safe(action_key.clone());
             let repeated = self
                 .state
@@ -2060,11 +2088,54 @@ impl DeviceManager {
     /// Keeps the session on the pages it needs. A recognized page the flow accepts proceeds;
     /// any other calibrated page takes one jump of a shortest path back, and the next frame
     /// must be uniquely recognized as that jump's destination.
+    /// Returns the session to report when the page must not act on this frame yet: either it
+    /// is still changing (the sample is kept for the next poll) or the wait limit has passed.
+    async fn wait_for_stable_frame(
+        &self,
+        previous: Option<StableWait>,
+        bytes: &[u8],
+        page: crate::activity::PageState,
+        features: &[VisualFeature],
+    ) -> Result<Option<ActivitySession>, AppError> {
+        let sample = sample_regions(bytes, features)?;
+        let now = self.activity_runtime.now();
+        let previous = previous.filter(|wait| wait.page == page);
+        let deadline = previous
+            .as_ref()
+            .map_or(now + STABLE_WAIT_LIMIT, |wait| wait.deadline);
+        // The limit holds even when the late frame finally matches: no input after it expires.
+        if now >= deadline {
+            return Ok(Some(self.pause_activity("等待画面稳定超时").await));
+        }
+        let stable = previous
+            .as_ref()
+            .is_some_and(|wait| regions_stable(&wait.sample, &sample, STABLE_FRAME_THRESHOLD));
+        let mut state = self.state.write().await;
+        if stable {
+            state.activity_session.last_event = Some(TaskEvent {
+                kind: "stableFrame".into(),
+                detail: format!("{:?}", page),
+            });
+            return Ok(None);
+        }
+        state.stable_wait = Some(StableWait {
+            page,
+            sample,
+            deadline,
+        });
+        state.activity_session.last_event = Some(TaskEvent {
+            kind: "waitingForStableFrame".into(),
+            detail: format!("{:?}", page),
+        });
+        Ok(Some(state.activity_session.clone()))
+    }
+
     async fn navigate_activity(
         &self,
         config: &ActivityConfig,
         bytes: &[u8],
         recognized: PageRef,
+        previous_wait: &mut Option<StableWait>,
     ) -> Result<NavigationOutcome, AppError> {
         let config_id = config.id.clone();
         let edge = {
@@ -2151,6 +2222,18 @@ impl DeviceManager {
             return Ok(NavigationOutcome::Done(Box::new(
                 self.pause_activity(reason).await,
             )));
+        }
+        // A page that requires stability also waits before its navigation jumps.
+        if let PageRef::State(page) = edge.from
+            && let Some(profile) = config
+                .states
+                .iter()
+                .find(|profile| profile.state == page && profile.require_stable)
+            && let Some(session) = self
+                .wait_for_stable_frame(previous_wait.take(), bytes, page, &profile.features)
+                .await?
+        {
+            return Ok(NavigationOutcome::Done(Box::new(session)));
         }
         let click = ClickRecord::Safe(SafeAction::Navigation(edge.to.clone()));
         let repeated = self
@@ -3470,6 +3553,7 @@ mod tests {
                     }),
                 click_delay: None,
                 press_duration: None,
+                require_stable: false,
             })
             .collect();
         config.realm_raid = Some(RealmRaidConfig {
@@ -3600,6 +3684,7 @@ mod tests {
                 ),
                 click_delay: None,
                 press_duration: None,
+                require_stable: false,
             })
             .collect();
         let features = |state: PageState| {
@@ -6201,6 +6286,220 @@ mod tests {
         assert_eq!(runner.calls().await.len(), 2);
     }
 
+    struct StableWaitFixture {
+        directory: tempfile::TempDir,
+        runner: Arc<FakeRunner>,
+        runtime: Arc<FakeActivityRuntime>,
+        manager: DeviceManager,
+        pages: Vec<(PageState, Vec<u8>)>,
+    }
+
+    fn stable_wait_manager(tail: Vec<CommandOutput>) -> StableWaitFixture {
+        let directory = tempfile::tempdir().unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        outputs.extend(tail);
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let runtime = Arc::new(FakeActivityRuntime::new(17));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner.clone(),
+            runtime.clone(),
+        );
+        StableWaitFixture {
+            directory,
+            runner,
+            runtime,
+            manager,
+            pages,
+        }
+    }
+
+    async fn start_stable_wait_session(
+        directory: &tempfile::TempDir,
+        manager: &DeviceManager,
+        pages: &[(PageState, Vec<u8>)],
+        popup: Option<&[u8]>,
+    ) {
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        manager.set_adb_path(adb_path).await.unwrap();
+        let mut config = activity_config(pages);
+        config.states[0].require_stable = true;
+        if let Some(popup) = popup {
+            let region = Rect {
+                left: 0,
+                top: 0,
+                width: 16,
+                height: 16,
+            };
+            config.known_popups.push(KnownPopup {
+                name: "popup".into(),
+                features: vec![extract_feature(popup, region).unwrap()],
+                close_action: Rect {
+                    left: 1,
+                    top: 1,
+                    width: 4,
+                    height: 4,
+                },
+                click_delay: None,
+                press_duration: None,
+                page: None,
+            });
+        }
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_page_requiring_stability_acts_only_after_two_matching_frames() {
+        let StableWaitFixture {
+            directory,
+            runner,
+            manager,
+            pages,
+            ..
+        } = stable_wait_manager(vec![
+            success_bytes(&solid_png([240, 10, 10])),
+            success_bytes(&solid_png([200, 10, 10])),
+            success_bytes(&solid_png([200, 10, 10])),
+            success(""),
+        ]);
+        start_stable_wait_session(&directory, &manager, &pages, None).await;
+
+        let first = manager.advance_activity().await.unwrap();
+        assert_eq!(first.current_state, Some(PageState::ActivityEntry));
+        assert_eq!(
+            first.last_event.as_ref().map(|event| event.kind.as_str()),
+            Some("waitingForStableFrame")
+        );
+        assert_eq!(swipe_count(&runner).await, 0);
+
+        // Still recognized as the same page, but the region keeps changing.
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 0);
+
+        let settled = manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 1);
+        assert_eq!(
+            settled.last_safe_action,
+            Some(SafeAction::Page(PageState::ActivityEntry))
+        );
+        assert_eq!(
+            settled.last_event.map(|event| event.kind),
+            Some("stableFrame".to_owned())
+        );
+        assert!(manager.state.read().await.stable_wait.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_wait_never_compares_non_consecutive_frames() {
+        let popup = solid_png([120, 120, 120]);
+        let StableWaitFixture {
+            directory,
+            runner,
+            manager,
+            pages,
+            ..
+        } = stable_wait_manager(vec![
+            success_bytes(&solid_png([240, 10, 10])),
+            success_bytes(&popup),
+            success(""),
+            success_bytes(&solid_png([240, 10, 10])),
+            success_bytes(&solid_png([240, 10, 10])),
+            success(""),
+        ]);
+        start_stable_wait_session(&directory, &manager, &pages, Some(&popup)).await;
+
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 1, "only the popup was closed");
+
+        // The frame before the popup must not count as the previous frame.
+        let after_popup = manager.advance_activity().await.unwrap();
+        assert_eq!(
+            after_popup.last_event.map(|event| event.kind),
+            Some("waitingForStableFrame".to_owned())
+        );
+        assert_eq!(swipe_count(&runner).await, 1);
+
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_matches_only_after_the_wait_limit_still_pauses() {
+        let StableWaitFixture {
+            directory,
+            runner,
+            runtime,
+            manager,
+            pages,
+        } = stable_wait_manager(vec![
+            success_bytes(&solid_png([240, 10, 10])),
+            success_bytes(&solid_png([200, 10, 10])),
+            success_bytes(&solid_png([240, 10, 10])),
+            success_bytes(&solid_png([240, 10, 10])),
+        ]);
+        start_stable_wait_session(&directory, &manager, &pages, None).await;
+
+        for _ in 0..3 {
+            manager.advance_activity().await.unwrap();
+            runtime.advance(Duration::from_secs(4));
+        }
+        // This frame matches the previous one, but it arrives 12 s into a 10 s wait.
+        let paused = manager.advance_activity().await.unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(
+            paused.pause_reason.map(|reason| reason.message),
+            Some("等待画面稳定超时".to_owned())
+        );
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_stable_frame_times_out_into_a_pause_without_input() {
+        let StableWaitFixture {
+            directory,
+            runner,
+            runtime,
+            manager,
+            pages,
+        } = stable_wait_manager(vec![
+            success_bytes(&solid_png([240, 10, 10])),
+            success_bytes(&solid_png([200, 10, 10])),
+            success_bytes(&solid_png([240, 10, 10])),
+            success_bytes(&solid_png([200, 10, 10])),
+        ]);
+        start_stable_wait_session(&directory, &manager, &pages, None).await;
+
+        for _ in 0..3 {
+            assert_ne!(
+                manager.advance_activity().await.unwrap().status,
+                TaskStatus::Paused
+            );
+            runtime.advance(Duration::from_secs(4));
+        }
+        let paused = manager.advance_activity().await.unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(
+            paused.pause_reason.map(|reason| reason.message),
+            Some("等待画面稳定超时".to_owned())
+        );
+        assert_eq!(swipe_count(&runner).await, 0);
+        assert!(manager.state.read().await.stable_wait.is_none());
+    }
+
     #[tokio::test]
     async fn changing_the_active_activity_config_pauses_the_session() {
         let directory = tempfile::tempdir().unwrap();
@@ -7409,6 +7708,52 @@ mod tests {
         assert_eq!(session.status, TaskStatus::Starting);
         assert_eq!(session.completed_runs, 0);
         assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn a_page_requiring_stability_also_waits_before_its_navigation_jump() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = activity_config(&generic_pages());
+        config
+            .states
+            .iter_mut()
+            .find(|profile| profile.state == PageState::ActivityEntry)
+            .unwrap()
+            .require_stable = true;
+        let entry_png = page_png(PageState::ActivityEntry);
+        let outputs = vec![
+            frame(entry_png.clone()),
+            frame(entry_png.clone()),
+            tap(),
+            frame(page_png(PageState::StageEntry)),
+            tap(),
+            frame(page_png(PageState::Challenge)),
+            tap(),
+            // Kicked back to the entry page: the jump waits for a second matching frame too.
+            frame(entry_png.clone()),
+            frame(entry_png),
+            tap(),
+        ];
+        let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(swipe_count(&runner).await, 3);
+
+        let waiting = manager.advance_activity().await.unwrap();
+        assert_eq!(waiting.navigation, None);
+        assert_eq!(
+            waiting.last_event.map(|event| event.kind),
+            Some("waitingForStableFrame".to_owned())
+        );
+        assert_eq!(swipe_count(&runner).await, 3);
+
+        let jumped = manager.advance_activity().await.unwrap();
+        assert_eq!(
+            jumped.navigation.map(|progress| progress.from),
+            Some(entry())
+        );
+        assert_eq!(swipe_count(&runner).await, 4);
     }
 
     #[tokio::test]

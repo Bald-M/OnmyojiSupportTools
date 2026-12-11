@@ -48,7 +48,7 @@ export type PageRef = { kind: 'state'; value: PageState } | { kind: 'custom'; va
 export type TimingOverride = { minimumMs: number; maximumMs: number } | null
 export interface NavigationPage { id: string; name: string; features: VisualFeature[] }
 export interface NavigationEdge { from: PageRef; to: PageRef; action: ActivityRect; clickDelay: TimingOverride; pressDuration: TimingOverride }
-export interface StateProfile { state: PageState; features: VisualFeature[]; action: ActivityRect | null; clickDelay: { minimumMs: number; maximumMs: number } | null; pressDuration: { minimumMs: number; maximumMs: number } | null }
+export interface StateProfile { state: PageState; features: VisualFeature[]; action: ActivityRect | null; clickDelay: { minimumMs: number; maximumMs: number } | null; pressDuration: { minimumMs: number; maximumMs: number } | null; requireStable: boolean }
 export interface ActivityConfig {
   version: number
   id: string
