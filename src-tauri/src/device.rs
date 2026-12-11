@@ -21,10 +21,11 @@ use tokio::{
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, MAX_NAVIGATION_SECONDS,
     MAX_NAVIGATION_STEPS, MarkerSearch, NavigationProgress, PageRef, RecognitionResult,
-    Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent, TaskStatus, VisualFeature,
-    ensure_frame_matches, extract_feature, features_match, navigation_targets,
-    next_navigation_step, recognize, recognize_popup, regions_stable, sample_regions,
-    transition_allowed,
+    Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent, TaskStatus,
+    TicketGaugeEvaluation, TicketVerdict, VisualFeature, confirm_ticket_gauge,
+    ensure_frame_matches, evaluate_ticket_gauge, extract_feature, features_match,
+    navigation_targets, next_navigation_step, recognize, recognize_popup, regions_stable,
+    sample_regions, transition_allowed,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -404,6 +405,48 @@ struct RuntimeState {
     capture_failures: u8,
     device_discovery_warnings: Vec<String>,
     activity_timeline: ActivityTimeline,
+    /// Increments on every stored screenshot frame so two reads can tell frames apart.
+    frame_generation: u64,
+    /// Runtime clock when the current frame was captured; confirmation windows use it.
+    frame_instant: Option<tokio::time::Instant>,
+    /// Increments on every activity configuration save or delete.
+    config_revision: u64,
+    ticket_gauge: Option<TicketGaugeObservation>,
+}
+
+/// How long a ticket gauge reading counts as current evidence after its frame was captured.
+const TICKET_EVIDENCE_TTL_MS: u64 = 10_000;
+/// Longest gap between the captures of two consecutive frames that may confirm each other.
+const TICKET_CONFIRMATION_WINDOW: Duration = Duration::from_secs(5);
+
+struct TicketGaugeObservation {
+    config_id: String,
+    config_revision: u64,
+    frame_generation: u64,
+    observed_at: tokio::time::Instant,
+    raw: TicketGaugeEvaluation,
+    reading: TicketGaugeReading,
+}
+
+/// Read-only ticket gate result for one screenshot frame of the active device.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketGaugeReading {
+    #[serde(flatten)]
+    pub evaluation: TicketGaugeEvaluation,
+    pub device_serial: String,
+    pub frame_captured_at: u64,
+    /// After this time the reading is stale evidence and must not drive a switch.
+    pub expires_at: u64,
+    /// Full and not yet expired when this reading was returned.
+    pub switch_allowed: bool,
+}
+
+impl TicketGaugeReading {
+    /// The only condition under which a task may act on this reading.
+    pub fn allows_switch(&self, now_millis: u64) -> bool {
+        self.evaluation.verdict == TicketVerdict::Full && now_millis <= self.expires_at
+    }
 }
 
 /// Previous frame's region signatures while waiting for a page to stop changing; never pixels.
@@ -419,6 +462,7 @@ impl RuntimeState {
         self.click_generation = self.click_generation.wrapping_add(1);
         self.last_frame = None;
         self.last_frame_bytes = None;
+        self.ticket_gauge = None;
         if !matches!(
             self.activity_session.status,
             TaskStatus::Idle | TaskStatus::Completed | TaskStatus::Failed
@@ -1039,6 +1083,8 @@ impl DeviceManager {
             captured_at: epoch_millis(),
         });
         state.last_frame_bytes = Some(output.stdout.clone());
+        state.frame_generation = state.frame_generation.wrapping_add(1);
+        state.frame_instant = Some(self.activity_runtime.now());
         Ok(output.stdout)
     }
 
@@ -1179,6 +1225,8 @@ impl DeviceManager {
             .activity_configs
             .retain(|item| item.id != config.id);
         state.config.activity_configs.push(config);
+        state.ticket_gauge = None;
+        state.config_revision = state.config_revision.wrapping_add(1);
         if changed_active {
             state.pause_activity_session("正在使用的活动配置已修改");
             state.click_generation = state.click_generation.wrapping_add(1);
@@ -1196,6 +1244,8 @@ impl DeviceManager {
             state.click_generation = state.click_generation.wrapping_add(1);
         }
         state.config.activity_configs.retain(|item| item.id != id);
+        state.ticket_gauge = None;
+        state.config_revision = state.config_revision.wrapping_add(1);
         self.save_config(&state.config)?;
         Ok(state.config.activity_configs.clone())
     }
@@ -1237,6 +1287,109 @@ impl DeviceManager {
             AppError::new("FRAME_REQUIRED", "识别前需要当前设备截图", "请刷新截图")
         })?;
         recognize(bytes, &config)
+    }
+
+    /// Judges the current frame's ticket counter. A definite verdict needs this frame and the
+    /// previously read frame, captured within the confirmation window, to agree.
+    pub async fn read_ticket_gauge(&self, config_id: &str) -> Result<TicketGaugeReading, AppError> {
+        let (config, bytes, frame, generation, revision, frame_instant, cached) = {
+            let state = self.state.read().await;
+            let config = state
+                .config
+                .activity_configs
+                .iter()
+                .find(|item| item.id == config_id)
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::new(
+                        "ACTIVITY_CONFIG_NOT_FOUND",
+                        "活动配置不存在",
+                        "请选择或新建配置",
+                    )
+                })?;
+            let (Some(bytes), Some(frame)) = (&state.last_frame_bytes, &state.last_frame) else {
+                return Err(AppError::new(
+                    "FRAME_REQUIRED",
+                    "读取挑战券前需要当前设备截图",
+                    "请刷新截图",
+                ));
+            };
+            if state.active_device_serial.as_deref() != Some(frame.device_serial.as_str()) {
+                return Err(AppError::new(
+                    "FRAME_REQUIRED",
+                    "当前截图不属于活动设备",
+                    "请刷新截图后再读取挑战券",
+                ));
+            }
+            let generation = state.frame_generation;
+            let revision = state.config_revision;
+            let frame_instant = state
+                .frame_instant
+                .unwrap_or_else(|| self.activity_runtime.now());
+            let cached = state
+                .ticket_gauge
+                .as_ref()
+                .filter(|observation| {
+                    observation.config_id == config_id
+                        && observation.config_revision == revision
+                        && observation.frame_generation == generation
+                })
+                .map(|observation| observation.reading.clone());
+            (
+                config,
+                bytes.clone(),
+                frame.clone(),
+                generation,
+                revision,
+                frame_instant,
+                cached,
+            )
+        };
+        if let Some(mut reading) = cached {
+            reading.switch_allowed = reading.allows_switch(epoch_millis());
+            return Ok(reading);
+        }
+        // Decoding runs without holding the state lock; the result is dropped if the frame or
+        // configuration changed meanwhile.
+        let raw = evaluate_ticket_gauge(&bytes, &config)?;
+        let mut state = self.state.write().await;
+        if state.frame_generation != generation || state.config_revision != revision {
+            return Err(AppError::new(
+                "FRAME_CHANGED",
+                "读取挑战券期间截图或配置已变化",
+                "请重新读取挑战券",
+            ));
+        }
+        // Only the directly preceding capture, taken under the same configuration and recently
+        // enough, may confirm this frame.
+        let previous = state
+            .ticket_gauge
+            .as_ref()
+            .filter(|observation| {
+                observation.config_id == config_id
+                    && observation.config_revision == revision
+                    && observation.frame_generation.wrapping_add(1) == generation
+                    && frame_instant.duration_since(observation.observed_at)
+                        <= TICKET_CONFIRMATION_WINDOW
+            })
+            .map(|observation| &observation.raw);
+        let mut reading = TicketGaugeReading {
+            evaluation: confirm_ticket_gauge(previous, raw.clone()),
+            device_serial: frame.device_serial.clone(),
+            frame_captured_at: frame.captured_at,
+            expires_at: frame.captured_at.saturating_add(TICKET_EVIDENCE_TTL_MS),
+            switch_allowed: false,
+        };
+        reading.switch_allowed = reading.allows_switch(epoch_millis());
+        state.ticket_gauge = Some(TicketGaugeObservation {
+            config_id: config_id.to_owned(),
+            config_revision: revision,
+            frame_generation: generation,
+            observed_at: frame_instant,
+            raw,
+            reading: reading.clone(),
+        });
+        Ok(reading)
     }
 
     pub async fn start_activity(
@@ -2175,6 +2328,7 @@ impl DeviceManager {
                 let mut state = self.state.write().await;
                 state.last_frame = None;
                 state.last_frame_bytes = None;
+                state.ticket_gauge = None;
             }
 
             let state = self.state.clone();
@@ -2198,6 +2352,7 @@ impl DeviceManager {
                     };
                     guard.last_frame = Some(summary.clone());
                     guard.last_frame_bytes = None;
+                    guard.ticket_gauge = None;
                     drop(guard);
                     frame(summary);
                 })
@@ -2233,6 +2388,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         state.last_frame = None;
         state.last_frame_bytes = None;
+        state.ticket_gauge = None;
         drop(state);
         Ok(self.snapshot().await)
     }
@@ -3062,7 +3218,8 @@ mod tests {
         ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, NavigationEdge, NavigationPage,
         Orientation, PageRef, PageState, RealmRaidConfig, RealmRaidOpponent,
         RealmRaidPauseCondition, Rect, SafeAction, StateProfile, TargetMarker, TaskStatus,
-        TimingRange, extract_feature,
+        TicketGaugeConfig, TicketGaugeSource, TicketUnknownReason, TicketVerdict, TimingRange,
+        extract_feature,
     };
     use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
     use crate::timeline::TimelineStep;
@@ -4245,6 +4402,217 @@ mod tests {
 
         assert_eq!(state.devices.len(), 2);
         assert_eq!(state.active_device_serial.as_deref(), Some("second"));
+    }
+
+    /// 16×16 frame: page marker top-left, ticket icon top-right, counter digits along the bottom.
+    fn ticket_frame(icon: [u8; 3], digits: [u8; 3]) -> Vec<u8> {
+        let image = ImageBuffer::from_fn(16, 16, |x, y| {
+            Rgb(if y >= 8 {
+                digits
+            } else if x < 8 {
+                [30, 120, 30]
+            } else {
+                icon
+            })
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    const TICKET_ICON: [u8; 3] = [220, 160, 40];
+    const TICKETS_AT_CAP: [u8; 3] = [200, 200, 200];
+    const TICKETS_ONE_BELOW: [u8; 3] = [100, 100, 100];
+
+    fn ticket_gauge_config() -> ActivityConfig {
+        let rect = |left, top, width, height| Rect {
+            left,
+            top,
+            width,
+            height,
+        };
+        let at_cap = ticket_frame(TICKET_ICON, TICKETS_AT_CAP);
+        let one_below = ticket_frame(TICKET_ICON, TICKETS_ONE_BELOW);
+        let mut config = activity_config(&[
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ]);
+        config.ticket_gauge = Some(TicketGaugeConfig {
+            sources: vec![TicketGaugeSource {
+                name: "探索地图".into(),
+                page_features: vec![extract_feature(&at_cap, rect(0, 0, 8, 8)).unwrap()],
+                anchor_features: vec![extract_feature(&at_cap, rect(8, 0, 8, 8)).unwrap()],
+                full: Some(extract_feature(&at_cap, rect(0, 8, 16, 8)).unwrap()),
+                one_below_full: Some(extract_feature(&one_below, rect(0, 8, 16, 8)).unwrap()),
+                other_counts: vec![],
+            }],
+        });
+        config
+    }
+
+    #[tokio::test]
+    async fn ticket_gauge_confirms_full_only_on_two_recent_agreeing_frames() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let full = ticket_frame(TICKET_ICON, TICKETS_AT_CAP);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&ticket_frame(TICKET_ICON, TICKETS_ONE_BELOW)),
+            success_bytes(&ticket_frame(TICKET_ICON, TICKETS_ONE_BELOW)),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&ticket_frame([10, 10, 60], TICKETS_AT_CAP)),
+            success("List of devices attached\n"),
+        ]));
+        let runtime = Arc::new(FakeActivityRuntime::new(1));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner.clone(),
+            runtime.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(ticket_gauge_config())
+            .await
+            .unwrap();
+        let read = || manager.read_ticket_gauge("config");
+        let verdict = |reading: &super::TicketGaugeReading| {
+            (reading.evaluation.verdict, reading.evaluation.reason)
+        };
+
+        manager.capture_screen().await.unwrap();
+        let first = read().await.unwrap();
+        assert_eq!(
+            verdict(&first),
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::AwaitingConfirmation)
+            )
+        );
+        assert_eq!(first.device_serial, "emulator-5554");
+        assert_eq!(first.expires_at, first.frame_captured_at + 10_000);
+        // Reading the same frame again is not a second, confirming frame.
+        assert_eq!(verdict(&read().await.unwrap()), verdict(&first));
+
+        manager.capture_screen().await.unwrap();
+        let one_below = read().await.unwrap();
+        assert_eq!(verdict(&one_below), (TicketVerdict::NotFull, None));
+        assert!(one_below.evaluation.matches_one_below_full);
+
+        // The counter changed between frames: one below, then at the cap.
+        manager.capture_screen().await.unwrap();
+        assert_eq!(
+            verdict(&read().await.unwrap()),
+            (TicketVerdict::Unknown, Some(TicketUnknownReason::Unstable))
+        );
+        manager.capture_screen().await.unwrap();
+        let full = read().await.unwrap();
+        assert_eq!(verdict(&full), (TicketVerdict::Full, None));
+        assert!(full.switch_allowed);
+        assert!(!full.allows_switch(full.expires_at + 1));
+        assert!(!first.switch_allowed);
+
+        // A previous frame older than the confirmation window does not confirm.
+        runtime.advance(Duration::from_secs(6));
+        manager.capture_screen().await.unwrap();
+        assert_eq!(
+            verdict(&read().await.unwrap()),
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::AwaitingConfirmation)
+            )
+        );
+
+        manager.capture_screen().await.unwrap();
+        assert_eq!(
+            verdict(&read().await.unwrap()),
+            (TicketVerdict::Unknown, Some(TicketUnknownReason::Occluded))
+        );
+
+        manager.refresh_devices().await.unwrap();
+        assert_eq!(read().await.unwrap_err().code, "FRAME_REQUIRED");
+        assert!(
+            !runner
+                .calls()
+                .await
+                .iter()
+                .any(|args| args.iter().any(|arg| arg == "input")),
+            "reading the ticket gauge never sends input"
+        );
+    }
+
+    #[tokio::test]
+    async fn ticket_gauge_confirms_only_consecutive_captures_under_the_same_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let full = ticket_frame(TICKET_ICON, TICKETS_AT_CAP);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+            success_bytes(&full),
+        ]));
+        let runtime = Arc::new(FakeActivityRuntime::new(1));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner,
+            runtime.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(ticket_gauge_config())
+            .await
+            .unwrap();
+        let reason = || async {
+            manager
+                .read_ticket_gauge("config")
+                .await
+                .unwrap()
+                .evaluation
+                .reason
+        };
+        let awaiting = Some(TicketUnknownReason::AwaitingConfirmation);
+
+        // A capture nobody read sits between the two reads: they are not consecutive frames.
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
+        manager.capture_screen().await.unwrap();
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
+
+        // The window counts from capture, not from the read: a late read of the first frame does
+        // not let a frame captured six seconds later confirm it.
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, None);
+        manager.capture_screen().await.unwrap();
+        runtime.advance(Duration::from_secs(4));
+        assert_eq!(reason().await, None);
+        runtime.advance(Duration::from_secs(2));
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
+
+        // Saving the configuration discards evidence gathered under the old one.
+        manager
+            .save_activity_config(ticket_gauge_config())
+            .await
+            .unwrap();
+        manager.capture_screen().await.unwrap();
+        assert_eq!(reason().await, awaiting);
     }
 
     #[tokio::test]

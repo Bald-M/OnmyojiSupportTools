@@ -291,7 +291,113 @@ pub struct ActivityConfig {
     #[serde(default)]
     pub exploration: Option<ExplorationConfig>,
     #[serde(default)]
+    pub ticket_gauge: Option<TicketGaugeConfig>,
+    #[serde(default)]
     pub navigation: NavigationConfig,
+}
+
+/// Most pages a ticket gauge may be calibrated on; the counter sits elsewhere on each page.
+const TICKET_GAUGE_MAX_SOURCES: usize = 4;
+/// Smallest normalized distance between the full and one-below-full readings that still leaves
+/// room for screen noise between the two acceptance bands.
+const TICKET_GAUGE_MIN_REFERENCE_GAP: f32 = 0.02;
+/// A full reading must also sit this close to the calibrated cap in absolute terms. The cap text
+/// renders identically between frames, so a larger distance means a different count (for example
+/// 20/30 sharing the trailing digit) even when the 29/30 reference is far away.
+const TICKET_GAUGE_FULL_TOLERANCE: f32 = 0.015;
+
+/// Read-only ticket counter gate, calibrated per page because the counter moves between pages.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketGaugeConfig {
+    pub sources: Vec<TicketGaugeSource>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketGaugeSource {
+    pub name: String,
+    /// Identifies the page this counter belongs to.
+    pub page_features: Vec<VisualFeature>,
+    /// Static parts of the counter (ticket icon, label); a mismatch means it is covered.
+    pub anchor_features: Vec<VisualFeature>,
+    /// Counter reading at the cap, calibrated while the counter shows the cap.
+    #[serde(default)]
+    pub full: Option<VisualFeature>,
+    /// Counter reading one ticket below the cap, over the same region as `full`.
+    #[serde(default)]
+    pub one_below_full: Option<VisualFeature>,
+    /// Further non-full readings over the same region, such as 20/30, whose digits can average
+    /// close to the cap in 4x4 cells. Full must stay clear of every one of them.
+    #[serde(default)]
+    pub other_counts: Vec<VisualFeature>,
+}
+
+fn validate_ticket_gauge(gauge: &TicketGaugeConfig, frame: FrameSpec) -> Result<(), AppError> {
+    let invalid =
+        |message: &str, recovery: &str| AppError::new("TICKET_GAUGE_INVALID", message, recovery);
+    if gauge.sources.is_empty() || gauge.sources.len() > TICKET_GAUGE_MAX_SOURCES {
+        return Err(invalid(
+            "挑战券门禁需要 1 到 4 个来源页面",
+            "请按页面分别校准挑战券显示",
+        ));
+    }
+    let mut names = HashSet::new();
+    for source in &gauge.sources {
+        if source.name.trim().is_empty() || !names.insert(source.name.trim()) {
+            return Err(invalid(
+                "挑战券来源页面名称为空或重复",
+                "请为每个来源页面填写不同的名称",
+            ));
+        }
+        if source.page_features.is_empty() || source.anchor_features.is_empty() {
+            return Err(invalid(
+                "挑战券来源页面缺少页面特征或券图标锚点",
+                "请在该页面添加页面特征和券图标锚点",
+            ));
+        }
+        validate_features(&source.page_features, frame)?;
+        validate_features(&source.anchor_features, frame)?;
+        let references: Vec<_> = [&source.full, &source.one_below_full]
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        validate_features(&references, frame)?;
+        validate_features(&source.other_counts, frame)?;
+        if let Some(full) = &source.full {
+            for (index, reading) in source
+                .one_below_full
+                .iter()
+                .chain(&source.other_counts)
+                .enumerate()
+            {
+                if full.region != reading.region {
+                    return Err(invalid(
+                        "满额与其他张数读数必须使用同一读数区域",
+                        "请用同一个框选区域重新记录各张数读数",
+                    ));
+                }
+                if 1.0 - feature_score(reading, full) < TICKET_GAUGE_MIN_REFERENCE_GAP {
+                    return Err(AppError::new(
+                        "TICKET_GAUGE_INDISTINGUISHABLE",
+                        if index == 0 && source.one_below_full.is_some() {
+                            "该区域无法区分满额与满额前一张"
+                        } else {
+                            "该区域无法区分满额与已记录的其他张数"
+                        },
+                        "请把读数区域缩小到券数数字上再重新记录",
+                    ));
+                }
+            }
+        } else if !source.other_counts.is_empty() {
+            return Err(invalid(
+                "记录其他张数读数前需要先记录满额读数",
+                "请在 30/30 时先记录满额读数",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_timing_override(timing: Option<TimingRange>) -> Result<(), AppError> {
@@ -693,6 +799,9 @@ impl ActivityConfig {
                 ));
             }
         }
+        if let Some(gauge) = &self.ticket_gauge {
+            validate_ticket_gauge(gauge, self.frame)?;
+        }
         Ok(())
     }
 
@@ -763,6 +872,7 @@ impl ActivityConfig {
             },
             realm_raid: None,
             exploration: None,
+            ticket_gauge: None,
             navigation: NavigationConfig::default(),
         }
     }
@@ -1271,6 +1381,196 @@ pub fn recognize_popup<'a>(
         }
     }
     Ok((matches.len() == 1).then(|| matches[0]))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TicketVerdict {
+    NotFull,
+    Full,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TicketUnknownReason {
+    /// Frame size or orientation differs from the calibrated frame.
+    FrameMismatch,
+    /// No calibrated source page matched.
+    PageUnknown,
+    /// More than one calibrated source page matched.
+    PageAmbiguous,
+    /// The matched page lacks the full or one-below-full reading.
+    NotCalibrated,
+    /// The counter's static anchor is covered, e.g. by a popup or chat.
+    Occluded,
+    /// The reading is neither close to a reference nor clearly away from the full one.
+    LowConfidence,
+    /// Two consecutive frames disagreed, e.g. during an animation.
+    Unstable,
+    /// Only one frame has been read; a second frame must agree.
+    AwaitingConfirmation,
+}
+
+/// One frame's ticket counter judgement. Distances are normalized 4×4 feature distances.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TicketGaugeEvaluation {
+    pub verdict: TicketVerdict,
+    pub reason: Option<TicketUnknownReason>,
+    pub source: Option<String>,
+    /// The counter matches the one-below-full reading (the cap minus one).
+    pub matches_one_below_full: bool,
+    pub full_distance: Option<f32>,
+    pub one_below_distance: Option<f32>,
+    pub reference_gap: Option<f32>,
+}
+
+impl TicketGaugeEvaluation {
+    fn unknown(reason: TicketUnknownReason, source: Option<String>) -> Self {
+        Self {
+            verdict: TicketVerdict::Unknown,
+            reason: Some(reason),
+            source,
+            matches_one_below_full: false,
+            full_distance: None,
+            one_below_distance: None,
+            reference_gap: None,
+        }
+    }
+}
+
+/// Judges one frame against the configured ticket gauge. Never returns a count; only whether the
+/// counter is at the cap, below it, or cannot be determined.
+pub fn evaluate_ticket_gauge(
+    png: &[u8],
+    config: &ActivityConfig,
+) -> Result<TicketGaugeEvaluation, AppError> {
+    config.validate()?;
+    let gauge = config.ticket_gauge.as_ref().ok_or_else(|| {
+        AppError::new(
+            "TICKET_GAUGE_NOT_CONFIGURED",
+            "该活动配置尚未校准挑战券显示",
+            "请先在挑战券门禁中校准来源页面并保存配置",
+        )
+    })?;
+    let image = decode_png(png)?;
+    if ensure_frame_matches(image.width(), image.height(), config.frame).is_err() {
+        return Ok(TicketGaugeEvaluation::unknown(
+            TicketUnknownReason::FrameMismatch,
+            None,
+        ));
+    }
+    let threshold = config.matching.threshold;
+    let mut pages = Vec::new();
+    for source in &gauge.sources {
+        if features_match(png, &source.page_features, threshold)? {
+            pages.push(source);
+        }
+    }
+    let source = match pages.as_slice() {
+        [] => {
+            return Ok(TicketGaugeEvaluation::unknown(
+                TicketUnknownReason::PageUnknown,
+                None,
+            ));
+        }
+        [source] => *source,
+        _ => {
+            return Ok(TicketGaugeEvaluation::unknown(
+                TicketUnknownReason::PageAmbiguous,
+                None,
+            ));
+        }
+    };
+    let name = Some(source.name.clone());
+    let (Some(full), Some(one_below)) = (&source.full, &source.one_below_full) else {
+        return Ok(TicketGaugeEvaluation::unknown(
+            TicketUnknownReason::NotCalibrated,
+            name,
+        ));
+    };
+    if !features_match(png, &source.anchor_features, threshold)? {
+        return Ok(TicketGaugeEvaluation::unknown(
+            TicketUnknownReason::Occluded,
+            name,
+        ));
+    }
+    let actual = extract_feature(png, full.region)?;
+    let full_distance = 1.0 - feature_score(&actual, full);
+    let one_below_distance = 1.0 - feature_score(&actual, one_below);
+    // Every calibrated non-full reading: its distance to the cap reference and to this frame.
+    let negatives: Vec<(f32, f32)> = std::iter::once(one_below)
+        .chain(&source.other_counts)
+        .map(|reading| {
+            (
+                1.0 - feature_score(reading, full),
+                1.0 - feature_score(&actual, reading),
+            )
+        })
+        .collect();
+    // The closest non-full reference bounds how close to the cap a reading must be.
+    let gap = negatives
+        .iter()
+        .map(|(gap, _)| *gap)
+        .fold(f32::INFINITY, f32::min);
+    // A reading inside a quarter of a reference's gap belongs to that reference; bands cannot
+    // overlap. Full additionally needs the absolute tolerance. Anything at least as far from full
+    // as the closest non-full reference is not full.
+    let near_negative = negatives
+        .iter()
+        .any(|(reference_gap, distance)| *distance <= reference_gap / 4.0);
+    let (verdict, reason, matches_one_below_full) =
+        if full_distance <= (gap / 4.0).min(TICKET_GAUGE_FULL_TOLERANCE) {
+            (TicketVerdict::Full, None, false)
+        } else if near_negative {
+            (
+                TicketVerdict::NotFull,
+                None,
+                one_below_distance <= negatives[0].0 / 4.0,
+            )
+        } else if full_distance >= gap {
+            (TicketVerdict::NotFull, None, false)
+        } else {
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::LowConfidence),
+                false,
+            )
+        };
+    Ok(TicketGaugeEvaluation {
+        verdict,
+        reason,
+        source: name,
+        matches_one_below_full,
+        full_distance: Some(full_distance),
+        one_below_distance: Some(one_below_distance),
+        reference_gap: Some(gap),
+    })
+}
+
+/// A definite verdict needs the previous consecutive frame to agree on verdict and source page.
+pub fn confirm_ticket_gauge(
+    previous: Option<&TicketGaugeEvaluation>,
+    current: TicketGaugeEvaluation,
+) -> TicketGaugeEvaluation {
+    if current.verdict == TicketVerdict::Unknown {
+        return current;
+    }
+    let reason = match previous {
+        None => TicketUnknownReason::AwaitingConfirmation,
+        Some(previous)
+            if previous.verdict == current.verdict && previous.source == current.source =>
+        {
+            return current;
+        }
+        Some(_) => TicketUnknownReason::Unstable,
+    };
+    TicketGaugeEvaluation {
+        verdict: TicketVerdict::Unknown,
+        reason: Some(reason),
+        ..current
+    }
 }
 
 /// Whether the activity flow allows moving from `previous` to `next`.
@@ -2356,6 +2656,277 @@ mod tests {
         }
         session.pause("用户暂停");
         assert_eq!(session.repeated_click(&reward), None);
+    }
+
+    const PAGE: Rect = Rect {
+        left: 0,
+        top: 0,
+        width: 8,
+        height: 8,
+    };
+    const ANCHOR: Rect = Rect {
+        left: 8,
+        top: 0,
+        width: 8,
+        height: 8,
+    };
+    const DIGITS: Rect = Rect {
+        left: 0,
+        top: 8,
+        width: 16,
+        height: 8,
+    };
+    const MAP: [u8; 3] = [30, 120, 30];
+    const ICON: [u8; 3] = [220, 160, 40];
+    const AT_CAP: [u8; 3] = [200, 200, 200];
+    const ONE_BELOW: [u8; 3] = [100, 100, 100];
+
+    /// 16×16 frame: page marker top-left, ticket icon top-right, counter digits along the bottom.
+    fn gauge_frame(page: [u8; 3], icon: [u8; 3], digits: [u8; 3]) -> Vec<u8> {
+        let image = ImageBuffer::from_fn(16, 16, |x, y| {
+            Rgb(if y >= 8 {
+                digits
+            } else if x < 8 {
+                page
+            } else {
+                icon
+            })
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    fn gauge_source(name: &str, page: [u8; 3]) -> TicketGaugeSource {
+        let at_cap = gauge_frame(page, ICON, AT_CAP);
+        let one_below = gauge_frame(page, ICON, ONE_BELOW);
+        TicketGaugeSource {
+            name: name.into(),
+            page_features: vec![extract_feature(&at_cap, PAGE).unwrap()],
+            anchor_features: vec![extract_feature(&at_cap, ANCHOR).unwrap()],
+            full: Some(extract_feature(&at_cap, DIGITS).unwrap()),
+            one_below_full: Some(extract_feature(&one_below, DIGITS).unwrap()),
+            other_counts: vec![],
+        }
+    }
+
+    fn gauge_config(sources: Vec<TicketGaugeSource>) -> ActivityConfig {
+        let mut config = ActivityConfig::example_for_test();
+        config.frame = FrameSpec {
+            width: 16,
+            height: 16,
+            orientation: Orientation::Landscape,
+        };
+        config.ticket_gauge = Some(TicketGaugeConfig { sources });
+        config
+    }
+
+    fn evaluate(
+        png: &[u8],
+        config: &ActivityConfig,
+    ) -> (TicketVerdict, Option<TicketUnknownReason>) {
+        let result = evaluate_ticket_gauge(png, config).unwrap();
+        (result.verdict, result.reason)
+    }
+
+    #[test]
+    fn ticket_gauge_separates_full_from_one_below_and_other_counts() {
+        let config = gauge_config(vec![gauge_source("探索地图", MAP)]);
+
+        let full = evaluate_ticket_gauge(&gauge_frame(MAP, ICON, AT_CAP), &config).unwrap();
+        assert_eq!(full.verdict, TicketVerdict::Full);
+        assert_eq!(full.source.as_deref(), Some("探索地图"));
+        // Slight screen noise still reads as full.
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, [197, 197, 197]), &config),
+            (TicketVerdict::Full, None)
+        );
+        // Close to the cap relative to the 29/30 gap, but too far in absolute terms (a count
+        // sharing digits with 30/30, such as 20/30) is never full.
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, [185, 185, 185]), &config),
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::LowConfidence)
+            )
+        );
+
+        let one_below = evaluate_ticket_gauge(&gauge_frame(MAP, ICON, ONE_BELOW), &config).unwrap();
+        assert_eq!(one_below.verdict, TicketVerdict::NotFull);
+        assert!(one_below.matches_one_below_full);
+
+        let far = evaluate_ticket_gauge(&gauge_frame(MAP, ICON, [20, 20, 20]), &config).unwrap();
+        assert_eq!(far.verdict, TicketVerdict::NotFull);
+        assert!(!far.matches_one_below_full);
+
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, [160, 160, 160]), &config),
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::LowConfidence)
+            )
+        );
+    }
+
+    #[test]
+    fn ticket_gauge_is_unknown_when_page_counter_or_frame_cannot_be_trusted() {
+        let config = gauge_config(vec![gauge_source("探索地图", MAP)]);
+        let unknown = |reason| (TicketVerdict::Unknown, Some(reason));
+
+        assert_eq!(
+            evaluate(&gauge_frame([200, 30, 200], ICON, AT_CAP), &config),
+            unknown(TicketUnknownReason::PageUnknown)
+        );
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, [10, 10, 60], AT_CAP), &config),
+            unknown(TicketUnknownReason::Occluded)
+        );
+        let small = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(8, 8, Rgb(MAP)));
+        let mut bytes = Cursor::new(Vec::new());
+        small.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        assert_eq!(
+            evaluate(&bytes.into_inner(), &config),
+            unknown(TicketUnknownReason::FrameMismatch)
+        );
+
+        let ambiguous = gauge_config(vec![
+            gauge_source("探索地图", MAP),
+            gauge_source("章节弹窗", MAP),
+        ]);
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, AT_CAP), &ambiguous),
+            unknown(TicketUnknownReason::PageAmbiguous)
+        );
+
+        let mut partial = gauge_source("探索地图", MAP);
+        partial.full = None;
+        let partial = gauge_config(vec![partial]);
+        assert!(partial.validate().is_ok());
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, AT_CAP), &partial),
+            unknown(TicketUnknownReason::NotCalibrated)
+        );
+
+        assert_eq!(
+            evaluate_ticket_gauge(
+                &gauge_frame(MAP, ICON, AT_CAP),
+                &ActivityConfig::example_for_test()
+            )
+            .unwrap_err()
+            .code,
+            "TICKET_GAUGE_NOT_CONFIGURED"
+        );
+    }
+
+    #[test]
+    fn ticket_gauge_rejects_references_it_cannot_tell_apart() {
+        let mut source = gauge_source("探索地图", MAP);
+        source.one_below_full =
+            Some(extract_feature(&gauge_frame(MAP, ICON, [198, 198, 198]), DIGITS).unwrap());
+        assert_eq!(
+            gauge_config(vec![source]).validate().unwrap_err().code,
+            "TICKET_GAUGE_INDISTINGUISHABLE"
+        );
+
+        let mut source = gauge_source("探索地图", MAP);
+        source.one_below_full.as_mut().unwrap().region = ANCHOR;
+        assert_eq!(
+            gauge_config(vec![source]).validate().unwrap_err().code,
+            "TICKET_GAUGE_INVALID"
+        );
+
+        assert_eq!(
+            gauge_config(vec![]).validate().unwrap_err().code,
+            "TICKET_GAUGE_INVALID"
+        );
+        assert_eq!(
+            gauge_config(vec![gauge_source("同名", MAP), gauge_source("同名", ICON)])
+                .validate()
+                .unwrap_err()
+                .code,
+            "TICKET_GAUGE_INVALID"
+        );
+    }
+
+    #[test]
+    fn ticket_gauge_other_count_references_narrow_the_full_band() {
+        // Like 20/30 against 30/30: only one digit differs, so the reading sits close to the cap
+        // even though the one-below reference is far away.
+        let near_cap = gauge_frame(MAP, ICON, [197, 197, 197]);
+        let without = gauge_config(vec![gauge_source("探索地图", MAP)]);
+        assert_eq!(evaluate(&near_cap, &without), (TicketVerdict::Full, None));
+
+        let mut source = gauge_source("探索地图", MAP);
+        source.other_counts =
+            vec![extract_feature(&gauge_frame(MAP, ICON, [194, 194, 194]), DIGITS).unwrap()];
+        let config = gauge_config(vec![source]);
+        config.validate().unwrap();
+        assert_eq!(
+            evaluate(&near_cap, &config),
+            (
+                TicketVerdict::Unknown,
+                Some(TicketUnknownReason::LowConfidence)
+            )
+        );
+        let other =
+            evaluate_ticket_gauge(&gauge_frame(MAP, ICON, [194, 194, 194]), &config).unwrap();
+        assert_eq!(other.verdict, TicketVerdict::NotFull);
+        assert!(!other.matches_one_below_full);
+        assert_eq!(
+            evaluate(&gauge_frame(MAP, ICON, AT_CAP), &config),
+            (TicketVerdict::Full, None)
+        );
+
+        let mut source = gauge_source("探索地图", MAP);
+        source.other_counts =
+            vec![extract_feature(&gauge_frame(MAP, ICON, [198, 198, 198]), DIGITS).unwrap()];
+        assert_eq!(
+            gauge_config(vec![source]).validate().unwrap_err().code,
+            "TICKET_GAUGE_INDISTINGUISHABLE"
+        );
+        let mut source = gauge_source("探索地图", MAP);
+        source.full = None;
+        source.other_counts =
+            vec![extract_feature(&gauge_frame(MAP, ICON, [20, 20, 20]), DIGITS).unwrap()];
+        assert_eq!(
+            gauge_config(vec![source]).validate().unwrap_err().code,
+            "TICKET_GAUGE_INVALID"
+        );
+    }
+
+    #[test]
+    fn ticket_gauge_needs_two_agreeing_frames() {
+        let config = gauge_config(vec![gauge_source("探索地图", MAP)]);
+        let full = evaluate_ticket_gauge(&gauge_frame(MAP, ICON, AT_CAP), &config).unwrap();
+        let one_below = evaluate_ticket_gauge(&gauge_frame(MAP, ICON, ONE_BELOW), &config).unwrap();
+        let occluded =
+            evaluate_ticket_gauge(&gauge_frame(MAP, [0, 0, 0], AT_CAP), &config).unwrap();
+
+        let first = confirm_ticket_gauge(None, full.clone());
+        assert_eq!(first.verdict, TicketVerdict::Unknown);
+        assert_eq!(
+            first.reason,
+            Some(TicketUnknownReason::AwaitingConfirmation)
+        );
+        assert_eq!(
+            confirm_ticket_gauge(Some(&full), full.clone()).verdict,
+            TicketVerdict::Full
+        );
+        // Counter changed between frames (a ticket dropping in, an animation).
+        assert_eq!(
+            confirm_ticket_gauge(Some(&one_below), full.clone()).reason,
+            Some(TicketUnknownReason::Unstable)
+        );
+        assert_eq!(
+            confirm_ticket_gauge(Some(&occluded), full).reason,
+            Some(TicketUnknownReason::Unstable)
+        );
+        assert_eq!(
+            confirm_ticket_gauge(Some(&one_below), occluded).reason,
+            Some(TicketUnknownReason::Occluded)
+        );
     }
 
     fn custom_page(id: &str) -> NavigationPage {

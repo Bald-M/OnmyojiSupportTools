@@ -17,7 +17,7 @@ const device = vi.hoisted(() => ({
   startPreview: vi.fn(),
   stopPreview: vi.fn(),
   diagnosticsStatus: vi.fn(), openDiagnosticsDirectory: vi.fn(), exportDiagnostics: vi.fn(), reportPreviewError: vi.fn(),
-  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(),
+  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
 }))
 
 vi.mock('./lib/device', () => device)
@@ -963,5 +963,96 @@ describe('desktop device workflow', () => {
     expect(wrapper.text()).toContain('诊断日志不可用；设备功能仍可使用')
     expect(wrapper.findAll('button').find((button) => button.text() === '导出诊断日志')!.attributes('disabled')).toBeDefined()
     expect(wrapper.get('[data-testid="capture-button"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('records other ticket counts over the full reading region only after the full reading', async () => {
+    device.calibrateActivityFeature.mockResolvedValue({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(12) })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    const image = wrapper.get('img').element as HTMLImageElement
+    Object.defineProperties(image, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 500 } })
+    await wrapper.get('img').trigger('load')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500, x: 0, y: 0, toJSON: () => ({}) })
+    await pointer(stage.element, 'pointerdown', 100, 50)
+    await pointer(stage.element, 'pointerup', 300, 150)
+    await wrapper.findAll('button').find((button) => button.text() === '新建配置')!.trigger('click')
+    await wrapper.get('#gauge-source').setValue('探索地图')
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+
+    await button('记录其他张数读数').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.status-bar').text()).toContain('请先在 30/30 时记录满额读数')
+    expect(device.calibrateActivityFeature).not.toHaveBeenCalled()
+
+    await button('记录 30/30 读数').trigger('click')
+    await flushPromises()
+    await pointer(stage.element, 'pointerdown', 400, 300)
+    await pointer(stage.element, 'pointerup', 500, 400)
+    await button('记录其他张数读数').trigger('click')
+    await flushPromises()
+    expect(device.calibrateActivityFeature).toHaveBeenLastCalledWith({ left: 100, top: 50, width: 200, height: 100 })
+    expect(wrapper.text()).toContain('其他张数 1 个')
+    wrapper.unmount()
+  })
+
+  it('takes a confirming frame after an unstable first reading and drops the reading when preview starts', async () => {
+    const reading = { source: '探索地图', matchesOneBelowFull: false, fullDistance: 0.01, oneBelowDistance: 0.3, referenceGap: 0.3, deviceSerial: readyState.activeDeviceSerial!, frameCapturedAt: Date.now(), expiresAt: Date.now() + 10_000 }
+    device.readTicketGauge
+      .mockResolvedValueOnce({ ...reading, verdict: 'unknown', reason: 'unstable', switchAllowed: false })
+      .mockResolvedValueOnce({ ...reading, verdict: 'full', reason: null, switchAllowed: true })
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue('activity-1')
+    await wrapper.get('#activity-config').trigger('change')
+
+    await wrapper.get('[data-testid="read-tickets"]').trigger('click')
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 650))
+    await flushPromises()
+    expect(device.captureScreen).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="ticket-reading"]').text()).toContain('可切换到结界突破是')
+
+    await wrapper.get('[data-testid="preview-button"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ticket-reading"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('reads the ticket gauge on a second frame and marks stale evidence', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'Date'] })
+    try {
+    vi.setSystemTime(1_000_000)
+    const reading = { source: '探索地图', matchesOneBelowFull: false, fullDistance: 0.01, oneBelowDistance: 0.3, referenceGap: 0.3, deviceSerial: '127.0.0.1:16384', frameCapturedAt: 1_000_000, expiresAt: 1_010_000 }
+    device.readTicketGauge
+      .mockResolvedValueOnce({ ...reading, verdict: 'unknown', reason: 'awaitingConfirmation', switchAllowed: false })
+      .mockResolvedValueOnce({ ...reading, verdict: 'full', reason: null, switchAllowed: true })
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue('activity-1')
+    await wrapper.get('#activity-config').trigger('change')
+
+    await wrapper.get('[data-testid="read-tickets"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(600)
+    await flushPromises()
+
+    expect(device.captureScreen).toHaveBeenCalledTimes(2)
+    expect(device.readTicketGauge).toHaveBeenCalledWith('activity-1')
+    const panel = wrapper.get('[data-testid="ticket-reading"]')
+    expect(panel.text()).toContain('已满（30/30）')
+    expect(panel.text()).toContain('可切换到结界突破是')
+
+    await vi.advanceTimersByTimeAsync(11_000)
+    expect(panel.text()).toContain('已过期，请重新读取')
+    expect(panel.text()).toContain('可切换到结界突破否')
+    expect(device.tapScreen).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
