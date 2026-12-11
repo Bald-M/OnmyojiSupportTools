@@ -407,6 +407,8 @@ struct RuntimeState {
     stable_wait: Option<StableWait>,
     /// Runtime clock of the first unrecognized frame in the current run of them after a tap.
     unrecognized_since: Option<tokio::time::Instant>,
+    /// Runtime clock of the first frame in the current run of out-of-flow pages during a battle.
+    unexpected_since: Option<tokio::time::Instant>,
     /// Whether the task has sent a tap since it started, switched loop phase or resumed.
     tapped_since_resume: bool,
     /// When the last chapter map target was tapped, for the single retry after a missed tap.
@@ -494,6 +496,7 @@ impl RuntimeState {
         }
         self.stable_wait = None;
         self.unrecognized_since = None;
+        self.unexpected_since = None;
         self.tapped_since_resume = false;
         self.chapter_map_tapped_at = None;
         self.chapter_map_retried = false;
@@ -511,6 +514,7 @@ impl RuntimeState {
         self.navigation_deadline = None;
         self.stable_wait = None;
         self.unrecognized_since = None;
+        self.unexpected_since = None;
         self.tapped_since_resume = false;
         self.chapter_map_tapped_at = None;
         self.chapter_map_retried = false;
@@ -1537,6 +1541,7 @@ impl DeviceManager {
         state.activity_deadline = None;
         state.stable_wait = None;
         state.unrecognized_since = None;
+        state.unexpected_since = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1552,6 +1557,7 @@ impl DeviceManager {
         state.navigation_deadline = None;
         state.stable_wait = None;
         state.unrecognized_since = None;
+        state.unexpected_since = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1679,6 +1685,7 @@ impl DeviceManager {
         state.navigation_deadline = None;
         state.stable_wait = None;
         state.unrecognized_since = None;
+        state.unexpected_since = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -2478,6 +2485,7 @@ impl DeviceManager {
         state.activity_deadline = None;
         state.stable_wait = None;
         state.unrecognized_since = None;
+        state.unexpected_since = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -2601,6 +2609,7 @@ impl DeviceManager {
             let RuntimeState {
                 activity_session: session,
                 navigation_deadline,
+                unexpected_since,
                 ..
             } = &mut *state;
             session.current_page = Some(recognized.clone());
@@ -2648,10 +2657,26 @@ impl DeviceManager {
                 }
             }
             if in_flow {
+                *unexpected_since = None;
                 let PageRef::State(page) = recognized else {
                     unreachable!("only page states belong to the activity flow")
                 };
                 return Ok(NavigationOutcome::Proceed(page));
+            }
+            // Battle effects can briefly look like another page: wait out the transition grace
+            // without input before acting on a page outside the flow.
+            if session.current_state == Some(crate::activity::PageState::Battling)
+                && session.navigation.is_none()
+            {
+                let now = self.activity_runtime.now();
+                let since = *unexpected_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < TRANSITION_GRACE {
+                    session.last_event = Some(TaskEvent {
+                        kind: "waitingForTransition".into(),
+                        detail: "战斗中识别到非预期页面".into(),
+                    });
+                    return Ok(NavigationOutcome::Done(Box::new(session.clone())));
+                }
             }
             let steps = session
                 .navigation
@@ -7099,6 +7124,91 @@ mod tests {
         let session = manager.advance_activity().await.unwrap();
         assert_ne!(session.status, TaskStatus::Paused);
         assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    fn battle_flicker_frames(tail: &[(PageState, bool)]) -> Vec<(Vec<u8>, bool)> {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        [
+            (PageState::ActivityEntry, true),
+            (PageState::StageEntry, true),
+            (PageState::ChapterEntry, true),
+            (PageState::ChapterMap, true),
+            (PageState::BattleReady, true),
+            (PageState::Battling, false),
+        ]
+        .iter()
+        .chain(tail)
+        .map(|(state, tapped)| (page(*state), *tapped))
+        .collect()
+    }
+
+    #[tokio::test]
+    async fn an_out_of_flow_page_during_a_battle_waits_without_input_within_the_grace() {
+        let directory = tempfile::tempdir().unwrap();
+        // A battle effect briefly recognized as the explore map, then the battle ends normally.
+        let frames = battle_flicker_frames(&[
+            (PageState::StageEntry, false),
+            (PageState::StageEntry, false),
+            (PageState::Battling, false),
+            (PageState::StageEntry, false),
+            (PageState::Reward, true),
+        ]);
+        let (manager, runner, runtime) = exploration_on_fake_clock(&directory, &frames).await;
+        for _ in 0..6 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(swipe_count(&runner).await, 5);
+
+        let waiting = manager.advance_activity().await.unwrap();
+        assert_ne!(waiting.status, TaskStatus::Paused);
+        assert_eq!(
+            waiting.last_event.map(|event| event.kind),
+            Some("waitingForTransition".to_owned())
+        );
+        runtime.advance(TRANSITION_GRACE - Duration::from_millis(1));
+        let still_waiting = manager.advance_activity().await.unwrap();
+        assert_ne!(still_waiting.status, TaskStatus::Paused);
+
+        // Back in the battle: the grace restarts for the next flicker.
+        manager.advance_activity().await.unwrap();
+        runtime.advance(Duration::from_millis(1));
+        let flicker = manager.advance_activity().await.unwrap();
+        assert_ne!(flicker.status, TaskStatus::Paused);
+        assert_eq!(swipe_count(&runner).await, 5);
+
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.current_state, Some(PageState::Reward));
+        assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn an_out_of_flow_page_that_outlasts_the_grace_is_handled_as_before() {
+        let directory = tempfile::tempdir().unwrap();
+        let frames = battle_flicker_frames(&[
+            (PageState::StageEntry, false),
+            (PageState::StageEntry, false),
+        ]);
+        let (manager, runner, runtime) = exploration_on_fake_clock(&directory, &frames).await;
+        for _ in 0..7 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(swipe_count(&runner).await, 5);
+        runtime.advance(TRANSITION_GRACE);
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(
+            session.pause_reason.unwrap().message,
+            "当前页面没有通往任务所需页面的跳转"
+        );
+        assert_eq!(swipe_count(&runner).await, 5);
     }
 
     #[tokio::test]
