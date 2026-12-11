@@ -71,6 +71,13 @@ impl Rect {
         }
         Ok(())
     }
+
+    pub fn overlaps(self, other: Rect) -> bool {
+        self.left < other.left + other.width
+            && other.left < self.left + self.width
+            && self.top < other.top + other.height
+            && other.top < self.top + self.height
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -221,6 +228,23 @@ pub struct ExplorationTarget {
 
 /// Maximum calibrated normal-target slots on the chapter map.
 pub const EXPLORATION_TARGET_LIMIT: usize = 6;
+/// Maximum calibrated target markers (normal targets, bosses) searched on the chapter map.
+pub const EXPLORATION_MARKER_LIMIT: usize = 6;
+/// Hard exploration does not spend raid tickets, so its run budget is larger than realm raid's.
+pub const EXPLORATION_MAX_TARGET_RUNS: u32 = 200;
+
+/// A target marker (for example the crossed-swords icon above a normal target or a boss) that is
+/// searched anywhere inside the chapter map search area. Its region only defines the window size.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TargetMarker {
+    pub name: String,
+    pub feature: VisualFeature,
+}
+
+fn default_failure_limit() -> u8 {
+    3
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +256,17 @@ pub struct ExplorationConfig {
     pub targets: Vec<ExplorationTarget>,
     #[serde(default)]
     pub pause_conditions: Vec<RealmRaidPauseCondition>,
+    /// Searched in priority order after the fixed target slots.
+    #[serde(default)]
+    pub markers: Vec<TargetMarker>,
+    #[serde(default)]
+    pub search_area: Option<Rect>,
+    /// The chapter-end reward (chest) shown once no target is left; tapping it returns to the
+    /// chapter popup so the chapter can be entered again.
+    #[serde(default)]
+    pub chapter_end: Option<FeatureAction>,
+    #[serde(default = "default_failure_limit")]
+    pub failure_limit: u8,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -526,8 +561,14 @@ impl ActivityConfig {
         }
         .into_iter()
         .collect();
-        let present: HashSet<_> = self.states.iter().map(|profile| profile.state).collect();
-        if present != required || self.states.len() != required.len() {
+        let mut present: HashSet<_> = self.states.iter().map(|profile| profile.state).collect();
+        let mut expected_len = required.len();
+        // The hard exploration defeat page is optional; without it a defeat stays unrecognized
+        // and pauses the session.
+        if self.kind == ActivityKind::HardExploration && present.remove(&PageState::Defeat) {
+            expected_len += 1;
+        }
+        if present != required || self.states.len() != expected_len {
             return Err(AppError::new(
                 "ACTIVITY_CONFIG_INCOMPLETE",
                 "活动配置必须完整且不重复地校准所有页面状态",
@@ -851,11 +892,68 @@ impl ExplorationConfig {
             ));
         }
         validate_features(&self.chapter_requirements, frame)?;
-        if !(1..=EXPLORATION_TARGET_LIMIT).contains(&self.targets.len()) {
+        if self.targets.len() > EXPLORATION_TARGET_LIMIT
+            || (self.targets.is_empty() && self.markers.is_empty())
+        {
             return Err(AppError::new(
                 "EXPLORATION_TARGETS_INVALID",
-                "普通目标区域数量必须在 1 到 6 之间",
-                "请在章节内地图上框选普通目标可能出现的位置",
+                "需要 1 到 6 个普通目标区域，或至少一个目标标志",
+                "请在章节内地图上框选普通目标位置或目标标志",
+            ));
+        }
+        if self.markers.len() > EXPLORATION_MARKER_LIMIT {
+            return Err(AppError::new(
+                "EXPLORATION_MARKERS_INVALID",
+                "目标标志最多 6 个",
+                "请删除多余的目标标志",
+            ));
+        }
+        if !self.markers.is_empty() {
+            let area = self.search_area.ok_or_else(|| {
+                AppError::new(
+                    "EXPLORATION_MARKERS_INVALID",
+                    "使用目标标志时需要设置目标搜索区域",
+                    "请在章节内地图上框选目标可能出现的范围",
+                )
+            })?;
+            area.validate(frame)?;
+            for marker in &self.markers {
+                validate_features(std::slice::from_ref(&marker.feature), frame)?;
+                if marker.name.trim().is_empty()
+                    || marker.feature.region.width > area.width
+                    || marker.feature.region.height > area.height
+                {
+                    return Err(AppError::new(
+                        "EXPLORATION_MARKERS_INVALID",
+                        "目标标志缺少名称或比搜索区域还大",
+                        "请命名目标标志并扩大搜索区域",
+                    ));
+                }
+            }
+        }
+        if let Some(chapter_end) = &self.chapter_end {
+            let action = chapter_end.action.ok_or_else(|| {
+                AppError::new(
+                    "EXPLORATION_CHAPTER_END_INVALID",
+                    "章节结束宝箱缺少动作区域",
+                    "请框选宝箱的点击区域",
+                )
+            })?;
+            if chapter_end.features.is_empty() {
+                return Err(AppError::new(
+                    "EXPLORATION_CHAPTER_END_INVALID",
+                    "章节结束宝箱缺少识别特征",
+                    "请在宝箱出现时添加识别区域",
+                ));
+            }
+            action.validate(frame)?;
+            validate_features(&chapter_end.features, frame)?;
+        }
+        if !(1..=9).contains(&self.failure_limit) {
+            return Err(AppError::new(
+                "EXPLORATION_FAILURE_LIMIT_INVALID",
+                "连续失败上限必须在 1 到 9 之间",
+                "请修正安全暂停上限",
             ));
         }
         for (index, target) in self.targets.iter().enumerate() {
@@ -1052,6 +1150,140 @@ pub fn features_match(
         let actual = extract_feature(png, expected.region)?;
         Ok(feature_score(&actual, expected) >= threshold)
     })
+}
+
+/// A place inside the search area whose 4x4 signature matches a target marker.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarkerMatch {
+    pub region: Rect,
+    pub score: f32,
+}
+
+/// Summed-area table of RGB channels so any window's 4x4 cell means cost O(1). A 1920x1080
+/// frame sums to at most 255 * 1920 * 1080, which fits `u32`.
+struct IntegralImage {
+    width: u32,
+    sums: Vec<[u32; 3]>,
+}
+
+impl IntegralImage {
+    fn new(image: &image::DynamicImage) -> Self {
+        let width = image.width();
+        let height = image.height();
+        let stride = width as usize + 1;
+        let mut sums = vec![[0u32; 3]; stride * (height as usize + 1)];
+        let rgb = image.to_rgb8();
+        for y in 0..height as usize {
+            let mut row = [0u32; 3];
+            for x in 0..width as usize {
+                let pixel = rgb.get_pixel(x as u32, y as u32).0;
+                for channel in 0..3 {
+                    row[channel] += u32::from(pixel[channel]);
+                    sums[(y + 1) * stride + x + 1][channel] =
+                        sums[y * stride + x + 1][channel] + row[channel];
+                }
+            }
+        }
+        Self { width, sums }
+    }
+
+    fn cell_mean(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> [u8; 3] {
+        let stride = self.width as usize + 1;
+        let at = |x: u32, y: u32| self.sums[y as usize * stride + x as usize];
+        let (a, b, c, d) = (at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1));
+        let count = ((x1 - x0) * (y1 - y0)).max(1);
+        let mut mean = [0u8; 3];
+        for channel in 0..3 {
+            mean[channel] = ((d[channel] + a[channel] - b[channel] - c[channel]) / count) as u8;
+        }
+        mean
+    }
+
+    /// Same cell layout as `extract_feature`, so scores equal a fresh calibration at `region`.
+    fn signature(&self, region: Rect) -> [u8; 48] {
+        let mut signature = [0u8; 48];
+        for grid_y in 0..4 {
+            for grid_x in 0..4 {
+                let x0 = region.left + region.width * grid_x / 4;
+                let x1 = (region.left + region.width * (grid_x + 1) / 4)
+                    .max(x0 + 1)
+                    .min(region.left + region.width);
+                let y0 = region.top + region.height * grid_y / 4;
+                let y1 = (region.top + region.height * (grid_y + 1) / 4)
+                    .max(y0 + 1)
+                    .min(region.top + region.height);
+                let offset = ((grid_y * 4 + grid_x) * 3) as usize;
+                signature[offset..offset + 3].copy_from_slice(&self.cell_mean(x0, y0, x1, y1));
+            }
+        }
+        signature
+    }
+}
+
+fn signature_score(actual: &[u8], expected: &[u8]) -> f32 {
+    let difference: u32 = actual
+        .iter()
+        .zip(expected)
+        .map(|(a, b)| u32::from(a.abs_diff(*b)))
+        .sum();
+    1.0 - difference as f32 / (expected.len() as f32 * 255.0)
+}
+
+/// One decoded frame prepared for target marker search; build it once per frame and reuse it
+/// for every marker.
+pub struct MarkerSearch {
+    frame: FrameSpec,
+    integral: IntegralImage,
+}
+
+impl MarkerSearch {
+    pub fn new(png: &[u8]) -> Result<Self, AppError> {
+        let image = decode_png(png)?;
+        Ok(Self {
+            frame: FrameSpec {
+                width: image.width(),
+                height: image.height(),
+                orientation: orientation(image.width(), image.height()),
+            },
+            integral: IntegralImage::new(&image),
+        })
+    }
+
+    /// The best-scoring window inside `area` whose 4x4 signature matches `marker` at least at
+    /// `threshold`, or `None`. The marker's calibrated region only supplies the window size.
+    pub fn best(
+        &self,
+        marker: &VisualFeature,
+        area: Rect,
+        threshold: f32,
+    ) -> Result<Option<MarkerMatch>, AppError> {
+        area.validate(self.frame)?;
+        let (width, height) = (marker.region.width, marker.region.height);
+        if width == 0 || height == 0 || width > area.width || height > area.height {
+            return Ok(None);
+        }
+        let step = (width.min(height) / 8).max(1);
+        let mut best: Option<MarkerMatch> = None;
+        let mut top = area.top;
+        while top + height <= area.top + area.height {
+            let mut left = area.left;
+            while left + width <= area.left + area.width {
+                let region = Rect {
+                    left,
+                    top,
+                    width,
+                    height,
+                };
+                let score = signature_score(&self.integral.signature(region), &marker.signature);
+                if score >= threshold && best.is_none_or(|kept| score > kept.score) {
+                    best = Some(MarkerMatch { region, score });
+                }
+                left += step;
+            }
+            top += step;
+        }
+        Ok(best)
+    }
 }
 
 pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResult, AppError> {
@@ -1350,6 +1582,9 @@ pub fn transition_allowed(
                 | (Some(PageState::BattleReady), PageState::Battling)
                 | (Some(PageState::Battling), PageState::Reward)
                 | (Some(PageState::Reward), PageState::ChapterMap)
+                | (Some(PageState::Battling), PageState::Defeat)
+                | (Some(PageState::Defeat), PageState::ChapterMap)
+                | (Some(PageState::ChapterMap), PageState::ChapterEntry)
         ),
     }
 }
@@ -1454,6 +1689,8 @@ pub enum SafeAction {
     RealmRaidProgressReward(u8),
     ExplorationChapter,
     ExplorationTarget(u8),
+    ExplorationMarker(u8),
+    ExplorationChapterEnd,
     /// A page jump taken while navigating; the value is the expected destination.
     Navigation(PageRef),
 }
@@ -1503,6 +1740,10 @@ impl ClickRecord {
             Self::Safe(SafeAction::ExplorationTarget(index)) => {
                 format!("普通目标 {}", u32::from(*index) + 1)
             }
+            Self::Safe(SafeAction::ExplorationMarker(index)) => {
+                format!("目标标志 {}", u32::from(*index) + 1)
+            }
+            Self::Safe(SafeAction::ExplorationChapterEnd) => "章节结束宝箱".into(),
             Self::Safe(SafeAction::Navigation(page)) => match page {
                 PageRef::State(state) => {
                     format!("跳转到{}", Self::Safe(SafeAction::Page(*state)).label())
@@ -1579,12 +1820,32 @@ impl ActivitySession {
         }
     }
 
+    #[cfg(test)]
     pub fn start(config_id: String, target_runs: u32) -> Result<Self, AppError> {
-        if config_id.trim().is_empty() || !(1..=30).contains(&target_runs) {
+        Self::start_for(ActivityKind::RealmRaid, config_id, target_runs)
+    }
+
+    /// Starts a session whose run budget is bounded by the activity kind: realm raid and generic
+    /// tasks by the 30-ticket capacity, hard exploration by `EXPLORATION_MAX_TARGET_RUNS`.
+    pub fn start_for(
+        kind: ActivityKind,
+        config_id: String,
+        target_runs: u32,
+    ) -> Result<Self, AppError> {
+        let maximum = if kind == ActivityKind::HardExploration {
+            EXPLORATION_MAX_TARGET_RUNS
+        } else {
+            30
+        };
+        if config_id.trim().is_empty() || !(1..=maximum).contains(&target_runs) {
             return Err(AppError::new(
                 "ACTIVITY_TARGET_RUNS_INVALID",
-                "目标成功次数必须在 1 到 30 之间",
-                "请输入不超过挑战券持有上限的整数",
+                format!("目标成功次数必须在 1 到 {maximum} 之间"),
+                if kind == ActivityKind::HardExploration {
+                    "请输入有限的探索成功次数"
+                } else {
+                    "请输入不超过挑战券持有上限的整数"
+                },
             ));
         }
         Ok(Self {
@@ -1996,6 +2257,10 @@ mod tests {
                 })
                 .collect(),
             pause_conditions: vec![],
+            markers: vec![],
+            search_area: None,
+            chapter_end: None,
+            failure_limit: 3,
         });
         config
     }
@@ -2088,11 +2353,183 @@ mod tests {
 
         assert_eq!(
             session
-                .observe_for(ActivityKind::HardExploration, PageState::ChapterEntry)
+                .observe_for(ActivityKind::HardExploration, PageState::StageEntry)
                 .unwrap_err()
                 .code,
             "ACTIVITY_TRANSITION_INVALID"
         );
+    }
+
+    fn map_with_square(left: u32, top: u32) -> Vec<u8> {
+        let mut image = ImageBuffer::from_pixel(32, 16, Rgb([240, 120, 10]));
+        for y in top..top + 4 {
+            for x in left..left + 4 {
+                image.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn marker_search_matches_a_fresh_calibration_anywhere_in_the_area() {
+        let square = Rect {
+            left: 3,
+            top: 5,
+            width: 4,
+            height: 4,
+        };
+        let marker = extract_feature(&map_with_square(3, 5), square).unwrap();
+        let area = Rect {
+            left: 0,
+            top: 0,
+            width: 32,
+            height: 16,
+        };
+        let frame = map_with_square(21, 9);
+        let search = MarkerSearch::new(&frame).unwrap();
+
+        let hit = search.best(&marker, area, 0.95).unwrap().unwrap();
+
+        assert_eq!(
+            (hit.region.left, hit.region.top, hit.score),
+            (21, 9, 1.0),
+            "integral-image score equals a fresh 4x4 calibration"
+        );
+        let calibrated = extract_feature(&frame, hit.region).unwrap();
+        assert_eq!(calibrated.signature, marker.signature);
+        // Outside the search area the same marker is not reported.
+        let left_half = Rect { width: 16, ..area };
+        assert!(search.best(&marker, left_half, 0.95).unwrap().is_none());
+        let too_large = Rect { width: 33, ..area };
+        assert!(search.best(&marker, too_large, 0.95).is_err());
+    }
+
+    #[test]
+    fn hard_exploration_validates_markers_chest_failure_limit_and_optional_defeat() {
+        let mut config = exploration_config();
+        let feature = config.states[0].features[0].clone();
+        {
+            let exploration = config.exploration.as_mut().unwrap();
+            exploration.targets.clear();
+            exploration.markers = vec![TargetMarker {
+                name: "首领".into(),
+                feature: feature.clone(),
+            }];
+        }
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_MARKERS_INVALID",
+            "markers need a search area"
+        );
+        config.exploration.as_mut().unwrap().search_area = Some(Rect {
+            left: 0,
+            top: 0,
+            width: 8,
+            height: 8,
+        });
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_MARKERS_INVALID",
+            "a 16x16 marker cannot fit an 8x8 search area"
+        );
+        config.exploration.as_mut().unwrap().search_area = Some(Rect {
+            left: 0,
+            top: 0,
+            width: 640,
+            height: 360,
+        });
+        assert!(config.validate().is_ok());
+
+        config.exploration.as_mut().unwrap().chapter_end = Some(FeatureAction {
+            features: vec![feature.clone()],
+            action: None,
+        });
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_CHAPTER_END_INVALID"
+        );
+        config.exploration.as_mut().unwrap().chapter_end = Some(FeatureAction {
+            features: vec![feature.clone()],
+            action: Some(feature.region),
+        });
+        assert!(config.validate().is_ok());
+
+        config.exploration.as_mut().unwrap().failure_limit = 0;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_FAILURE_LIMIT_INVALID"
+        );
+        config.exploration.as_mut().unwrap().failure_limit = 3;
+
+        config.states.push(StateProfile {
+            state: PageState::Defeat,
+            features: vec![feature.clone()],
+            action: Some(feature.region),
+            click_delay: None,
+            press_duration: None,
+        });
+        assert!(config.validate().is_ok(), "the defeat page is optional");
+        config.states.push(config.states.last().unwrap().clone());
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_CONFIG_INCOMPLETE"
+        );
+    }
+
+    #[test]
+    fn hard_exploration_settles_after_defeat_retry_and_re_enters_from_the_chapter_end() {
+        let mut session =
+            ActivitySession::start_for(ActivityKind::HardExploration, "config".into(), 2).unwrap();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+            PageState::BattleReady,
+            PageState::Battling,
+            PageState::Defeat,
+            PageState::ChapterMap,
+            PageState::BattleReady,
+            PageState::Battling,
+            PageState::Reward,
+        ] {
+            session
+                .observe_for(ActivityKind::HardExploration, state)
+                .unwrap();
+        }
+        assert_eq!(session.completed_runs, 0);
+        assert_eq!(session.consecutive_failures, 1);
+        for state in [
+            PageState::ChapterMap,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+        ] {
+            session
+                .observe_for(ActivityKind::HardExploration, state)
+                .unwrap();
+        }
+        assert_eq!(session.completed_runs, 1);
+        assert_eq!(session.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn run_budget_depends_on_the_activity_kind() {
+        let start = |kind, runs| ActivitySession::start_for(kind, "config".into(), runs);
+        assert!(start(ActivityKind::HardExploration, EXPLORATION_MAX_TARGET_RUNS).is_ok());
+        assert!(
+            start(
+                ActivityKind::HardExploration,
+                EXPLORATION_MAX_TARGET_RUNS + 1
+            )
+            .is_err()
+        );
+        assert!(start(ActivityKind::HardExploration, 0).is_err());
+        assert!(start(ActivityKind::RealmRaid, 31).is_err());
+        assert!(start(ActivityKind::Generic, 31).is_err());
     }
 
     fn refresh() -> ClickRecord {
