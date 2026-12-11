@@ -44,6 +44,10 @@ export interface ActivityRect { left: number; top: number; width: number; height
 export interface VisualFeature { region: ActivityRect; signature: number[] }
 export interface FeatureAction { features: VisualFeature[]; action: ActivityRect | null }
 export interface RealmRaidOpponent { availableFeatures: VisualFeature[]; action: ActivityRect }
+export type PageRef = { kind: 'state'; value: PageState } | { kind: 'custom'; value: string }
+export type TimingOverride = { minimumMs: number; maximumMs: number } | null
+export interface NavigationPage { id: string; name: string; features: VisualFeature[] }
+export interface NavigationEdge { from: PageRef; to: PageRef; action: ActivityRect; clickDelay: TimingOverride; pressDuration: TimingOverride }
 export interface StateProfile { state: PageState; features: VisualFeature[]; action: ActivityRect | null; clickDelay: { minimumMs: number; maximumMs: number } | null; pressDuration: { minimumMs: number; maximumMs: number } | null }
 export interface ActivityConfig {
   version: number
@@ -52,7 +56,7 @@ export interface ActivityConfig {
   kind: ActivityKind
   frame: { width: number; height: number; orientation: 'landscape' | 'portrait' }
   states: StateProfile[]
-  knownPopups: { name: string; features: VisualFeature[]; closeAction: ActivityRect; clickDelay: { minimumMs: number; maximumMs: number } | null; pressDuration: { minimumMs: number; maximumMs: number } | null }[]
+  knownPopups: { name: string; features: VisualFeature[]; closeAction: ActivityRect; clickDelay: { minimumMs: number; maximumMs: number } | null; pressDuration: { minimumMs: number; maximumMs: number } | null; page: PageRef | null }[]
   matching: { threshold: number; minimumMargin: number }
   clickDelay: { minimumMs: number; maximumMs: number }
   pressDuration: { minimumMs: number; maximumMs: number }
@@ -74,6 +78,7 @@ export interface ActivityConfig {
     chapterEnd: FeatureAction | null
     failureLimit: number
   } | null
+  navigation: { pages: NavigationPage[]; edges: NavigationEdge[] }
 }
 export type SafeAction =
   | { kind: 'page'; value: PageState }
@@ -84,14 +89,17 @@ export type SafeAction =
   | { kind: 'explorationTarget'; value: number }
   | { kind: 'explorationMarker'; value: number }
   | { kind: 'explorationChapterEnd' }
+  | { kind: 'navigation'; value: PageRef }
 export interface ActivitySession {
-  configId: string; status: TaskStatus; currentState: PageState | null; targetRuns: number
+  configId: string; status: TaskStatus; currentState: PageState | null; currentPage: PageRef | null
+  navigation: { from: PageRef; expected: PageRef; steps: number } | null; targetRuns: number
   completedRuns: number; nextOpponentIndex: number; attemptedOpponents: number[]; failedOpponents: number[]; consecutiveFailures: number; retryCount: number; pauseReason: { code: string; message: string } | null; lastSafeAction: SafeAction | null
   lastEvent: { kind: string; detail: string } | null
 }
 export interface RecognitionResult {
+  matchedPage: PageRef | null
   matchedState: PageState | null
-  scores: { state: PageState; score: number }[]
+  scores: { page: PageRef; score: number }[]
   reason: string | null
 }
 

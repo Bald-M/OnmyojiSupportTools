@@ -41,7 +41,7 @@ const readyState: AppState = {
   previewDeviceSerial: null,
   clickSettings: { delayMinimumMs: 300, delayMaximumMs: 900, pointRadius: 6, pressMinimumMs: 45, pressMaximumMs: 120 },
   activityConfigs: [],
-  activitySession: { configId: '', status: 'idle', currentState: null, targetRuns: 0, completedRuns: 0, nextOpponentIndex: 0, attemptedOpponents: [], failedOpponents: [], consecutiveFailures: 0, retryCount: 0, pauseReason: null, lastSafeAction: null, lastEvent: null },
+  activitySession: { configId: '', status: 'idle', currentState: null, currentPage: null, navigation: null, targetRuns: 0, completedRuns: 0, nextOpponentIndex: 0, attemptedOpponents: [], failedOpponents: [], consecutiveFailures: 0, retryCount: 0, pauseReason: null, lastSafeAction: null, lastEvent: null },
   deviceDiscoveryWarnings: [],
 }
 
@@ -55,9 +55,10 @@ async function pointer(element: Element, type: string, x: number, y: number) {
 const pageStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'battling', 'reward', 'returnChallenge']
 const realmRaidStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'opponent', 'battleReady', 'battling', 'reward', 'defeat']
 const activityConfig: ActivityConfig = {
-  version: 1, id: 'activity-1', name: '测试活动', kind: 'generic', frame: { width: 1280, height: 720, orientation: 'landscape' },
+  version: 2, id: 'activity-1', name: '测试活动', kind: 'generic', frame: { width: 1280, height: 720, orientation: 'landscape' },
   states: pageStates.map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
   knownPopups: [], matching: { threshold: 0.9, minimumMargin: 0.08 }, clickDelay: { minimumMs: 0, maximumMs: 0 }, pressDuration: { minimumMs: 1, maximumMs: 1 }, realmRaid: null, exploration: null,
+  navigation: { pages: [], edges: [] },
 }
 
 describe('desktop device workflow', () => {
@@ -80,7 +81,7 @@ describe('desktop device workflow', () => {
     device.startActivity.mockResolvedValue({ ...readyState.activitySession, configId: 'activity-1', status: 'completed', targetRuns: 1, completedRuns: 1 })
     device.pauseActivity.mockResolvedValue({ ...readyState.activitySession, configId: 'activity-1', status: 'paused', pauseReason: { code: 'user', message: '用户暂停' } })
     device.resumeActivity.mockResolvedValue({ ...readyState.activitySession, configId: 'activity-1', status: 'completed', targetRuns: 1, completedRuns: 1 })
-    device.previewActivityRecognition.mockResolvedValue({ matchedState: 'challenge', scores: [{ state: 'challenge', score: 0.99 }], reason: null })
+    device.previewActivityRecognition.mockResolvedValue({ matchedPage: { kind: 'state', value: 'challenge' }, matchedState: 'challenge', scores: [{ page: { kind: 'state', value: 'challenge' }, score: 0.99 }], reason: null })
     device.saveActivityConfig.mockResolvedValue([activityConfig])
     device.deleteActivityConfig.mockResolvedValue([])
     device.pauseActivity.mockResolvedValue({ ...readyState.activitySession, configId: 'activity-1', status: 'paused', targetRuns: 1, pauseReason: { code: 'user', message: '用户暂停' } })
@@ -613,7 +614,7 @@ describe('desktop device workflow', () => {
 
   it('starts new calibration with all eight realm-raid states, then loads and manages a generic config', async () => {
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
-    device.previewActivityRecognition.mockResolvedValueOnce({ matchedState: null, scores: pageStates.map((state) => ({ state, score: 0.5 })), reason: 'ambiguous' })
+    device.previewActivityRecognition.mockResolvedValueOnce({ matchedPage: null, matchedState: null, scores: pageStates.map((state) => ({ page: { kind: 'state' as const, value: state }, score: 0.5 })), reason: 'ambiguous' })
     vi.spyOn(window, 'confirm').mockReturnValueOnce(true)
     const wrapper = mount(App)
     await flushPromises()
@@ -639,6 +640,79 @@ describe('desktop device workflow', () => {
     await remove.trigger('click')
     await flushPromises()
     expect(device.deleteActivityConfig).toHaveBeenCalledWith('activity-1')
+  })
+
+  it('calibrates a navigation page, a page jump and a page-scoped popup', async () => {
+    device.calibrateActivityFeature.mockResolvedValue({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(12) })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    const image = wrapper.get('img').element as HTMLImageElement
+    Object.defineProperties(image, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 500 } })
+    await wrapper.get('img').trigger('load')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500, x: 0, y: 0, toJSON: () => ({}) })
+    await pointer(stage.element, 'pointerdown', 100, 50)
+    await pointer(stage.element, 'pointerup', 300, 150)
+    await wrapper.findAll('button').find((button) => button.text() === '新建配置')!.trigger('click')
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+
+    await wrapper.get('#navigation-page-name').setValue('町中')
+    await button('添加导航页面识别区域').trigger('click')
+    await flushPromises()
+    const townKey = wrapper.findAll('#jump-from option').find((option) => option.text() === '町中')!.attributes('value')!
+    await wrapper.get('#jump-from').setValue(townKey)
+    await wrapper.get('#jump-to').setValue('state:activityEntry')
+    await button('设为跳转动作区域').trigger('click')
+    await wrapper.get('#popup-scope').setValue(townKey)
+    await button('添加弹窗识别区域').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.calibration-summary').text()).toContain('跳转：町中 → 庭院探索入口')
+    await button('保存配置').trigger('click')
+    await flushPromises()
+
+    const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(saved.version).toBe(2)
+    const town = saved.navigation.pages[0]!
+    expect(town).toMatchObject({ name: '町中' })
+    expect(town.features).toHaveLength(1)
+    expect(saved.navigation.edges).toEqual([{ from: { kind: 'custom', value: town.id }, to: { kind: 'state', value: 'activityEntry' }, action: { left: 100, top: 50, width: 200, height: 100 }, clickDelay: null, pressDuration: null }])
+    expect(saved.knownPopups[0]?.page).toEqual({ kind: 'custom', value: town.id })
+    expect(device.tapScreen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps a loaded popup scoped to its page when its close area is edited again', async () => {
+    const scoped: ActivityConfig = {
+      ...activityConfig,
+      knownPopups: [{ name: '公告', features: [], closeAction: { left: 1, top: 1, width: 4, height: 4 }, clickDelay: null, pressDuration: null, page: { kind: 'state', value: 'challenge' } }],
+    }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [scoped] })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    const image = wrapper.get('img').element as HTMLImageElement
+    Object.defineProperties(image, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 500 } })
+    await wrapper.get('img').trigger('load')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500, x: 0, y: 0, toJSON: () => ({}) })
+    await pointer(stage.element, 'pointerdown', 100, 50)
+    await pointer(stage.element, 'pointerup', 300, 150)
+    await wrapper.get('#activity-config').setValue('activity-1')
+    await wrapper.get('#activity-config').trigger('change')
+    await wrapper.get('#popup-name').setValue('公告')
+    expect((wrapper.get('#popup-scope').element as HTMLSelectElement).value).toBe('state:challenge')
+    expect(wrapper.findAll('#jump-to option').map((option) => option.attributes('value'))).not.toContain('state:battling')
+    await wrapper.findAll('button').find((item) => item.text() === '设为弹窗关闭区域')!.trigger('click')
+    await wrapper.findAll('button').find((item) => item.text() === '保存配置')!.trigger('click')
+    await flushPromises()
+
+    const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(saved.knownPopups[0]?.closeAction).toEqual({ left: 100, top: 50, width: 200, height: 100 })
+    expect(saved.knownPopups[0]?.page).toEqual({ kind: 'state', value: 'challenge' })
+    wrapper.unmount()
   })
 
   it('calibrates recognition and safe actions for every required page state', async () => {
