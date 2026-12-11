@@ -2613,11 +2613,20 @@ impl DeviceManager {
                 ..
             } = &mut *state;
             session.current_page = Some(recognized.clone());
+            let now = self.activity_runtime.now();
+            // Battle effects can briefly look like another page; within the transition grace
+            // such a page neither starts a return nor receives input.
+            let within_battle_grace = session.current_state
+                == Some(crate::activity::PageState::Battling)
+                && session.navigation.is_none()
+                && unexpected_since
+                    .is_none_or(|since| now.saturating_duration_since(since) < TRANSITION_GRACE);
             // Exploration that reaches the explore map other than by entering it from the
             // checkpoint (for example after the user closed the chapter popup while paused)
             // reads the tickets there before entering the chapter again.
             let explore_map = crate::activity::PageState::StageEntry;
             if recognized == PageRef::State(explore_map)
+                && !within_battle_grace
                 && session.return_to.is_none()
                 && session.current_state != Some(explore_map)
                 && session
@@ -2663,20 +2672,13 @@ impl DeviceManager {
                 };
                 return Ok(NavigationOutcome::Proceed(page));
             }
-            // Battle effects can briefly look like another page: wait out the transition grace
-            // without input before acting on a page outside the flow.
-            if session.current_state == Some(crate::activity::PageState::Battling)
-                && session.navigation.is_none()
-            {
-                let now = self.activity_runtime.now();
-                let since = *unexpected_since.get_or_insert(now);
-                if now.saturating_duration_since(since) < TRANSITION_GRACE {
-                    session.last_event = Some(TaskEvent {
-                        kind: "waitingForTransition".into(),
-                        detail: "战斗中识别到非预期页面".into(),
-                    });
-                    return Ok(NavigationOutcome::Done(Box::new(session.clone())));
-                }
+            if within_battle_grace {
+                unexpected_since.get_or_insert(now);
+                session.last_event = Some(TaskEvent {
+                    kind: "waitingForTransition".into(),
+                    detail: "战斗中识别到非预期页面".into(),
+                });
+                return Ok(NavigationOutcome::Done(Box::new(session.clone())));
             }
             let steps = session
                 .navigation
@@ -9477,6 +9479,95 @@ mod tests {
         assert_eq!(farming_loop.raid_rounds, 1);
         assert_eq!(farming_loop.raid_runs, 1);
         assert_eq!(farming_loop.ticket_verdict, Some(TicketVerdict::NotFull));
+    }
+
+    #[tokio::test]
+    async fn farming_loop_keeps_exploring_when_a_battle_frame_looks_like_the_explore_map() {
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let script = vec![
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+            // A battle effect briefly recognized as the explore map is not a return to it.
+            (below(), false),
+            (exploration_page(PageState::Battling), false),
+            (exploration_page(PageState::Reward), true),
+        ];
+
+        let session = run_loop_script(2, 1, &script).await;
+
+        assert_ne!(session.status, TaskStatus::Paused);
+        assert_eq!(session.return_to, None);
+        assert_eq!(session.current_state, Some(PageState::Reward));
+    }
+
+    #[tokio::test]
+    async fn farming_loop_returns_to_an_explore_map_that_outlasts_the_battle_grace() {
+        let directory = tempfile::tempdir().unwrap();
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let mut frames = vec![
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+        ];
+        frames.extend(std::iter::repeat_with(|| (below(), false)).take(4));
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        for (frame, tapped) in &frames {
+            outputs.push(success_bytes(frame));
+            if *tapped {
+                outputs.push(success(""));
+            }
+        }
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let runtime = Arc::new(FakeActivityRuntime::new(5));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("loop.json"),
+            runner.clone(),
+            runtime.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(loop_exploration_config())
+            .await
+            .unwrap();
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+        for _ in 0..8 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(swipe_count(&runner).await, 4);
+        let waiting = manager.state.read().await.activity_session.clone();
+        assert_eq!(waiting.return_to, None);
+
+        runtime.advance(TRANSITION_GRACE);
+        let session = manager.advance_activity().await.unwrap();
+
+        assert_ne!(session.status, TaskStatus::Paused);
+        assert_eq!(
+            session.return_to,
+            Some(PageState::StageEntry),
+            "a lasting explore map is a return to it"
+        );
+        assert_eq!(swipe_count(&runner).await, 4);
     }
 
     #[tokio::test]
