@@ -608,7 +608,8 @@ function handleReadTickets() {
   const captureAndRead = async () => { showScreenshot(await captureScreen()); return readTicketGauge(configId) }
   void runOperation('activity', async () => {
     const first = await captureAndRead()
-    if (first.reason !== 'awaitingConfirmation') return first
+    // An unstable first frame disagreed with an older read; a second frame can still confirm now.
+    if (first.reason !== 'awaitingConfirmation' && first.reason !== 'unstable') return first
     await new Promise((resolve) => window.setTimeout(resolve, 600))
     return captureAndRead()
   }, (reading) => {
@@ -797,7 +798,10 @@ function applyState(nextState: AppState) {
   const deviceChanged = appState.value.activeDeviceSerial !== nextState.activeDeviceSerial
   const adbChanged = appState.value.selectedAdb?.path !== nextState.selectedAdb?.path
   const previewStopped = Boolean(appState.value.previewDeviceSerial && !nextState.previewDeviceSerial)
+  const previewChanged = appState.value.previewDeviceSerial !== nextState.previewDeviceSerial
   appState.value = nextState
+  // The backend drops its ticket observation for these transitions; the displayed gate follows.
+  if (deviceChanged || adbChanged || previewChanged) ticketReading.value = null
   if (deviceChanged || adbChanged || previewStopped) {
     clearScreenshot()
     closePreviewDecoder()

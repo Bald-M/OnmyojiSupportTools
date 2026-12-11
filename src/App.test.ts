@@ -998,6 +998,30 @@ describe('desktop device workflow', () => {
     wrapper.unmount()
   })
 
+  it('takes a confirming frame after an unstable first reading and drops the reading when preview starts', async () => {
+    const reading = { source: '探索地图', matchesOneBelowFull: false, fullDistance: 0.01, oneBelowDistance: 0.3, referenceGap: 0.3, deviceSerial: readyState.activeDeviceSerial!, frameCapturedAt: Date.now(), expiresAt: Date.now() + 10_000 }
+    device.readTicketGauge
+      .mockResolvedValueOnce({ ...reading, verdict: 'unknown', reason: 'unstable', switchAllowed: false })
+      .mockResolvedValueOnce({ ...reading, verdict: 'full', reason: null, switchAllowed: true })
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue('activity-1')
+    await wrapper.get('#activity-config').trigger('change')
+
+    await wrapper.get('[data-testid="read-tickets"]').trigger('click')
+    await flushPromises()
+    await new Promise((resolve) => setTimeout(resolve, 650))
+    await flushPromises()
+    expect(device.captureScreen).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-testid="ticket-reading"]').text()).toContain('可切换到结界突破是')
+
+    await wrapper.get('[data-testid="preview-button"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ticket-reading"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('reads the ticket gauge on a second frame and marks stale evidence', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'Date'] })
     try {
