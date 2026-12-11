@@ -120,6 +120,15 @@ export interface ActivitySession {
   navigation: { from: PageRef; expected: PageRef; steps: number } | null; targetRuns: number
   completedRuns: number; nextOpponentIndex: number; attemptedOpponents: number[]; failedOpponents: number[]; consecutiveFailures: number; retryCount: number; pauseReason: { code: string; message: string } | null; lastSafeAction: SafeAction | null
   lastEvent: { kind: string; detail: string } | null
+  returnTo?: PageState | null
+  farmingLoop?: FarmingLoop | null
+}
+export type LoopPhase = 'exploration' | 'realmRaid'
+/** Hard exploration alternating with realm raid; finished phases' counts are added here. */
+export interface FarmingLoop {
+  explorationConfigId: string; raidConfigId: string; phase: LoopPhase
+  explorationTarget: number; raidRunsPerRound: number; maxMinutes: number
+  explorationRuns: number; raidRuns: number; raidRounds: number; ticketVerdict: TicketVerdict | null
 }
 export interface RecognitionResult {
   matchedPage: PageRef | null

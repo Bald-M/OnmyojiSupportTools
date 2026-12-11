@@ -36,6 +36,7 @@ import {
   resumeActivity,
   saveActivityConfig,
   startActivity,
+  startFarmingLoop,
   stopActivity,
   setClickSettings,
   deleteActivityConfig,
@@ -195,6 +196,35 @@ function pageFromKey(key: string): PageRef | null {
 }
 // Hard exploration spends no raid tickets, so its run budget is larger than realm raid's 30.
 const maxTargetRuns = computed(() => appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value)?.kind === 'hardExploration' ? 200 : 30)
+const loopExplorationConfigId = ref('')
+const loopRaidConfigId = ref('')
+const loopExplorationRuns = ref(30)
+const loopRaidRunsPerRound = ref(30)
+const loopMaxMinutes = ref(120)
+const loopExplorationConfigs = computed(() => appState.value.activityConfigs.filter((item) => item.kind === 'hardExploration'))
+const loopRaidConfigs = computed(() => appState.value.activityConfigs.filter((item) => item.kind === 'realmRaid'))
+const loopBudgetError = computed(() => {
+  const inRange = (value: number, maximum: number) => Number.isInteger(value) && value >= 1 && value <= maximum
+  return inRange(Number(loopExplorationRuns.value), 200) && inRange(Number(loopRaidRunsPerRound.value), 30) && inRange(Number(loopMaxMinutes.value), 600)
+    ? null
+    : '探索次数须为 1–200，每轮突破次数须为 1–30，总时长须为 1–600 分钟的整数。'
+})
+const farmingLoop = computed(() => appState.value.activitySession.farmingLoop ?? null)
+const loopTicketText = computed(() => {
+  const verdict = farmingLoop.value?.ticketVerdict
+  if (verdict === 'full') return '已满'
+  if (verdict === 'notFull') return '未满'
+  return verdict === 'unknown' ? '确认中或无法确定' : '—'
+})
+const loopTotals = computed(() => {
+  const loop = farmingLoop.value
+  if (!loop) return null
+  const current = appState.value.activitySession.completedRuns
+  return {
+    exploration: loop.explorationRuns + (loop.phase === 'exploration' ? current : 0),
+    raid: loop.raidRuns + (loop.phase === 'realmRaid' ? current : 0),
+  }
+})
 const targetRunsError = computed(() => {
   const value = Number(targetRuns.value)
   return Number.isInteger(value) && value >= 1 && value <= maxTargetRuns.value ? null : `请输入 1 到 ${maxTargetRuns.value} 的整数。`
@@ -756,6 +786,14 @@ function handleStartActivity() {
   }
   void runOperation('activity', () => startActivity(selectedConfigId.value, Number(targetRuns.value)), (session) => {
     appState.value.activitySession = session; resumePreview.value = null; scheduleActivityStep(); setStatus('success', '活动任务已开始。')
+  })
+}
+
+function handleStartFarmingLoop() {
+  if (!loopExplorationConfigId.value || !loopRaidConfigId.value) { setStatus('error', '请先选择困难第 28 章探索配置和结界突破配置。'); return }
+  if (loopBudgetError.value) { setStatus('error', loopBudgetError.value); return }
+  void runOperation('activity', () => startFarmingLoop(loopExplorationConfigId.value, loopRaidConfigId.value, Number(loopExplorationRuns.value), Number(loopRaidRunsPerRound.value), Number(loopMaxMinutes.value)), (session) => {
+    appState.value.activitySession = session; resumePreview.value = null; scheduleActivityStep(); setStatus('success', '绘卷循环已开始。')
   })
 }
 
@@ -1532,6 +1570,37 @@ onBeforeUnmount(() => {
             <button class="button secondary" type="button" :disabled="appState.activitySession.status === 'idle' || Boolean(busy)" @click="handleStopActivity">停止</button>
           </div>
           <p class="safety-note">本工具不承诺规避或绕过游戏检测、风控或服务条款；请遵守适用规则。</p>
+        </div>
+        <div class="activity-card">
+          <h3>绘卷循环</h3>
+          <p class="safety-note">困难第 28 章探索与结界突破交替：每刷完一章回到探索地图读取挑战券，连续两帧确认已满才切到结界突破；本轮突破完成后返回探索地图继续探索。券数无法确定、页面不明或超出预算时暂停。不会购买体力、挑战券，也不会捐献绘卷。</p>
+          <label for="loop-exploration-config">困难第 28 章探索配置</label>
+          <select id="loop-exploration-config" v-model="loopExplorationConfigId" :disabled="appState.activitySession.status !== 'idle'">
+            <option value="" disabled>选择探索配置</option>
+            <option v-for="config in loopExplorationConfigs" :key="config.id" :value="config.id">{{ config.name }}</option>
+          </select>
+          <label for="loop-raid-config">结界突破配置</label>
+          <select id="loop-raid-config" v-model="loopRaidConfigId" :disabled="appState.activitySession.status !== 'idle'">
+            <option value="" disabled>选择结界突破配置</option>
+            <option v-for="config in loopRaidConfigs" :key="config.id" :value="config.id">{{ config.name }}</option>
+          </select>
+          <label for="loop-exploration-runs">探索成功次数上限</label>
+          <input id="loop-exploration-runs" v-model.number="loopExplorationRuns" type="number" min="1" max="200" step="1" />
+          <label for="loop-raid-runs">每轮突破成功次数</label>
+          <input id="loop-raid-runs" v-model.number="loopRaidRunsPerRound" type="number" min="1" max="30" step="1" />
+          <label for="loop-max-minutes">总时长上限（分钟）</label>
+          <input id="loop-max-minutes" v-model.number="loopMaxMinutes" type="number" min="1" max="600" step="1" />
+          <p v-if="loopBudgetError" class="field-error" role="alert">{{ loopBudgetError }}</p>
+          <dl v-if="farmingLoop && loopTotals" class="frame-meta">
+            <div><dt>当前阶段</dt><dd>{{ farmingLoop.phase === 'exploration' ? '困难第 28 章探索' : '结界突破' }}</dd></div>
+            <div><dt>探索成功</dt><dd>{{ loopTotals.exploration }} / {{ farmingLoop.explorationTarget }}</dd></div>
+            <div><dt>突破成功</dt><dd>{{ loopTotals.raid }}（第 {{ farmingLoop.raidRounds }} 轮）</dd></div>
+            <div><dt>挑战券</dt><dd>{{ loopTicketText }}</dd></div>
+          </dl>
+          <div class="activity-actions">
+            <button data-testid="farming-loop-start" class="button primary" type="button" :disabled="appState.activitySession.status !== 'idle' || Boolean(busy)" @click="handleStartFarmingLoop">开始循环</button>
+          </div>
+          <p class="safety-note">暂停、恢复和停止使用上方“任务控制”中的按钮。</p>
         </div>
         <div class="activity-card">
           <h3>挑战券门禁</h3>

@@ -1383,7 +1383,7 @@ pub fn recognize_popup<'a>(
     Ok((matches.len() == 1).then(|| matches[0]))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TicketVerdict {
     NotFull,
@@ -1410,6 +1410,21 @@ pub enum TicketUnknownReason {
     Unstable,
     /// Only one frame has been read; a second frame must agree.
     AwaitingConfirmation,
+}
+
+impl TicketUnknownReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::FrameMismatch => "截图尺寸或方向与配置不符",
+            Self::PageUnknown => "当前页面不是已校准的来源页面",
+            Self::PageAmbiguous => "多个来源页面同时匹配",
+            Self::NotCalibrated => "该来源页面缺少满额或满额前一张读数",
+            Self::Occluded => "券数显示被遮挡",
+            Self::LowConfidence => "读数置信度不足",
+            Self::Unstable => "连续两帧读数不一致",
+            Self::AwaitingConfirmation => "只读到一帧，等待第二帧确认",
+        }
+    }
 }
 
 /// One frame's ticket counter judgement. Distances are normalized 4×4 feature distances.
@@ -1811,8 +1826,150 @@ pub struct ActivitySession {
     pub pause_reason: Option<PauseReason>,
     pub last_safe_action: Option<SafeAction>,
     pub last_event: Option<TaskEvent>,
+    /// While set, only this page belongs to the flow: every other page navigates toward it.
+    #[serde(default)]
+    pub return_to: Option<PageState>,
+    #[serde(default)]
+    pub farming_loop: Option<FarmingLoop>,
     #[serde(skip)]
     recent_clicks: VecDeque<ClickRecord>,
+}
+
+/// Longest total run time of a farming loop, in minutes.
+pub const FARMING_LOOP_MAX_MINUTES: u32 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LoopPhase {
+    Exploration,
+    RealmRaid,
+}
+
+/// Hard exploration alternating with realm raid inside one activity session. The session's own
+/// counters belong to the current phase; finished phases are added here.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FarmingLoop {
+    pub exploration_config_id: String,
+    pub raid_config_id: String,
+    pub phase: LoopPhase,
+    pub exploration_target: u32,
+    pub raid_runs_per_round: u32,
+    pub max_minutes: u32,
+    pub exploration_runs: u32,
+    pub raid_runs: u32,
+    pub raid_rounds: u32,
+    /// The last confirmed or pending ticket verdict read at the explore map.
+    #[serde(default)]
+    pub ticket_verdict: Option<TicketVerdict>,
+}
+
+impl FarmingLoop {
+    pub fn new(
+        exploration_config_id: String,
+        raid_config_id: String,
+        exploration_target: u32,
+        raid_runs_per_round: u32,
+        max_minutes: u32,
+    ) -> Result<Self, AppError> {
+        if !(1..=EXPLORATION_MAX_TARGET_RUNS).contains(&exploration_target)
+            || !(1..=30).contains(&raid_runs_per_round)
+            || !(1..=FARMING_LOOP_MAX_MINUTES).contains(&max_minutes)
+        {
+            return Err(AppError::new(
+                "FARMING_LOOP_BUDGET_INVALID",
+                format!(
+                    "探索次数须为 1–{EXPLORATION_MAX_TARGET_RUNS}，每轮突破次数须为 1–30，总时长须为 1–{FARMING_LOOP_MAX_MINUTES} 分钟"
+                ),
+                "请设置有限的运行预算",
+            ));
+        }
+        Ok(Self {
+            exploration_config_id,
+            raid_config_id,
+            phase: LoopPhase::Exploration,
+            exploration_target,
+            raid_runs_per_round,
+            max_minutes,
+            exploration_runs: 0,
+            raid_runs: 0,
+            raid_rounds: 0,
+            ticket_verdict: None,
+        })
+    }
+}
+
+/// Checks that two configurations can form a farming loop: both calibrated on the same frame,
+/// the exploration one with a ticket gauge, and each able to return to the explore map from the
+/// page where its phase ends.
+pub fn validate_farming_loop(
+    exploration: &ActivityConfig,
+    raid: &ActivityConfig,
+) -> Result<(), AppError> {
+    exploration.validate()?;
+    raid.validate()?;
+    let invalid = |message: &str, recovery: &str| {
+        Err(AppError::new(
+            "FARMING_LOOP_CONFIG_INVALID",
+            message,
+            recovery,
+        ))
+    };
+    if exploration.kind != ActivityKind::HardExploration || raid.kind != ActivityKind::RealmRaid {
+        return invalid(
+            "绘卷循环需要一个困难第 28 章探索配置和一个结界突破配置",
+            "请分别选择两种类型的配置",
+        );
+    }
+    if exploration.frame != raid.frame {
+        return invalid(
+            "两份配置的截图尺寸或方向不同",
+            "请在同一模拟器分辨率下校准两份配置",
+        );
+    }
+    if exploration.ticket_gauge.is_none() {
+        return invalid(
+            "探索配置尚未校准挑战券门禁",
+            "请在探索配置的挑战券门禁中校准探索地图来源",
+        );
+    }
+    let has_explore_map = |config: &ActivityConfig| {
+        config
+            .states
+            .iter()
+            .any(|profile| profile.state == PageState::StageEntry)
+    };
+    if !has_explore_map(exploration) || !has_explore_map(raid) {
+        return invalid(
+            "两份配置都需要校准探索地图页面",
+            "请在两份配置中校准探索地图",
+        );
+    }
+    let returns = |config: &ActivityConfig, from: PageState| {
+        next_navigation_step(config, &PageRef::State(from), &[PageState::StageEntry]).is_some()
+    };
+    if !returns(exploration, PageState::ChapterEntry) {
+        return invalid(
+            "探索配置缺少从章节弹窗回到探索地图的跳转",
+            "请在探索配置中添加跳转：章节弹窗 → 探索地图（框选关闭按钮）",
+        );
+    }
+    if !returns(raid, PageState::Challenge) {
+        return invalid(
+            "结界突破配置缺少从九宫格回到探索地图的跳转",
+            "请在结界突破配置中添加跳转：结界突破九宫格 → 探索地图（框选返回按钮）",
+        );
+    }
+    Ok(())
+}
+
+/// Pages the session must reach next: the return page while one is set, otherwise the pages
+/// the activity flow allows after the current one.
+pub fn session_targets(kind: ActivityKind, session: &ActivitySession) -> Vec<PageState> {
+    match session.return_to {
+        Some(page) => vec![page],
+        None => navigation_targets(kind, session.current_state),
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -1847,6 +2004,8 @@ impl ActivitySession {
             pause_reason: None,
             last_safe_action: None,
             last_event: None,
+            return_to: None,
+            farming_loop: None,
             recent_clicks: VecDeque::new(),
         }
     }
@@ -1898,6 +2057,8 @@ impl ActivitySession {
                 kind: "started".into(),
                 detail: "activity session started".into(),
             }),
+            return_to: None,
+            farming_loop: None,
             recent_clicks: VecDeque::new(),
         })
     }
@@ -1980,6 +2141,15 @@ impl ActivitySession {
             return Some(format!("重复点击：{}/{}", click.label(), other.label()));
         }
         None
+    }
+
+    /// Whether the session runs on `config_id`, including the other phase of a farming loop.
+    pub fn uses_config(&self, config_id: &str) -> bool {
+        self.config_id == config_id
+            || self.farming_loop.as_ref().is_some_and(|farming_loop| {
+                farming_loop.exploration_config_id == config_id
+                    || farming_loop.raid_config_id == config_id
+            })
     }
 
     pub fn record_click(&mut self, click: ClickRecord) {
