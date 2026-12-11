@@ -1543,6 +1543,19 @@ impl DeviceManager {
                 state.activity_session.clone(),
             )
         };
+        let loop_expired = {
+            let state = self.state.read().await;
+            state
+                .loop_deadline
+                .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
+        };
+        if loop_expired {
+            return Err(AppError::new(
+                "ACTIVITY_RESUME_INVALID",
+                "绘卷循环已达到总时长上限，不能恢复",
+                "请停止后重新开始循环",
+            ));
+        }
         let bytes = self.capture_screen().await?;
         let config = {
             let state = self.state.read().await;
@@ -1619,6 +1632,7 @@ impl DeviceManager {
         }
         state.activity_session = resumed;
         state.capture_failures = 0;
+        state.ticket_waits = 0;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         state.navigation_deadline = None;
         state.stable_wait = None;
@@ -2088,7 +2102,8 @@ impl DeviceManager {
             };
             // A finished chapter or raid round returns to the explore map, where the loop reads
             // the ticket gauge and picks the next phase; nothing is tapped on this page.
-            let phase_ended = (page == crate::activity::PageState::ChapterEntry
+            let phase_ended = (session.status != TaskStatus::Paused
+                && page == crate::activity::PageState::ChapterEntry
                 && in_loop_phase(LoopPhase::Exploration)
                 && session.last_safe_action == Some(SafeAction::ExplorationChapterEnd))
                 || (session.status == TaskStatus::Completed && in_loop_phase(LoopPhase::RealmRaid));
@@ -2255,11 +2270,11 @@ impl DeviceManager {
     async fn farming_loop_checkpoint(&self, bytes: &[u8]) -> Result<ActivitySession, AppError> {
         let farming_loop = {
             let state = self.state.read().await;
-            state
-                .activity_session
-                .farming_loop
-                .clone()
-                .expect("checked farming loop")
+            match state.activity_session.farming_loop.clone() {
+                Some(farming_loop) => farming_loop,
+                // Stopped while this step ran.
+                None => return Ok(state.activity_session.clone()),
+            }
         };
         if farming_loop.phase == LoopPhase::RealmRaid {
             return self.switch_loop_phase(LoopPhase::Exploration, bytes).await;
@@ -2276,16 +2291,25 @@ impl DeviceManager {
             }
         };
         let evaluation = &reading.evaluation;
-        {
-            let mut state = self.state.write().await;
-            if let Some(farming_loop) = state.activity_session.farming_loop.as_mut() {
-                farming_loop.ticket_verdict = Some(evaluation.verdict);
-            }
+        let mut state = self.state.write().await;
+        // A pause, stop or resume while the gauge was read owns the session now.
+        let session = &mut state.activity_session;
+        let unchanged = session.status == TaskStatus::Navigating
+            && session.return_to == Some(crate::activity::PageState::StageEntry)
+            && session
+                .farming_loop
+                .as_ref()
+                .is_some_and(|item| item.phase == LoopPhase::Exploration);
+        if !unchanged {
+            return Ok(session.clone());
+        }
+        if let Some(farming_loop) = session.farming_loop.as_mut() {
+            farming_loop.ticket_verdict = Some(evaluation.verdict);
         }
         if reading.switch_allowed {
+            drop(state);
             return self.switch_loop_phase(LoopPhase::RealmRaid, bytes).await;
         }
-        let mut state = self.state.write().await;
         if evaluation.verdict == TicketVerdict::NotFull {
             let session = &mut state.activity_session;
             session.return_to = None;
@@ -2311,10 +2335,10 @@ impl DeviceManager {
         let reason = evaluation
             .reason
             .map_or("读数已过期", TicketUnknownReason::message);
-        drop(state);
-        Ok(self
-            .pause_activity(&format!("无法确定挑战券张数：{reason}"))
-            .await)
+        state.pause_activity_session(&format!("无法确定挑战券张数：{reason}"));
+        state.activity_deadline = None;
+        state.stable_wait = None;
+        Ok(state.activity_session.clone())
     }
 
     /// Hands the session to the other loop phase at the explore map after both configurations
@@ -2326,11 +2350,9 @@ impl DeviceManager {
     ) -> Result<ActivitySession, AppError> {
         let (farming_loop, exploration, raid) = {
             let state = self.state.read().await;
-            let farming_loop = state
-                .activity_session
-                .farming_loop
-                .clone()
-                .expect("checked farming loop");
+            let Some(farming_loop) = state.activity_session.farming_loop.clone() else {
+                return Ok(state.activity_session.clone());
+            };
             let find = |id: &str| {
                 state
                     .config
@@ -2439,6 +2461,20 @@ impl DeviceManager {
                 ..
             } = &mut *state;
             session.current_page = Some(recognized.clone());
+            // Exploration that reaches the explore map other than by entering it from the
+            // checkpoint (for example after the user closed the chapter popup while paused)
+            // reads the tickets there before entering the chapter again.
+            let explore_map = crate::activity::PageState::StageEntry;
+            if recognized == PageRef::State(explore_map)
+                && session.return_to.is_none()
+                && session.current_state != Some(explore_map)
+                && session
+                    .farming_loop
+                    .as_ref()
+                    .is_some_and(|item| item.phase == LoopPhase::Exploration)
+            {
+                session.return_to = Some(explore_map);
+            }
             let in_flow = match (recognized.clone(), session.return_to) {
                 (PageRef::State(page), Some(target)) => page == target,
                 (PageRef::State(page), None) => {
@@ -8819,5 +8855,110 @@ mod tests {
         let paused = manager.state.read().await.activity_session.clone();
         assert_eq!(paused.status, TaskStatus::Paused);
         assert!(paused.pause_reason.unwrap().message.contains("已修改"));
+    }
+
+    /// A started farming loop whose runner answers captures with `frames` in order, each followed
+    /// by a tap reply when its flag is set.
+    async fn loop_manager(frames: &[(Vec<u8>, bool)]) -> (DeviceManager, Arc<FakeRunner>) {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        for (frame, tap) in frames {
+            outputs.push(success_bytes(frame));
+            if *tap {
+                outputs.push(success(""));
+            }
+        }
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager =
+            DeviceManager::with_runner(directory.keep().join("loop.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(loop_exploration_config())
+            .await
+            .unwrap();
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+        (manager, runner)
+    }
+
+    #[tokio::test]
+    async fn farming_loop_can_resume_after_an_unconfirmed_ticket_pause() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let frames = [
+            full(),
+            below(),
+            full(),
+            below(),
+            full(),
+            full(),
+            full(),
+            full(),
+        ];
+        let (manager, runner) = loop_manager(&frames.map(|frame| (frame, false))).await;
+        for _ in 0..5 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(
+            manager.state.read().await.activity_session.status,
+            TaskStatus::Paused
+        );
+
+        manager.resume_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+
+        assert_eq!(session.config_id, "raid");
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_reads_tickets_again_when_resumed_on_the_explore_map_mid_chapter() {
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let chapter = exploration_page(PageState::ChapterEntry);
+        // Continue, tap the chapter 28 entry and the chapter popup's explore button, then the
+        // user pauses, closes the popup and resumes on the explore map.
+        let frames = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (chapter, true),
+            (below(), false),
+            (below(), false),
+            (below(), false),
+        ];
+        let (manager, runner) = loop_manager(&frames).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(swipe_count(&runner).await, 2);
+        manager.pause_activity("用户暂停").await;
+
+        manager.resume_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+
+        assert_eq!(
+            swipe_count(&runner).await,
+            2,
+            "no tap before the tickets are read"
+        );
+        assert_eq!(session.return_to, None);
+        assert_eq!(session.current_state, Some(PageState::StageEntry));
+        assert_eq!(
+            session.farming_loop.unwrap().ticket_verdict,
+            Some(TicketVerdict::NotFull)
+        );
     }
 }
