@@ -46,6 +46,10 @@ const BUNDLED_ADB_DISTRIBUTION_JSON: &str = include_str!("../adb-distribution.js
 const MAX_ADB_SERVER_STATUS_BYTES: usize = 1024 * 1024;
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const STABLE_WAIT_LIMIT: Duration = Duration::from_secs(10);
+/// How long frames that match no single page may follow a sent tap before the task pauses.
+/// Taps start in-game transitions (battle entry, result animations) whose frames belong to
+/// no calibrated page; no input is sent while waiting.
+const TRANSITION_GRACE: Duration = Duration::from_secs(30);
 
 #[async_trait]
 trait ActivityRuntime: Send + Sync {
@@ -398,6 +402,10 @@ struct RuntimeState {
     activity_deadline: Option<tokio::time::Instant>,
     navigation_deadline: Option<tokio::time::Instant>,
     stable_wait: Option<StableWait>,
+    /// Runtime clock of the first unrecognized frame in the current run of them after a tap.
+    unrecognized_since: Option<tokio::time::Instant>,
+    /// Whether the task has sent a tap since it started, switched loop phase or resumed.
+    tapped_since_resume: bool,
     handled_popups: u8,
     /// Consecutive failed or invalid captures in the activity session. Unlike the
     /// shared `retry_count`, any valid capture resets it, so isolated black frames
@@ -478,6 +486,8 @@ impl RuntimeState {
             self.activity_deadline = None;
         }
         self.stable_wait = None;
+        self.unrecognized_since = None;
+        self.tapped_since_resume = false;
     }
 
     /// Resets per-step runtime state and applies `config`'s timing when a session or loop phase
@@ -491,6 +501,8 @@ impl RuntimeState {
         self.activity_deadline = Some(now + Duration::from_secs(60));
         self.navigation_deadline = None;
         self.stable_wait = None;
+        self.unrecognized_since = None;
+        self.tapped_since_resume = false;
         self.handled_popups = 0;
         self.capture_failures = 0;
         self.ticket_waits = 0;
@@ -1513,6 +1525,8 @@ impl DeviceManager {
         state.pause_activity_session(reason);
         state.activity_deadline = None;
         state.stable_wait = None;
+        state.unrecognized_since = None;
+        state.tapped_since_resume = false;
         state.activity_session.clone()
     }
 
@@ -1524,6 +1538,8 @@ impl DeviceManager {
         state.loop_deadline = None;
         state.navigation_deadline = None;
         state.stable_wait = None;
+        state.unrecognized_since = None;
+        state.tapped_since_resume = false;
         state.handled_popups = 0;
         state.activity_session.clone()
     }
@@ -1647,6 +1663,8 @@ impl DeviceManager {
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         state.navigation_deadline = None;
         state.stable_wait = None;
+        state.unrecognized_since = None;
+        state.tapped_since_resume = false;
         Ok(state.activity_session.clone())
     }
 
@@ -1819,6 +1837,7 @@ impl DeviceManager {
             }
             let mut state = self.state.write().await;
             state.activity_session.record_click(click);
+            state.tapped_since_resume = true;
             return Ok(state.activity_session.clone());
         }
         for condition in config.pause_conditions() {
@@ -1839,6 +1858,21 @@ impl DeviceManager {
             );
         }
         let Some(recognized) = recognition.matched_page else {
+            let mut state = self.state.write().await;
+            let now = self.activity_runtime.now();
+            // Taps start in-game transitions. Until the task has tapped since it started or
+            // resumed, an unrecognized frame pauses at once.
+            if state.tapped_since_resume {
+                let since = *state.unrecognized_since.get_or_insert(now);
+                if now.saturating_duration_since(since) < TRANSITION_GRACE {
+                    state.activity_session.last_event = Some(TaskEvent {
+                        kind: "waitingForTransition".into(),
+                        detail: recognition.reason.clone().unwrap_or_default(),
+                    });
+                    return Ok(state.activity_session.clone());
+                }
+            }
+            drop(state);
             return Ok(self
                 .pause_activity(
                     recognition
@@ -1848,6 +1882,18 @@ impl DeviceManager {
                 )
                 .await);
         };
+        {
+            let mut state = self.state.write().await;
+            state.unrecognized_since = None;
+            let session = &mut state.activity_session;
+            if session
+                .last_event
+                .as_ref()
+                .is_some_and(|event| event.kind == "waitingForTransition")
+            {
+                session.last_event = None;
+            }
+        }
         let page = match self
             .navigate_activity(&config, &bytes, recognized, &mut previous_wait)
             .await?
@@ -2204,6 +2250,7 @@ impl DeviceManager {
             let mut state = self.state.write().await;
             state.activity_session.retry_count = 0;
             state.activity_session.record_click(click);
+            state.tapped_since_resume = true;
             state.activity_session.last_safe_action = Some(action_key.clone());
             let runtime = &mut *state;
             runtime
@@ -2356,6 +2403,8 @@ impl DeviceManager {
         state.pause_activity_session(&format!("无法确定挑战券张数：{reason}"));
         state.activity_deadline = None;
         state.stable_wait = None;
+        state.unrecognized_since = None;
+        state.tapped_since_resume = false;
         Ok(state.activity_session.clone())
     }
 
@@ -2636,6 +2685,7 @@ impl DeviceManager {
         state.activity_session.status = TaskStatus::Navigating;
         state.activity_session.retry_count = 0;
         state.activity_session.record_click(click);
+        state.tapped_since_resume = true;
         let action = SafeAction::Navigation(edge.to);
         state.activity_session.last_safe_action = Some(action.clone());
         let runtime = &mut *state;
@@ -3556,7 +3606,7 @@ mod tests {
         ActivityRuntime, AdbCandidate, AdbServerIdentity, AdbServerProbe, AdbServerStatusProto,
         AdbSource, AppError, BundledAdbDistribution, BundledAdbFile, CommandOutput, CommandRunner,
         ConnectEndpoint, DeviceManager, DeviceStatus, DeviceSummary, DiscoveredMuMuInstance,
-        LocalEmulatorDiscovery, MuMuDiscovery, Point, enrich_devices,
+        LocalEmulatorDiscovery, MuMuDiscovery, Point, TRANSITION_GRACE, enrich_devices,
         ensure_bundled_server_port_available, ensure_success, ensure_visible_frame, parse_devices,
         parse_endpoint, query_adb_server_identity, select_initial_adb, strings,
         validate_bundled_adb_files, validate_png,
@@ -6594,18 +6644,128 @@ mod tests {
         assert_eq!(taps, 3);
     }
 
+    /// Starts a hard exploration task on a fake clock; `frames` pairs each capture with
+    /// whether a tap follows it.
+    async fn exploration_on_fake_clock(
+        directory: &tempfile::TempDir,
+        frames: &[(Vec<u8>, bool)],
+    ) -> (DeviceManager, Arc<FakeRunner>, Arc<FakeActivityRuntime>) {
+        let pages = exploration_pages();
+        let mut outputs = Vec::new();
+        for (frame, tapped) in frames {
+            outputs.push(success_bytes(frame));
+            if *tapped {
+                outputs.push(success(""));
+            }
+        }
+        let runtime = Arc::new(FakeActivityRuntime::new(5));
+        let (manager, runner) = navigation_session(
+            directory,
+            exploration_config(&pages),
+            outputs,
+            Some(runtime.clone()),
+        )
+        .await;
+        (manager, runner, runtime)
+    }
+
     #[tokio::test]
     async fn hard_exploration_pauses_without_input_on_an_unknown_frame() {
+        let directory = tempfile::tempdir().unwrap();
         let pages = exploration_pages();
-        let config = exploration_config(&pages);
-        let mut frames: Vec<_> = pages[..4].iter().map(|(_, png)| png.clone()).collect();
-        frames.push(solid_png([128, 128, 128]));
+        let unknown = solid_png([128, 128, 128]);
+        let mut frames: Vec<_> = pages[..4]
+            .iter()
+            .map(|(_, png)| (png.clone(), true))
+            .collect();
+        frames.push((unknown.clone(), false));
+        frames.push((unknown.clone(), false));
+        frames.push((unknown, false));
+        let (manager, runner, runtime) = exploration_on_fake_clock(&directory, &frames).await;
+        for _ in 0..4 {
+            manager.advance_activity().await.unwrap();
+        }
 
-        let (session, taps) =
-            run_exploration_until_pause("exploration-unknown.json", config, &frames).await;
+        // After a tap, an unknown frame is a transition: wait without input.
+        let waiting = manager.advance_activity().await.unwrap();
+        assert_ne!(waiting.status, TaskStatus::Paused);
+        assert_eq!(
+            waiting.last_event.map(|event| event.kind),
+            Some("waitingForTransition".to_owned())
+        );
 
+        runtime.advance(TRANSITION_GRACE - Duration::from_millis(1));
+        let still_waiting = manager.advance_activity().await.unwrap();
+        assert_ne!(still_waiting.status, TaskStatus::Paused);
+
+        // Still unknown once the grace window has passed: pause, still without input.
+        runtime.advance(Duration::from_millis(1));
+        let session = manager.advance_activity().await.unwrap();
         assert_eq!(session.status, TaskStatus::Paused);
-        assert_eq!(taps, 4);
+        assert_eq!(session.pause_reason.unwrap().message, "lowConfidence");
+        assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_frame_pauses_at_once_before_any_tap_and_right_after_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let unknown = solid_png([128, 128, 128]);
+        let (manager, runner, _) =
+            exploration_on_fake_clock(&directory, &[(unknown.clone(), false)]).await;
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(session.pause_reason.unwrap().message, "lowConfidence");
+        assert_eq!(swipe_count(&runner).await, 0);
+
+        let directory = tempfile::tempdir().unwrap();
+        let pages = exploration_pages();
+        let frames = [
+            (pages[0].1.clone(), true),
+            (pages[1].1.clone(), false),
+            (unknown, false),
+        ];
+        let (manager, runner, _) = exploration_on_fake_clock(&directory, &frames).await;
+        manager.advance_activity().await.unwrap();
+        manager.pause_activity("用户暂停").await;
+        manager.resume_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(session.pause_reason.unwrap().message, "lowConfidence");
+        assert_eq!(swipe_count(&runner).await, 1);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_continues_when_a_page_follows_the_transition_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let pages = exploration_pages();
+        let unknown = solid_png([128, 128, 128]);
+        let mut frames: Vec<_> = pages[..4]
+            .iter()
+            .map(|(_, png)| (png.clone(), true))
+            .collect();
+        frames.push((unknown.clone(), false));
+        frames.push((pages[4].1.clone(), true));
+        frames.push((unknown, false));
+        let (manager, runner, runtime) = exploration_on_fake_clock(&directory, &frames).await;
+        for _ in 0..5 {
+            manager.advance_activity().await.unwrap();
+        }
+        runtime.advance(TRANSITION_GRACE - Duration::from_secs(1));
+
+        let ready = manager.advance_activity().await.unwrap();
+        assert_ne!(ready.status, TaskStatus::Paused);
+        assert_eq!(ready.current_state, Some(PageState::BattleReady));
+        assert_ne!(
+            ready.last_event.map(|event| event.kind),
+            Some("waitingForTransition".to_owned())
+        );
+        assert_eq!(swipe_count(&runner).await, 5);
+
+        // A recognized page restarts the window, so the next transition gets a full one.
+        runtime.advance(Duration::from_secs(5));
+        let next = manager.advance_activity().await.unwrap();
+        assert_ne!(next.status, TaskStatus::Paused);
+        assert_eq!(swipe_count(&runner).await, 5);
     }
 
     #[tokio::test]
@@ -8346,15 +8506,24 @@ mod tests {
                 press_duration: None,
                 page: Some(scope),
             });
-            let mut outputs = vec![frame(gray_png(120)), tap(), frame(popup_png)];
+            let mut outputs = vec![frame(gray_png(120)), tap(), frame(popup_png.clone())];
             if closed {
                 outputs.push(tap());
+            } else {
+                outputs.push(frame(popup_png));
             }
-            let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+            let runtime = Arc::new(FakeActivityRuntime::new(5));
+            let (manager, runner) =
+                navigation_session(&directory, config, outputs, Some(runtime.clone())).await;
             manager.advance_activity().await.unwrap();
             let session = manager.advance_activity().await.unwrap();
-            assert_eq!(session.status == TaskStatus::Paused, !closed);
+            assert_ne!(session.status, TaskStatus::Paused);
             if !closed {
+                // Out of scope the popup is an unknown frame: it outlasts the transition
+                // window and pauses without closing it.
+                runtime.advance(TRANSITION_GRACE);
+                let session = manager.advance_activity().await.unwrap();
+                assert_eq!(session.status, TaskStatus::Paused);
                 assert_eq!(session.pause_reason.unwrap().message, "lowConfidence");
             }
             assert_eq!(swipe_count(&runner).await, if closed { 2 } else { 1 });

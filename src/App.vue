@@ -1583,7 +1583,7 @@ onBeforeUnmount(() => {
             <div><dt>当前页面</dt><dd>{{ pageRefLabel(appState.activitySession.currentPage) }}</dd></div>
             <div><dt>页面跳转</dt><dd>{{ appState.activitySession.navigation ? `第 ${appState.activitySession.navigation.steps} 步 → ${pageRefLabel(appState.activitySession.navigation.expected)}` : '—' }}</dd></div>
             <div><dt>重试</dt><dd>{{ appState.activitySession.retryCount }} / 3</dd></div>
-            <div><dt>画面</dt><dd>{{ appState.activitySession.lastEvent?.kind === 'waitingForStableFrame' ? '等待稳定' : '—' }}</dd></div>
+            <div><dt>画面</dt><dd>{{ appState.activitySession.lastEvent?.kind === 'waitingForStableFrame' ? '等待稳定' : appState.activitySession.lastEvent?.kind === 'waitingForTransition' ? '等待过场' : '—' }}</dd></div>
             <div><dt>暂停原因</dt><dd>{{ appState.activitySession.pauseReason?.message || '—' }}</dd></div>
           </dl>
           <div class="activity-actions">
