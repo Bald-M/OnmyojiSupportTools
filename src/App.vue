@@ -101,6 +101,7 @@ let activityTimer: number | null = null
 let tapCountdownTimer: number | null = null
 const tapCountdown = ref(0)
 const activityName = ref('结界突破')
+const newConfigKind = ref<'realmRaid' | 'hardExploration'>('realmRaid')
 const popupName = ref('悬赏邀请')
 const selectedConfigId = ref('')
 const selectedCalibrationState = ref<PageState>('activityEntry')
@@ -148,10 +149,15 @@ const pageLabels: Record<PageState, string> = {
   reward: '胜利奖励',
   defeat: '失败结算',
   returnChallenge: '返回挑战页',
+  chapterEntry: '困难第 28 章弹窗',
+  chapterMap: '章节内地图',
 }
 const realmRaidStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'opponent', 'battleReady', 'battling', 'reward', 'defeat']
 const genericStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'battling', 'reward', 'returnChallenge']
-const calibrationStates = computed(() => draftConfig.value?.kind === 'generic' ? genericStates : realmRaidStates)
+const explorationStates: PageState[] = ['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward']
+const draftKind = computed(() => draftConfig.value?.kind ?? newConfigKind.value)
+const calibrationStates = computed(() => ({ generic: genericStates, realmRaid: realmRaidStates, hardExploration: explorationStates })[draftKind.value])
+const currentPageLabels = computed<Record<PageState, string>>(() => draftKind.value === 'hardExploration' ? { ...pageLabels, stageEntry: '探索地图第 28 章入口' } : pageLabels)
 const targetRunsError = computed(() => {
   const value = Number(targetRuns.value)
   return Number.isInteger(value) && value >= 1 && value <= 30 ? null : '请输入 1 到 30 的整数。'
@@ -287,13 +293,14 @@ function clearScreenshot() {
 function ensureDraft(): ActivityConfig | null {
   if (draftConfig.value) return draftConfig.value
   if (!imageSize.width || !imageSize.height) return null
+  const exploration = newConfigKind.value === 'hardExploration'
   draftConfig.value = {
-    version: 1, id: window.crypto.randomUUID(), name: activityName.value, kind: 'realmRaid',
+    version: 1, id: window.crypto.randomUUID(), name: activityName.value, kind: newConfigKind.value,
     frame: { width: imageSize.width, height: imageSize.height, orientation: imageSize.width >= imageSize.height ? 'landscape' : 'portrait' },
-    states: realmRaidStates.map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
+    states: (exploration ? explorationStates : realmRaidStates).map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
     knownPopups: [], matching: { threshold: 0.9, minimumMargin: 0.08 },
     clickDelay: { minimumMs: 300, maximumMs: 900 }, pressDuration: { minimumMs: 45, maximumMs: 120 },
-    realmRaid: {
+    realmRaid: exploration ? null : {
       opponents: [],
       refresh: { features: [], action: null },
       progressRewards: [],
@@ -301,6 +308,7 @@ function ensureDraft(): ActivityConfig | null {
       failureLimit: 3,
       pauseConditions: [],
     },
+    exploration: exploration ? { chapterEntry: [], chapterRequirements: [], targets: [], pauseConditions: [] } : null,
     ticketGauge: null,
   }
   return draftConfig.value
@@ -334,7 +342,7 @@ function addCalibrationFeature() {
   if (!rect || !draft) { setStatus('error', '请先在当前截图上框选识别区域。'); return }
   void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
     draft.states.find((item) => item.state === selectedCalibrationState.value)?.features.push(feature)
-    setStatus('success', `已为${pageLabels[selectedCalibrationState.value]}添加不可逆视觉特征。`)
+    setStatus('success', `已为${currentPageLabels.value[selectedCalibrationState.value]}添加不可逆视觉特征。`)
   })
 }
 
@@ -343,7 +351,7 @@ function setCalibrationAction() {
   if (!rect || !draft) { setStatus('error', '请先框选安全动作区域。'); return }
   const profile = draft.states.find((item) => item.state === selectedCalibrationState.value)
   if (profile) profile.action = rect
-  setStatus('success', `已设置${pageLabels[selectedCalibrationState.value]}动作区域。`)
+  setStatus('success', `已设置${currentPageLabels.value[selectedCalibrationState.value]}动作区域。`)
 }
 
 function addRealmRaidOpponentAction() {
@@ -405,12 +413,48 @@ function addAttackRequirement() {
   })
 }
 
+function addExplorationChapterEntryFeature() {
+  const rect = selectedRect(); const exploration = ensureDraft()?.exploration
+  if (!rect || !exploration) { setStatus('error', '请在探索地图上框选“第二十八章”入口。'); return }
+  void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
+    exploration.chapterEntry.push(feature)
+    setStatus('success', '已添加第 28 章入口特征。')
+  })
+}
+
+function addExplorationChapterRequirement() {
+  const rect = selectedRect(); const exploration = ensureDraft()?.exploration
+  if (!rect || !exploration) { setStatus('error', '请在困难第 28 章弹窗上框选章节名或“困难”选中标志。'); return }
+  void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
+    exploration.chapterRequirements.push(feature)
+    setStatus('success', `已添加第 ${exploration.chapterRequirements.length} 项章节门禁特征。`)
+  })
+}
+
+function addExplorationTarget() {
+  const rect = selectedRect(); const exploration = ensureDraft()?.exploration
+  if (!rect || !exploration) { setStatus('error', '请先框选普通目标的点击区域。'); return }
+  if (exploration.targets.length >= 6) { setStatus('error', '最多设置 6 个普通目标区域。'); return }
+  exploration.targets.push({ action: rect, features: [] })
+  setStatus('success', `已添加第 ${exploration.targets.length} 个普通目标区域；请继续添加它的目标标志特征。`)
+}
+
+function addExplorationTargetFeature() {
+  const rect = selectedRect(); const targets = ensureDraft()?.exploration?.targets
+  if (!rect || !targets?.length) { setStatus('error', '请先添加一个普通目标区域，再框选其交叉刀剑标志。'); return }
+  void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
+    targets[targets.length - 1]!.features.push(feature)
+    setStatus('success', `已为第 ${targets.length} 个普通目标添加识别特征。`)
+  })
+}
+
 function addPauseCondition() {
   const rect = selectedRect(); const draft = ensureDraft(); const name = popupName.value.trim()
-  if (!rect || draft?.kind !== 'realmRaid' || !draft.realmRaid || !name) { setStatus('error', '请输入暂停条件名称并框选稳定特征。'); return }
+  const conditions = draft?.realmRaid?.pauseConditions ?? draft?.exploration?.pauseConditions
+  if (!rect || !conditions || !name) { setStatus('error', '请输入暂停条件名称并框选稳定特征。'); return }
   void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
-    let condition = draft.realmRaid!.pauseConditions.find((item) => item.name === name)
-    if (!condition) { condition = { name, features: [] }; draft.realmRaid!.pauseConditions.push(condition) }
+    let condition = conditions.find((item) => item.name === name)
+    if (!condition) { condition = { name, features: [] }; conditions.push(condition) }
     condition.features.push(feature)
     setStatus('success', `已添加“${name}”安全暂停条件。`)
   })
@@ -512,16 +556,21 @@ function handleConfigSelection() {
   if (!config) return
   draftConfig.value = JSON.parse(JSON.stringify(config)) as ActivityConfig
   activityName.value = config.name
+  selectedCalibrationState.value = 'activityEntry'
   ticketReading.value = null
 }
 
 function newCalibration() {
   draftConfig.value = null
   selectedConfigId.value = ''
-  activityName.value = '结界突破'
+  const exploration = newConfigKind.value === 'hardExploration'
+  activityName.value = exploration ? '困难第 28 章' : '结界突破'
+  selectedCalibrationState.value = 'activityEntry'
   recognitionPreview.value = null
   if (imageSize.width && imageSize.height) ensureDraft()
-  setStatus('neutral', '已开始结界突破配置；请依次校准八个页面状态、九个对手区域和刷新按钮。')
+  setStatus('neutral', exploration
+    ? '已开始困难第 28 章配置；请依次校准七个页面状态、第 28 章入口、章节门禁和普通目标区域。'
+    : '已开始结界突破配置；请依次校准八个页面状态、九个对手区域和刷新按钮。')
 }
 
 function deleteCalibration() {
@@ -541,7 +590,7 @@ function previewCalibration() {
   if (!selectedConfigId.value) return
   void runOperation('activity', () => previewActivityRecognition(selectedConfigId.value), (result) => {
     recognitionPreview.value = result
-    setStatus('neutral', result.matchedState ? `唯一识别：${pageLabels[result.matchedState]}` : `未产生动作建议：${result.reason}`)
+    setStatus('neutral', result.matchedState ? `唯一识别：${currentPageLabels.value[result.matchedState]}` : `未产生动作建议：${result.reason}`)
   })
 }
 
@@ -550,7 +599,7 @@ function applyActionTimingOverride() {
   if (!profile) return
   profile.clickDelay = overrideDelayMinimum.value == null || overrideDelayMaximum.value == null ? null : { minimumMs: overrideDelayMinimum.value, maximumMs: overrideDelayMaximum.value }
   profile.pressDuration = overridePressMinimum.value == null || overridePressMaximum.value == null ? null : { minimumMs: overridePressMinimum.value, maximumMs: overridePressMaximum.value }
-  setStatus('success', `已更新${pageLabels[selectedCalibrationState.value]}的逐动作时序覆盖。`)
+  setStatus('success', `已更新${currentPageLabels.value[selectedCalibrationState.value]}的逐动作时序覆盖。`)
 }
 
 function applyPopupTimingOverride() {
@@ -591,7 +640,7 @@ function handleResumePreview() {
     clearScreenshot()
     screenshotUrl.value = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: 'image/png' }))
     return previewActivityRecognition(appState.value.activitySession.configId)
-  }, (result) => { resumePreview.value = result; setStatus('neutral', result.matchedState ? `当前识别：${pageLabels[result.matchedState]}。请确认后恢复。` : '当前页面无法唯一识别，不能恢复。') })
+  }, (result) => { resumePreview.value = result; setStatus('neutral', result.matchedState ? `当前识别：${currentPageLabels.value[result.matchedState]}。请确认后恢复。` : '当前页面无法唯一识别，不能恢复。') })
 }
 function handleResumeConfirm() { void runOperation('activity', resumeActivity, (session) => { appState.value.activitySession = session; resumePreview.value = null; scheduleActivityStep(); setStatus('success', '已确认恢复任务。') }) }
 
@@ -1220,7 +1269,7 @@ onBeforeUnmount(() => {
 
     <section class="panel activity-panel" aria-labelledby="activity-title">
       <div class="panel-header">
-        <div><h2 id="activity-title">结界突破校准与自动挑战</h2><p>按成功结算计数，最多 30 次；失败不会增加完成次数。</p></div>
+        <div><h2 id="activity-title">活动校准与自动挑战</h2><p>支持结界突破与困难第 28 章探索；按成功结算计数，最多 30 次，失败不会增加完成次数。</p></div>
         <span class="version-badge">配置 v1</span>
       </div>
       <div class="activity-grid">
@@ -1228,15 +1277,21 @@ onBeforeUnmount(() => {
           <h3>本机校准</h3>
           <label for="activity-name">配置名称</label>
           <input id="activity-name" v-model="activityName" type="text" />
+          <label for="activity-kind">新建类型</label>
+          <select id="activity-kind" v-model="newConfigKind">
+            <option value="realmRaid">结界突破</option>
+            <option value="hardExploration">困难第 28 章探索</option>
+          </select>
           <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="newCalibration">新建配置</button>
           <label for="calibration-state">当前页面</label>
           <select id="calibration-state" v-model="selectedCalibrationState">
-            <option v-for="state in calibrationStates" :key="state" :value="state">{{ pageLabels[state] }}</option>
+            <option v-for="state in calibrationStates" :key="state" :value="state">{{ currentPageLabels[state] }}</option>
           </select>
           <p class="safety-note">先刷新截图并框选稳定区域。特征只有 4×4 色彩统计，无法还原画面。</p>
+          <p v-if="draftConfig?.kind === 'hardExploration' && selectedCalibrationState === 'reward'" class="safety-note">请框选只在胜利结算出现的内容（如掉落图标），避免失败页被识别为胜利。</p>
           <div class="activity-actions">
             <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addCalibrationFeature">添加识别区域</button>
-            <button v-if="selectedCalibrationState !== 'battling' && selectedCalibrationState !== 'challenge'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setCalibrationAction">设为动作区域</button>
+            <button v-if="!['battling', 'challenge', 'chapterMap'].includes(selectedCalibrationState)" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setCalibrationAction">设为动作区域</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addRealmRaidOpponentAction">添加对手区域</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.realmRaid?.opponents.length || Boolean(busy)" @click="addOpponentAvailabilityFeature">添加当前对手可挑战特征</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setRealmRaidRefreshAction">设为刷新区域</button>
@@ -1244,6 +1299,10 @@ onBeforeUnmount(() => {
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addProgressRewardAction">添加 3/6/9 奖励区域</button>
             <button v-if="selectedCalibrationState === 'challenge' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.realmRaid?.progressRewards.length || Boolean(busy)" @click="addProgressRewardFeature">添加当前奖励可领取特征</button>
             <button v-if="selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addAttackRequirement">添加进攻门禁特征</button>
+            <button v-if="selectedCalibrationState === 'stageEntry' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationChapterEntryFeature">添加第 28 章入口特征</button>
+            <button v-if="selectedCalibrationState === 'chapterEntry' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationChapterRequirement">添加章节与困难门禁特征</button>
+            <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationTarget">添加普通目标区域</button>
+            <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.exploration?.targets.length || Boolean(busy)" @click="addExplorationTargetFeature">添加当前目标识别特征</button>
             <button class="button primary" type="button" :disabled="!draftConfig || Boolean(busy)" @click="saveCalibration">保存配置</button>
           </div>
           <div class="click-settings">
@@ -1259,7 +1318,7 @@ onBeforeUnmount(() => {
             <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addPopupFeature">添加弹窗识别区域</button>
             <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setPopupCloseAction">设为弹窗关闭区域</button>
             <button class="button secondary" type="button" :disabled="!draftConfig || Boolean(busy)" @click="applyPopupTimingOverride">应用弹窗时序覆盖</button>
-            <button v-if="draftConfig?.kind === 'realmRaid'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addPauseCondition">添加同名安全暂停条件</button>
+            <button v-if="draftConfig?.kind === 'realmRaid' || draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addPauseCondition">添加同名安全暂停条件</button>
           </div>
           <div v-if="draftConfig" class="click-settings">
             <label>全局延时下限<input v-model.number="draftConfig.clickDelay.minimumMs" type="number" min="0" /></label>
@@ -1270,7 +1329,7 @@ onBeforeUnmount(() => {
           <label v-if="draftConfig?.kind === 'realmRaid' && draftConfig.realmRaid" for="failure-limit">连续失败暂停上限</label>
           <input v-if="draftConfig?.kind === 'realmRaid' && draftConfig.realmRaid" id="failure-limit" v-model.number="draftConfig.realmRaid.failureLimit" type="number" min="1" max="9" step="1" />
           <ul v-if="draftConfig" class="calibration-summary">
-            <li v-for="profile in draftConfig.states" :key="profile.state">{{ pageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ profile.action ? '进攻区域已设置' : '缺少进攻区域' }} · {{ draftConfig.realmRaid?.attackRequirements.length || 0 }} / 2+ 项门禁</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}</span></li>
+            <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ profile.action ? '进攻区域已设置' : '缺少进攻区域' }} · {{ draftConfig.realmRaid?.attackRequirements.length || 0 }} / 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} / 1–6 个普通目标（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征）</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span></li>
           </ul>
         </div>
         <div class="activity-card">
@@ -1285,8 +1344,8 @@ onBeforeUnmount(() => {
             <button class="button secondary" type="button" :disabled="!selectedConfigId || appState.activitySession.status !== 'idle' || Boolean(busy)" @click="deleteCalibration">删除配置</button>
           </div>
           <ul v-if="recognitionPreview" class="calibration-summary">
-            <li v-for="score in recognitionPreview.scores" :key="score.state">{{ pageLabels[score.state] }}：{{ (score.score * 100).toFixed(1) }}%</li>
-            <li>结果：{{ recognitionPreview.matchedState ? pageLabels[recognitionPreview.matchedState] : recognitionPreview.reason }}</li>
+            <li v-for="score in recognitionPreview.scores" :key="score.state">{{ currentPageLabels[score.state] }}：{{ (score.score * 100).toFixed(1) }}%</li>
+            <li>结果：{{ recognitionPreview.matchedState ? currentPageLabels[recognitionPreview.matchedState] : recognitionPreview.reason }}</li>
           </ul>
           <label for="target-runs">目标成功次数</label>
           <input id="target-runs" v-model.number="targetRuns" type="number" min="1" max="30" step="1" aria-describedby="target-runs-help target-runs-error" :aria-invalid="Boolean(targetRunsError)" />
