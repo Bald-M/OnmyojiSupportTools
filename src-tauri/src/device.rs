@@ -20,9 +20,10 @@ use tokio::{
 
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, MAX_NAVIGATION_SECONDS,
-    MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, RecognitionResult, Rect as ActivityRect,
-    SafeAction, TaskStatus, VisualFeature, ensure_frame_matches, extract_feature, features_match,
-    navigation_targets, next_navigation_step, recognize, recognize_popup, transition_allowed,
+    MAX_NAVIGATION_STEPS, MarkerSearch, NavigationProgress, PageRef, RecognitionResult,
+    Rect as ActivityRect, SafeAction, TaskStatus, VisualFeature, ensure_frame_matches,
+    extract_feature, features_match, navigation_targets, next_navigation_step, recognize,
+    recognize_popup, transition_allowed,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -1253,7 +1254,7 @@ impl DeviceManager {
                 "请先选择在线设备",
             ));
         }
-        state.activity_session = ActivitySession::start(config_id, target_runs)?;
+        state.activity_session = ActivitySession::start_for(config.kind, config_id, target_runs)?;
         state.activity_timeline.clear();
         state.config.click_settings.delay_minimum_ms = config.click_delay.minimum_ms;
         state.config.click_settings.delay_maximum_ms = config.click_delay.maximum_ms;
@@ -1334,10 +1335,11 @@ impl DeviceManager {
         resumed.status = TaskStatus::Navigating;
         resumed.pause_reason = None;
         // The user confirmed the chapter map again, so a target tap that missed may be retried.
-        if matches!(
-            resumed.last_safe_action,
-            Some(SafeAction::ExplorationTarget(_))
-        ) {
+        if resumed
+            .last_safe_action
+            .as_ref()
+            .is_some_and(is_chapter_map_action)
+        {
             resumed.last_safe_action = None;
         }
         resumed.navigation = None;
@@ -1672,14 +1674,15 @@ impl DeviceManager {
             && page == crate::activity::PageState::ChapterMap
         {
             {
-                // A target was already tapped on this chapter map: wait for battle preparation
-                // instead of tapping another target while the character is still walking.
+                // A target or the chapter-end chest was already tapped on this chapter map: wait
+                // for the next page instead of tapping again while the character is walking.
                 let state = self.state.read().await;
                 if state.activity_session.current_state == Some(page)
-                    && matches!(
-                        state.activity_session.last_safe_action,
-                        Some(SafeAction::ExplorationTarget(_))
-                    )
+                    && state
+                        .activity_session
+                        .last_safe_action
+                        .as_ref()
+                        .is_some_and(is_chapter_map_action)
                 {
                     return Ok(state.activity_session.clone());
                 }
@@ -1687,14 +1690,69 @@ impl DeviceManager {
             let mut chosen = None;
             for (index, target) in exploration.targets.iter().enumerate() {
                 if features_match(&bytes, &target.features, config.matching.threshold)? {
-                    chosen = Some((index, target.action));
+                    chosen = Some((target.action, SafeAction::ExplorationTarget(index as u8)));
                     break;
                 }
             }
-            let Some((index, action)) = chosen else {
-                return Ok(self.pause_activity("章节内地图上没有可信的普通目标").await);
+            if chosen.is_none()
+                && let Some(area) = exploration.search_area
+                && !exploration.markers.is_empty()
+            {
+                let search = MarkerSearch::new(&bytes)?;
+                let mut hits = Vec::with_capacity(exploration.markers.len());
+                for marker in &exploration.markers {
+                    hits.push(search.best(&marker.feature, area, config.matching.threshold)?);
+                }
+                if let Some((index, best)) = hits
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, hit)| hit.map(|hit| (index, hit)))
+                {
+                    // Another marker scoring about as well on the same place means the target's
+                    // kind is not unique in this frame: pause instead of guessing.
+                    let ambiguous = hits.iter().enumerate().any(|(other, hit)| {
+                        other != index
+                            && hit.is_some_and(|hit| {
+                                hit.region.overlaps(best.region)
+                                    && best.score - hit.score < config.matching.minimum_margin
+                            })
+                    });
+                    if ambiguous {
+                        return Ok(self
+                            .pause_activity("章节内地图上的目标标志不唯一，无法判断目标类型")
+                            .await);
+                    }
+                    chosen = Some((best.region, SafeAction::ExplorationMarker(index as u8)));
+                }
+            }
+            if chosen.is_none()
+                && let Some(chapter_end) = &exploration.chapter_end
+                && features_match(&bytes, &chapter_end.features, config.matching.threshold)?
+            {
+                chosen = chapter_end
+                    .action
+                    .map(|action| (action, SafeAction::ExplorationChapterEnd));
+            }
+            let Some((action, key)) = chosen else {
+                {
+                    // Count a settlement that returned to this empty map before pausing, so the
+                    // last run of the budget completes instead of pausing one run short.
+                    let mut state = self.state.write().await;
+                    if state.activity_session.current_state != Some(page) {
+                        if let Err(error) = state.activity_session.observe_for(config.kind, page) {
+                            state.pause_activity_session(&error.message);
+                            return Ok(state.activity_session.clone());
+                        }
+                        if state.activity_session.status == TaskStatus::Completed {
+                            return Ok(state.activity_session.clone());
+                        }
+                    }
+                }
+                return Ok(self
+                    .pause_activity("章节内地图上没有可信目标或章节结束宝箱")
+                    .await);
             };
-            (Some(action), SafeAction::ExplorationTarget(index as u8))
+            (Some(action), key)
         } else if config.kind == ActivityKind::RealmRaid
             && page == crate::activity::PageState::Opponent
         {
@@ -1727,14 +1785,17 @@ impl DeviceManager {
                 if let Err(error) = state.activity_session.observe_for(config.kind, page) {
                     state.pause_activity_session(&error.message);
                 }
-                if config.kind == ActivityKind::RealmRaid
-                    && page == crate::activity::PageState::Defeat
-                    && state.activity_session.consecutive_failures
-                        >= config
-                            .realm_raid
-                            .as_ref()
-                            .expect("validated realm raid config")
-                            .failure_limit
+                let failure_limit = config
+                    .realm_raid
+                    .as_ref()
+                    .map(|realm_raid| realm_raid.failure_limit)
+                    .or(config
+                        .exploration
+                        .as_ref()
+                        .map(|exploration| exploration.failure_limit));
+                if page == crate::activity::PageState::Defeat
+                    && failure_limit
+                        .is_some_and(|limit| state.activity_session.consecutive_failures >= limit)
                 {
                     state.pause_activity_session("连续失败达到安全上限，请检查阵容或对手");
                 }
@@ -2449,6 +2510,16 @@ fn adb_server_protocol_error(port: u16, error: impl std::fmt::Display) -> AppErr
     )
 }
 
+/// Chapter map actions that move the character; the next frame may still show the chapter map.
+fn is_chapter_map_action(action: &SafeAction) -> bool {
+    matches!(
+        action,
+        SafeAction::ExplorationTarget(_)
+            | SafeAction::ExplorationMarker(_)
+            | SafeAction::ExplorationChapterEnd
+    )
+}
+
 fn selected_path(state: &RuntimeState) -> Result<PathBuf, AppError> {
     state
         .selected_adb
@@ -2907,8 +2978,8 @@ mod tests {
         ActivityConfig, ActivityKind, ActivitySession, ClickRecord, ExplorationConfig,
         ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, NavigationEdge, NavigationPage,
         Orientation, PageRef, PageState, RealmRaidConfig, RealmRaidOpponent,
-        RealmRaidPauseCondition, Rect, SafeAction, StateProfile, TaskStatus, TimingRange,
-        extract_feature,
+        RealmRaidPauseCondition, Rect, SafeAction, StateProfile, TargetMarker, TaskStatus,
+        TimingRange, extract_feature,
     };
     use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
     use crate::timeline::TimelineStep;
@@ -3417,6 +3488,10 @@ mod tests {
                 })
                 .collect(),
             pause_conditions: vec![],
+            markers: vec![],
+            search_area: None,
+            chapter_end: None,
+            failure_limit: 3,
         });
         config
     }
@@ -5217,6 +5292,345 @@ mod tests {
         (session, swipes(&runner.calls().await).len())
     }
 
+    /// A 16x16 chapter map with optional 4x4 squares: a white target marker and a dark chest.
+    fn chapter_map(marker: Option<(u32, u32)>, chest: bool) -> Vec<u8> {
+        let mut image = ImageBuffer::from_pixel(16, 16, Rgb([240, 120, 10]));
+        let mut square = |left: u32, top: u32, color: [u8; 3]| {
+            for y in top..top + 4 {
+                for x in left..left + 4 {
+                    image.put_pixel(x, y, Rgb(color));
+                }
+            }
+        };
+        if let Some((left, top)) = marker {
+            square(left, top, [250, 250, 250]);
+        }
+        if chest {
+            square(12, 12, [20, 20, 20]);
+        }
+        let mut bytes = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(image)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    /// Exploration config that finds targets by marker search instead of fixed slots.
+    fn marker_exploration_config(pages: &[(PageState, Vec<u8>)]) -> ActivityConfig {
+        let mut config = exploration_config(pages);
+        let exploration = config.exploration.as_mut().unwrap();
+        exploration.targets.clear();
+        exploration.markers = vec![TargetMarker {
+            name: "普通目标".into(),
+            feature: extract_feature(
+                &chapter_map(Some((2, 2)), false),
+                Rect {
+                    left: 2,
+                    top: 2,
+                    width: 4,
+                    height: 4,
+                },
+            )
+            .unwrap(),
+        }];
+        exploration.search_area = Some(Rect {
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+        });
+        let chest = Rect {
+            left: 12,
+            top: 12,
+            width: 4,
+            height: 4,
+        };
+        exploration.chapter_end = Some(FeatureAction {
+            features: vec![extract_feature(&chapter_map(None, true), chest).unwrap()],
+            action: Some(chest),
+        });
+        config
+    }
+
+    async fn run_exploration_script(
+        name: &str,
+        config: ActivityConfig,
+        target_runs: u32,
+        script: &[(Vec<u8>, bool)],
+    ) -> (ActivitySession, Vec<Vec<String>>) {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        for (frame, tap) in script {
+            outputs.push(success_bytes(frame));
+            if *tap {
+                outputs.push(success(""));
+            }
+        }
+        let steps = outputs.len();
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager = DeviceManager::with_runner(directory.path().join(name), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager
+            .start_activity("config".into(), target_runs)
+            .await
+            .unwrap();
+        for _ in script {
+            manager.advance_activity().await.unwrap();
+        }
+        let calls = runner.calls().await;
+        assert_eq!(calls.len(), steps, "every queued output is consumed");
+        (
+            manager.state.read().await.activity_session.clone(),
+            swipes(&calls),
+        )
+    }
+
+    fn tap_point(args: &[String]) -> (u32, u32) {
+        let swipe = args.iter().position(|arg| arg == "swipe").unwrap();
+        (
+            args[swipe + 1].parse().unwrap(),
+            args[swipe + 2].parse().unwrap(),
+        )
+    }
+
+    fn inside(point: (u32, u32), left: u32, top: u32) -> bool {
+        (left..left + 4).contains(&point.0) && (top..top + 4).contains(&point.1)
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_follows_a_moving_marker_and_re_enters_after_the_chapter_end() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            // Still walking: the marker moved but no second tap is sent.
+            (chapter_map(Some((3, 2)), false), false),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            // Settled once; the map scrolled so the next target sits elsewhere.
+            (chapter_map(Some((9, 6)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            // No target left: tap the chest, then enter the chapter again.
+            (chapter_map(None, true), true),
+            (chapter_map(None, true), false),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((5, 8)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            (chapter_map(Some((1, 1)), false), false),
+        ];
+
+        let (session, taps) = run_exploration_script(
+            "exploration-markers.json",
+            marker_exploration_config(&pages),
+            3,
+            &script,
+        )
+        .await;
+
+        assert_eq!(session.completed_runs, 3);
+        assert_eq!(session.status, TaskStatus::Completed);
+        assert_eq!(taps.len(), 14);
+        assert!(inside(tap_point(&taps[3]), 2, 2));
+        assert!(inside(tap_point(&taps[6]), 9, 6));
+        assert!(inside(tap_point(&taps[9]), 12, 12));
+        assert!(inside(tap_point(&taps[11]), 5, 8));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_without_input_when_two_markers_claim_one_target() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        let exploration = config.exploration.as_mut().unwrap();
+        let mut boss = exploration.markers[0].clone();
+        boss.name = "首领".into();
+        exploration.markers.push(boss);
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((6, 6)), false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-ambiguous.json", config, 1, &script).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("不唯一"));
+        assert_eq!(taps.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_never_counts_defeats_and_pauses_at_the_failure_limit() {
+        let mut pages = exploration_pages();
+        pages.push((PageState::Defeat, solid_png([10, 240, 240])));
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().failure_limit = 2;
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Defeat), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            // Second consecutive defeat reaches the limit: paused before tapping.
+            (page(PageState::Defeat), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-defeat.json", config, 5, &script).await;
+
+        assert_eq!(session.completed_runs, 0);
+        assert_eq!(session.consecutive_failures, 2);
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("连续失败"));
+        assert_eq!(taps.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_when_neither_a_marker_nor_the_chest_is_trusted() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(None, false), false),
+        ];
+
+        let (session, taps) = run_exploration_script(
+            "exploration-empty.json",
+            marker_exploration_config(&pages),
+            1,
+            &script,
+        )
+        .await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("章节结束宝箱")
+        );
+        assert_eq!(taps.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_completes_the_last_run_on_a_map_with_nothing_left_to_tap() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            (chapter_map(None, false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-last-run.json", config, 1, &script).await;
+
+        assert_eq!(session.completed_runs, 1);
+        assert_eq!(session.status, TaskStatus::Completed);
+        assert_eq!(taps.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_accepts_up_to_two_hundred_runs_but_realm_raid_stays_at_thirty() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ]));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("exploration-runs.json"), runner);
+        manager.set_adb_path(adb_path).await.unwrap();
+        let pages = exploration_pages();
+        manager
+            .save_activity_config(exploration_config(&pages))
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .start_activity("config".into(), 201)
+                .await
+                .unwrap_err()
+                .code,
+            "ACTIVITY_TARGET_RUNS_INVALID"
+        );
+        assert_eq!(
+            manager
+                .start_activity("config".into(), 200)
+                .await
+                .unwrap()
+                .target_runs,
+            200
+        );
+    }
+
     #[tokio::test]
     async fn hard_exploration_pauses_without_input_on_the_wrong_chapter_or_difficulty() {
         let pages = exploration_pages();
@@ -5274,7 +5688,7 @@ mod tests {
             run_exploration_until_pause("exploration-target.json", config, &frames).await;
 
         assert_eq!(session.status, TaskStatus::Paused);
-        assert!(session.pause_reason.unwrap().message.contains("普通目标"));
+        assert!(session.pause_reason.unwrap().message.contains("可信目标"));
         assert_eq!(taps, 3);
     }
 

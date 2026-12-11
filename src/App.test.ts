@@ -573,6 +573,45 @@ describe('desktop device workflow', () => {
     expect(wrapper.get('.status-bar').text()).toContain('1 到 30')
   })
 
+  it('allows up to 200 hard exploration runs and calibrates the optional defeat page on a saved config', async () => {
+    const explorationConfig: ActivityConfig = {
+      ...activityConfig, id: 'exploration-1', kind: 'hardExploration',
+      states: (['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward'] as PageState[]).map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
+      exploration: { chapterEntry: [], chapterRequirements: [], targets: [], pauseConditions: [], markers: [], searchArea: null, chapterEnd: null, failureLimit: 3 },
+    }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [explorationConfig] })
+    device.calibrateActivityFeature.mockResolvedValue({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(7) })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue('exploration-1')
+    await wrapper.get('#activity-config').trigger('change')
+    await wrapper.get('#target-runs').setValue(200)
+    expect(wrapper.find('#target-runs-error').exists()).toBe(false)
+    await wrapper.get('#target-runs').setValue(201)
+    expect(wrapper.get('#target-runs-error').text()).toContain('1 到 200')
+
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    const image = wrapper.get('img').element as HTMLImageElement
+    Object.defineProperties(image, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 500 } })
+    await wrapper.get('img').trigger('load')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500, x: 0, y: 0, toJSON: () => ({}) })
+    await pointer(stage.element, 'pointerdown', 100, 50)
+    await pointer(stage.element, 'pointerup', 300, 150)
+    await wrapper.get('#calibration-state').setValue('defeat')
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+    await button('添加识别区域').trigger('click')
+    await flushPromises()
+    await button('设为动作区域').trigger('click')
+    await button('保存配置').trigger('click')
+    await flushPromises()
+
+    const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(saved.states.find((profile) => profile.state === 'defeat')).toEqual(expect.objectContaining({ action: { left: 100, top: 50, width: 200, height: 100 }, features: [expect.objectContaining({ signature: Array(48).fill(7) })] }))
+    wrapper.unmount()
+  })
+
   it('starts new calibration with all eight realm-raid states, then loads and manages a generic config', async () => {
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
     device.previewActivityRecognition.mockResolvedValueOnce({ matchedPage: null, matchedState: null, scores: pageStates.map((state) => ({ page: { kind: 'state' as const, value: state }, score: 0.5 })), reason: 'ambiguous' })
@@ -744,7 +783,7 @@ describe('desktop device workflow', () => {
     wrapper.unmount()
   })
 
-  it('calibrates the hard chapter 28 exploration gates and normal targets without tapping', async () => {
+  it('calibrates the hard chapter 28 exploration gates, targets, markers and chest without tapping', async () => {
     device.calibrateActivityFeature.mockResolvedValue({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(12) })
     const wrapper = mount(App)
     await flushPromises()
@@ -762,7 +801,8 @@ describe('desktop device workflow', () => {
     const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
 
     const explorationStates: PageState[] = ['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward']
-    expect(wrapper.findAll('#calibration-state option').map((option) => option.attributes('value'))).toEqual(explorationStates)
+    // The defeat page is offered but optional; left uncalibrated it is not saved.
+    expect(wrapper.findAll('#calibration-state option').map((option) => option.attributes('value'))).toEqual([...explorationStates, 'defeat'])
     expect((wrapper.get('#activity-name').element as HTMLInputElement).value).toBe('困难第 28 章')
     for (const state of explorationStates) {
       await wrapper.get('#calibration-state').setValue(state)
@@ -773,6 +813,13 @@ describe('desktop device workflow', () => {
         await button('添加普通目标区域').trigger('click')
         await button('添加当前目标识别特征').trigger('click')
         await flushPromises()
+        await wrapper.get('#marker-name').setValue('首领')
+        await button('添加目标标志').trigger('click')
+        await flushPromises()
+        await button('设为目标搜索区域').trigger('click')
+        await button('添加章节结束宝箱特征').trigger('click')
+        await flushPromises()
+        await button('设为宝箱动作区域').trigger('click')
       } else if (state !== 'battling') {
         await button('设为动作区域').trigger('click')
       }
@@ -801,6 +848,11 @@ describe('desktop device workflow', () => {
     expect(saved.exploration?.chapterRequirements).toHaveLength(2)
     expect(saved.exploration?.targets).toEqual([{ action: { left: 100, top: 50, width: 200, height: 100 }, features: [expect.objectContaining({ signature: Array(48).fill(12) })] }])
     expect(saved.exploration?.pauseConditions.map((condition) => condition.name)).toEqual(['体力不足'])
+    const rect = { left: 100, top: 50, width: 200, height: 100 }
+    expect(saved.exploration?.markers).toEqual([{ name: '首领', feature: expect.objectContaining({ signature: Array(48).fill(12) }) }])
+    expect(saved.exploration?.searchArea).toEqual(rect)
+    expect(saved.exploration?.chapterEnd).toEqual({ action: rect, features: [expect.objectContaining({ signature: Array(48).fill(12) })] })
+    expect(saved.exploration?.failureLimit).toBe(3)
     expect(device.tapScreen).not.toHaveBeenCalled()
     wrapper.unmount()
   })
