@@ -1,10 +1,21 @@
 use image::{GenericImageView, ImageReader};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, io::Cursor};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Cursor,
+};
 
 use crate::device::AppError;
 
 pub const ACTIVITY_CONFIG_VERSION: u32 = 1;
+
+/// Recent clicks kept per activity session for loop detection, including the candidate click.
+const CLICK_HISTORY_WINDOW: usize = 15;
+/// Consecutive identical page actions are already suppressed, so a page action can occupy at most
+/// eight of fifteen slots (A,B,A,C,...); reaching that is treated as running in place.
+const SAME_CLICK_LIMIT: usize = 8;
+/// Two actions each reaching this count inside the window form a ping-pong loop.
+const PING_PONG_CLICK_LIMIT: usize = 6;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -12,6 +23,7 @@ pub enum ActivityKind {
     #[default]
     Generic,
     RealmRaid,
+    HardExploration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -69,6 +81,8 @@ pub enum PageState {
     Reward,
     Defeat,
     ReturnChallenge,
+    ChapterEntry,
+    ChapterMap,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -150,6 +164,29 @@ pub struct RealmRaidConfig {
     pub pause_conditions: Vec<RealmRaidPauseCondition>,
 }
 
+/// One calibrated slot on the chapter map where a normal (non-boss) target can appear.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorationTarget {
+    pub features: Vec<VisualFeature>,
+    pub action: Rect,
+}
+
+/// Maximum calibrated normal-target slots on the chapter map.
+pub const EXPLORATION_TARGET_LIMIT: usize = 6;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorationConfig {
+    /// Must match on the exploration map before the chapter 28 entry is tapped.
+    pub chapter_entry: Vec<VisualFeature>,
+    /// Must all match on the chapter popup (chapter 28 title and selected hard difficulty).
+    pub chapter_requirements: Vec<VisualFeature>,
+    pub targets: Vec<ExplorationTarget>,
+    #[serde(default)]
+    pub pause_conditions: Vec<RealmRaidPauseCondition>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityConfig {
@@ -166,6 +203,8 @@ pub struct ActivityConfig {
     pub press_duration: TimingRange,
     #[serde(default)]
     pub realm_raid: Option<RealmRaidConfig>,
+    #[serde(default)]
+    pub exploration: Option<ExplorationConfig>,
 }
 
 fn validate_features(features: &[VisualFeature], frame: FrameSpec) -> Result<(), AppError> {
@@ -233,6 +272,15 @@ impl ActivityConfig {
                 PageState::Reward,
                 PageState::Defeat,
             ],
+            ActivityKind::HardExploration => vec![
+                PageState::ActivityEntry,
+                PageState::StageEntry,
+                PageState::ChapterEntry,
+                PageState::ChapterMap,
+                PageState::BattleReady,
+                PageState::Battling,
+                PageState::Reward,
+            ],
         }
         .into_iter()
         .collect();
@@ -265,8 +313,11 @@ impl ActivityConfig {
             if let Some(action) = profile.action {
                 action.validate(self.frame)?;
             }
-            let uses_dynamic_action =
-                self.kind == ActivityKind::RealmRaid && profile.state == PageState::Challenge;
+            let uses_dynamic_action = matches!(
+                (self.kind, profile.state),
+                (ActivityKind::RealmRaid, PageState::Challenge)
+                    | (ActivityKind::HardExploration, PageState::ChapterMap)
+            );
             if profile.state != PageState::Battling
                 && !uses_dynamic_action
                 && profile.action.is_none()
@@ -315,9 +366,12 @@ impl ActivityConfig {
                 }
             }
         }
-        match (&self.kind, &self.realm_raid) {
-            (ActivityKind::Generic, None) => {}
-            (ActivityKind::RealmRaid, Some(realm_raid)) => {
+        match (&self.kind, &self.realm_raid, &self.exploration) {
+            (ActivityKind::Generic, None, None) => {}
+            (ActivityKind::HardExploration, None, Some(exploration)) => {
+                exploration.validate(self.frame)?;
+            }
+            (ActivityKind::RealmRaid, Some(realm_raid), None) => {
                 if realm_raid.opponents.len() != 9 {
                     return Err(AppError::new(
                         "REALM_RAID_OPPONENTS_INVALID",
@@ -403,15 +457,26 @@ impl ActivityConfig {
                     validate_features(&condition.features, self.frame)?;
                 }
             }
-            (ActivityKind::Generic, Some(_)) | (ActivityKind::RealmRaid, None) => {
+            _ => {
                 return Err(AppError::new(
-                    "REALM_RAID_CONFIG_INVALID",
-                    "活动类型与结界突破配置不一致",
+                    "ACTIVITY_KIND_CONFIG_INVALID",
+                    "活动类型与专用配置不一致",
                     "请重新创建活动配置",
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Pause conditions configured for the activity kind; empty for generic activities.
+    pub fn pause_conditions(&self) -> &[RealmRaidPauseCondition] {
+        if let Some(realm_raid) = &self.realm_raid {
+            &realm_raid.pause_conditions
+        } else if let Some(exploration) = &self.exploration {
+            &exploration.pause_conditions
+        } else {
+            &[]
+        }
     }
 
     #[cfg(test)]
@@ -468,8 +533,84 @@ impl ActivityConfig {
                 maximum_ms: 120,
             },
             realm_raid: None,
+            exploration: None,
         }
     }
+}
+
+impl ExplorationConfig {
+    fn validate(&self, frame: FrameSpec) -> Result<(), AppError> {
+        if self.chapter_entry.is_empty() {
+            return Err(AppError::new(
+                "EXPLORATION_CHAPTER_INVALID",
+                "缺少第 28 章入口识别特征",
+                "请在探索地图上框选“第二十八章”入口添加特征",
+            ));
+        }
+        validate_features(&self.chapter_entry, frame)?;
+        if self.chapter_requirements.len() < 2 {
+            return Err(AppError::new(
+                "EXPLORATION_CHAPTER_INVALID",
+                "章节弹窗至少需要章节名与“困难”选中两项门禁特征",
+                "请在困难第 28 章弹窗上添加两项章节门禁特征",
+            ));
+        }
+        validate_features(&self.chapter_requirements, frame)?;
+        if !(1..=EXPLORATION_TARGET_LIMIT).contains(&self.targets.len()) {
+            return Err(AppError::new(
+                "EXPLORATION_TARGETS_INVALID",
+                "普通目标区域数量必须在 1 到 6 之间",
+                "请在章节内地图上框选普通目标可能出现的位置",
+            ));
+        }
+        for (index, target) in self.targets.iter().enumerate() {
+            if target.features.is_empty() {
+                return Err(AppError::new(
+                    "EXPLORATION_TARGETS_INVALID",
+                    "每个普通目标区域都需要识别特征",
+                    "请为每个目标区域添加普通目标标志特征",
+                ));
+            }
+            target.action.validate(frame)?;
+            validate_features(&target.features, frame)?;
+            // Overlapping click or feature areas let one real target match two slots, so the
+            // chosen slot (and where it taps) would be ambiguous.
+            let overlaps = |other: &ExplorationTarget| {
+                rects_overlap(other.action, target.action)
+                    || other.features.iter().any(|a| {
+                        target
+                            .features
+                            .iter()
+                            .any(|b| rects_overlap(a.region, b.region))
+                    })
+            };
+            if self.targets[..index].iter().any(overlaps) {
+                return Err(AppError::new(
+                    "EXPLORATION_TARGETS_INVALID",
+                    "普通目标的点击区域或识别区域不能互相重叠",
+                    "请重新框选互不重叠的目标区域",
+                ));
+            }
+        }
+        for condition in &self.pause_conditions {
+            if condition.name.trim().is_empty() || condition.features.is_empty() {
+                return Err(AppError::new(
+                    "EXPLORATION_PAUSE_CONDITION_INVALID",
+                    "安全暂停条件缺少名称或视觉特征",
+                    "请重新校准体力不足等暂停条件",
+                ));
+            }
+            validate_features(&condition.features, frame)?;
+        }
+        Ok(())
+    }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.left < b.left + b.width
+        && b.left < a.left + a.width
+        && a.top < b.top + b.height
+        && b.top < a.top + a.height
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -541,6 +682,35 @@ pub fn extract_feature(png: &[u8], region: Rect) -> Result<VisualFeature, AppErr
     Ok(VisualFeature { region, signature })
 }
 
+/// Rejects a frame whose size or orientation differs from the calibrated frame,
+/// naming both so the pause reason is not confused with an unknown page.
+pub fn ensure_frame_matches(width: u32, height: u32, frame: FrameSpec) -> Result<(), AppError> {
+    if width == frame.width
+        && height == frame.height
+        && orientation(width, height) == frame.orientation
+    {
+        return Ok(());
+    }
+    Err(AppError::new(
+        "ACTIVITY_FRAME_MISMATCH",
+        format!(
+            "截图尺寸或方向与活动配置不符：当前 {width}×{height}（{}），配置 {}×{}（{}）",
+            orientation_label(orientation(width, height)),
+            frame.width,
+            frame.height,
+            orientation_label(frame.orientation),
+        ),
+        "请切回校准时的模拟器分辨率和方向，或重新校准",
+    ))
+}
+
+fn orientation_label(orientation: Orientation) -> &'static str {
+    match orientation {
+        Orientation::Landscape => "横屏",
+        Orientation::Portrait => "竖屏",
+    }
+}
+
 fn orientation(width: u32, height: u32) -> Orientation {
     if width >= height {
         Orientation::Landscape
@@ -591,16 +761,7 @@ pub fn features_match(
 pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResult, AppError> {
     config.validate()?;
     let image = decode_png(png)?;
-    if image.width() != config.frame.width
-        || image.height() != config.frame.height
-        || orientation(image.width(), image.height()) != config.frame.orientation
-    {
-        return Err(AppError::new(
-            "ACTIVITY_FRAME_MISMATCH",
-            "当前画面尺寸或方向与校准配置不符",
-            "请切回校准设备设置或重新校准",
-        ));
-    }
+    ensure_frame_matches(image.width(), image.height(), config.frame)?;
     let mut scores = Vec::with_capacity(config.states.len());
     for profile in &config.states {
         scores.push(CandidateScore {
@@ -665,6 +826,48 @@ pub enum SafeAction {
     RealmRaidOpponent(u8),
     RealmRaidRefresh,
     RealmRaidProgressReward(u8),
+    ExplorationChapter,
+    ExplorationTarget(u8),
+}
+
+/// A click sent by the activity session: only the action category, never screenshot data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClickRecord {
+    Safe(SafeAction),
+    ClosePopup(String),
+}
+
+impl ClickRecord {
+    fn label(&self) -> String {
+        match self {
+            Self::Safe(SafeAction::Page(state)) => match state {
+                PageState::ActivityEntry => "庭院探索入口",
+                PageState::StageEntry => "探索地图结界突破入口",
+                PageState::Challenge => "结界突破九宫格",
+                PageState::Opponent => "对手详情",
+                PageState::BattleReady => "战斗准备",
+                PageState::Battling => "战斗中",
+                PageState::Reward => "胜利奖励",
+                PageState::Defeat => "失败结算",
+                PageState::ReturnChallenge => "返回挑战页",
+                PageState::ChapterEntry => "困难第 28 章探索",
+                PageState::ChapterMap => "章节内地图",
+            }
+            .into(),
+            Self::Safe(SafeAction::RealmRaidOpponent(index)) => {
+                format!("结界对手 {}", u32::from(*index) + 1)
+            }
+            Self::Safe(SafeAction::RealmRaidRefresh) => "结界刷新".into(),
+            Self::Safe(SafeAction::RealmRaidProgressReward(index)) => {
+                format!("进度奖励 {}", u32::from(*index) + 1)
+            }
+            Self::Safe(SafeAction::ExplorationChapter) => "第 28 章入口".into(),
+            Self::Safe(SafeAction::ExplorationTarget(index)) => {
+                format!("普通目标 {}", u32::from(*index) + 1)
+            }
+            Self::ClosePopup(name) => format!("关闭弹窗 {name}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -687,6 +890,8 @@ pub struct ActivitySession {
     pub pause_reason: Option<PauseReason>,
     pub last_safe_action: Option<SafeAction>,
     pub last_event: Option<TaskEvent>,
+    #[serde(skip)]
+    recent_clicks: VecDeque<ClickRecord>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -719,6 +924,7 @@ impl ActivitySession {
             pause_reason: None,
             last_safe_action: None,
             last_event: None,
+            recent_clicks: VecDeque::new(),
         }
     }
 
@@ -747,6 +953,7 @@ impl ActivitySession {
                 kind: "started".into(),
                 detail: "activity session started".into(),
             }),
+            recent_clicks: VecDeque::new(),
         })
     }
 
@@ -786,6 +993,17 @@ impl ActivitySession {
                     | (Some(PageState::Reward), PageState::Challenge)
                     | (Some(PageState::Defeat), PageState::Challenge)
             ),
+            ActivityKind::HardExploration => matches!(
+                (previous, state),
+                (None, PageState::ActivityEntry)
+                    | (Some(PageState::ActivityEntry), PageState::StageEntry)
+                    | (Some(PageState::StageEntry), PageState::ChapterEntry)
+                    | (Some(PageState::ChapterEntry), PageState::ChapterMap)
+                    | (Some(PageState::ChapterMap), PageState::BattleReady)
+                    | (Some(PageState::BattleReady), PageState::Battling)
+                    | (Some(PageState::Battling), PageState::Reward)
+                    | (Some(PageState::Reward), PageState::ChapterMap)
+            ),
         };
         if !valid {
             return Err(AppError::new(
@@ -795,10 +1013,13 @@ impl ActivitySession {
             ));
         }
         self.status = match state {
-            PageState::ActivityEntry | PageState::StageEntry => TaskStatus::Navigating,
-            PageState::Challenge | PageState::ReturnChallenge | PageState::Opponent => {
-                TaskStatus::Ready
+            PageState::ActivityEntry | PageState::StageEntry | PageState::ChapterEntry => {
+                TaskStatus::Navigating
             }
+            PageState::Challenge
+            | PageState::ReturnChallenge
+            | PageState::Opponent
+            | PageState::ChapterMap => TaskStatus::Ready,
             PageState::BattleReady => TaskStatus::Starting,
             PageState::Battling => TaskStatus::Battling,
             PageState::Reward => TaskStatus::Rewarding,
@@ -809,8 +1030,10 @@ impl ActivitySession {
                 (kind, state),
                 (ActivityKind::Generic, PageState::ReturnChallenge)
                     | (ActivityKind::RealmRaid, PageState::Challenge)
+                    | (ActivityKind::HardExploration, PageState::ChapterMap)
             );
         if settled {
+            self.recent_clicks.clear();
             self.completed_runs += 1;
             self.consecutive_failures = 0;
             if self.completed_runs >= self.target_runs {
@@ -833,8 +1056,44 @@ impl ActivitySession {
         Ok(())
     }
 
+    /// Returns the pause message when sending `click` would repeat one action or ping-pong
+    /// between two actions inside the recent click window.
+    pub fn repeated_click(&self, click: &ClickRecord) -> Option<String> {
+        let skip = self
+            .recent_clicks
+            .len()
+            .saturating_sub(CLICK_HISTORY_WINDOW - 1);
+        let window: Vec<&ClickRecord> = self
+            .recent_clicks
+            .iter()
+            .skip(skip)
+            .chain(std::iter::once(click))
+            .collect();
+        let count = |target: &ClickRecord| window.iter().filter(|item| **item == target).count();
+        let repeats = count(click);
+        if repeats >= SAME_CLICK_LIMIT {
+            return Some(format!("重复点击：{}", click.label()));
+        }
+        if repeats >= PING_PONG_CLICK_LIMIT
+            && let Some(other) = window
+                .iter()
+                .find(|item| **item != click && count(item) >= PING_PONG_CLICK_LIMIT)
+        {
+            return Some(format!("重复点击：{}/{}", click.label(), other.label()));
+        }
+        None
+    }
+
+    pub fn record_click(&mut self, click: ClickRecord) {
+        self.recent_clicks.push_back(click);
+        while self.recent_clicks.len() > CLICK_HISTORY_WINDOW {
+            self.recent_clicks.pop_front();
+        }
+    }
+
     pub fn pause(&mut self, reason: impl Into<String>) {
         let message = reason.into();
+        self.recent_clicks.clear();
         self.status = TaskStatus::Paused;
         self.pause_reason = Some(PauseReason {
             code: "safetyPause".into(),
@@ -1074,5 +1333,242 @@ mod tests {
                 .code,
             "ACTIVITY_FRAME_MISMATCH"
         );
+    }
+
+    fn exploration_config() -> ActivityConfig {
+        let mut config = ActivityConfig::example_for_test();
+        let feature = config.states[0].features[0].clone();
+        config.kind = ActivityKind::HardExploration;
+        config.states = [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+            PageState::BattleReady,
+            PageState::Battling,
+            PageState::Reward,
+        ]
+        .into_iter()
+        .map(|state| StateProfile {
+            state,
+            features: vec![feature.clone()],
+            action: (!matches!(state, PageState::Battling | PageState::ChapterMap))
+                .then_some(feature.region),
+            click_delay: None,
+            press_duration: None,
+        })
+        .collect();
+        config.exploration = Some(ExplorationConfig {
+            chapter_entry: vec![feature.clone()],
+            chapter_requirements: vec![feature.clone(); 2],
+            targets: (0..2)
+                .map(|index| ExplorationTarget {
+                    features: vec![VisualFeature {
+                        region: Rect {
+                            left: 100 * index,
+                            top: 200,
+                            width: 16,
+                            height: 16,
+                        },
+                        signature: feature.signature.clone(),
+                    }],
+                    action: Rect {
+                        left: 100 * index,
+                        top: 100,
+                        width: 50,
+                        height: 50,
+                    },
+                })
+                .collect(),
+            pause_conditions: vec![],
+        });
+        config
+    }
+
+    #[test]
+    fn hard_exploration_validates_chapter_gates_and_non_overlapping_targets() {
+        assert!(exploration_config().validate().is_ok());
+
+        let mut config = exploration_config();
+        config
+            .exploration
+            .as_mut()
+            .unwrap()
+            .chapter_requirements
+            .pop();
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_CHAPTER_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().chapter_entry.clear();
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_CHAPTER_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().targets[1].action.left = 25;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_TARGETS_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().targets[1].features[0]
+            .region
+            .left = 8;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_TARGETS_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().targets.clear();
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_TARGETS_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration = None;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_KIND_CONFIG_INVALID"
+        );
+    }
+
+    #[test]
+    fn stored_configs_without_an_exploration_section_still_load() {
+        let mut stored = serde_json::to_value(ActivityConfig::example_for_test()).unwrap();
+        stored.as_object_mut().unwrap().remove("exploration");
+        let config: ActivityConfig = serde_json::from_value(stored).unwrap();
+        assert!(config.exploration.is_none());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn hard_exploration_counts_once_after_reward_returns_to_the_chapter_map() {
+        let mut session = ActivitySession::start("config".into(), 2).unwrap();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+            PageState::BattleReady,
+            PageState::Battling,
+            PageState::Reward,
+        ] {
+            session
+                .observe_for(ActivityKind::HardExploration, state)
+                .unwrap();
+            assert_eq!(session.completed_runs, 0);
+        }
+        session
+            .observe_for(ActivityKind::HardExploration, PageState::ChapterMap)
+            .unwrap();
+        assert_eq!(session.completed_runs, 1);
+        assert_eq!(session.status, TaskStatus::Ready);
+
+        assert_eq!(
+            session
+                .observe_for(ActivityKind::HardExploration, PageState::ChapterEntry)
+                .unwrap_err()
+                .code,
+            "ACTIVITY_TRANSITION_INVALID"
+        );
+    }
+
+    fn refresh() -> ClickRecord {
+        ClickRecord::Safe(SafeAction::RealmRaidRefresh)
+    }
+
+    fn opponent(index: u8) -> ClickRecord {
+        ClickRecord::Safe(SafeAction::RealmRaidOpponent(index))
+    }
+
+    #[test]
+    fn pauses_when_one_click_repeats_in_the_window() {
+        let mut session = ActivitySession::start("config".into(), 1).unwrap();
+        for index in 0..7 {
+            assert_eq!(session.repeated_click(&refresh()), None);
+            session.record_click(refresh());
+            session.record_click(ClickRecord::Safe(SafeAction::RealmRaidProgressReward(
+                index % 3,
+            )));
+        }
+
+        assert_eq!(
+            session.repeated_click(&refresh()).as_deref(),
+            Some("重复点击：结界刷新")
+        );
+        assert_eq!(session.repeated_click(&opponent(0)), None);
+    }
+
+    #[test]
+    fn pauses_when_two_clicks_ping_pong() {
+        let mut session = ActivitySession::start("config".into(), 1).unwrap();
+        for _ in 0..5 {
+            session.record_click(opponent(0));
+            session.record_click(refresh());
+        }
+        assert_eq!(session.repeated_click(&opponent(0)), None);
+        session.record_click(opponent(0));
+
+        assert_eq!(
+            session.repeated_click(&refresh()).as_deref(),
+            Some("重复点击：结界刷新/结界对手 1")
+        );
+        assert_eq!(session.repeated_click(&opponent(1)), None);
+    }
+
+    #[test]
+    fn old_clicks_leave_the_window() {
+        let mut session = ActivitySession::start("config".into(), 1).unwrap();
+        for _ in 0..5 {
+            session.record_click(ClickRecord::ClosePopup("公告".into()));
+            session.record_click(refresh());
+        }
+        for index in 0..9 {
+            session.record_click(opponent(index));
+        }
+
+        assert_eq!(
+            session.repeated_click(&ClickRecord::ClosePopup("公告".into())),
+            None
+        );
+        assert_eq!(session.repeated_click(&refresh()), None);
+    }
+
+    #[test]
+    fn settlement_and_pause_clear_the_click_history() {
+        let mut session = ActivitySession::start("config".into(), 2).unwrap();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::Challenge,
+            PageState::Battling,
+            PageState::Reward,
+        ] {
+            session.observe_for(ActivityKind::Generic, state).unwrap();
+        }
+        let reward = ClickRecord::Safe(SafeAction::Page(PageState::Reward));
+        for _ in 0..7 {
+            session.record_click(reward.clone());
+        }
+        assert!(session.repeated_click(&reward).is_some());
+
+        session
+            .observe_for(ActivityKind::Generic, PageState::ReturnChallenge)
+            .unwrap();
+        assert_eq!(session.completed_runs, 1);
+        assert_eq!(session.repeated_click(&reward), None);
+
+        for _ in 0..7 {
+            session.record_click(reward.clone());
+        }
+        session.pause("用户暂停");
+        assert_eq!(session.repeated_click(&reward), None);
     }
 }

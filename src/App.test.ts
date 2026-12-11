@@ -57,7 +57,7 @@ const realmRaidStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge'
 const activityConfig: ActivityConfig = {
   version: 1, id: 'activity-1', name: '测试活动', kind: 'generic', frame: { width: 1280, height: 720, orientation: 'landscape' },
   states: pageStates.map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null })),
-  knownPopups: [], matching: { threshold: 0.9, minimumMargin: 0.08 }, clickDelay: { minimumMs: 0, maximumMs: 0 }, pressDuration: { minimumMs: 1, maximumMs: 1 }, realmRaid: null,
+  knownPopups: [], matching: { threshold: 0.9, minimumMargin: 0.08 }, clickDelay: { minimumMs: 0, maximumMs: 0 }, pressDuration: { minimumMs: 1, maximumMs: 1 }, realmRaid: null, exploration: null,
 }
 
 describe('desktop device workflow', () => {
@@ -666,6 +666,67 @@ describe('desktop device workflow', () => {
     expect(saved.knownPopups[0]?.closeAction).toEqual({ left: 100, top: 50, width: 200, height: 100 })
     expect(saved.knownPopups[0]?.features).toHaveLength(1)
     expect(device.calibrateActivityFeature).toHaveBeenLastCalledWith({ left: 100, top: 50, width: 200, height: 100 })
+    expect(device.tapScreen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('calibrates the hard chapter 28 exploration gates and normal targets without tapping', async () => {
+    device.calibrateActivityFeature.mockResolvedValue({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(12) })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    const image = wrapper.get('img').element as HTMLImageElement
+    Object.defineProperties(image, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 500 } })
+    await wrapper.get('img').trigger('load')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500, x: 0, y: 0, toJSON: () => ({}) })
+    await pointer(stage.element, 'pointerdown', 100, 50)
+    await pointer(stage.element, 'pointerup', 300, 150)
+    await wrapper.get('#activity-kind').setValue('hardExploration')
+    await wrapper.findAll('button').find((button) => button.text() === '新建配置')!.trigger('click')
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+
+    const explorationStates: PageState[] = ['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward']
+    expect(wrapper.findAll('#calibration-state option').map((option) => option.attributes('value'))).toEqual(explorationStates)
+    expect((wrapper.get('#activity-name').element as HTMLInputElement).value).toBe('困难第 28 章')
+    for (const state of explorationStates) {
+      await wrapper.get('#calibration-state').setValue(state)
+      await button('添加识别区域').trigger('click')
+      await flushPromises()
+      if (state === 'chapterMap') {
+        expect(wrapper.findAll('button').some((item) => item.text() === '设为动作区域')).toBe(false)
+        await button('添加普通目标区域').trigger('click')
+        await button('添加当前目标识别特征').trigger('click')
+        await flushPromises()
+      } else if (state !== 'battling') {
+        await button('设为动作区域').trigger('click')
+      }
+      if (state === 'stageEntry') {
+        await button('添加第 28 章入口特征').trigger('click')
+        await flushPromises()
+      }
+      if (state === 'chapterEntry') {
+        await button('添加章节与困难门禁特征').trigger('click')
+        await button('添加章节与困难门禁特征').trigger('click')
+        await flushPromises()
+      }
+    }
+    await wrapper.get('#popup-name').setValue('体力不足')
+    await button('添加同名安全暂停条件').trigger('click')
+    await flushPromises()
+    await button('保存配置').trigger('click')
+    await flushPromises()
+
+    const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(saved.kind).toBe('hardExploration')
+    expect(saved.realmRaid).toBeNull()
+    expect(saved.states.map((profile) => profile.state)).toEqual(explorationStates)
+    expect(saved.states.filter((profile) => !['battling', 'chapterMap'].includes(profile.state)).every((profile) => profile.action)).toBe(true)
+    expect(saved.exploration?.chapterEntry).toHaveLength(1)
+    expect(saved.exploration?.chapterRequirements).toHaveLength(2)
+    expect(saved.exploration?.targets).toEqual([{ action: { left: 100, top: 50, width: 200, height: 100 }, features: [expect.objectContaining({ signature: Array(48).fill(12) })] }])
+    expect(saved.exploration?.pauseConditions.map((condition) => condition.name)).toEqual(['体力不足'])
     expect(device.tapScreen).not.toHaveBeenCalled()
     wrapper.unmount()
   })

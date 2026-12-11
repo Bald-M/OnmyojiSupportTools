@@ -19,9 +19,9 @@ use tokio::{
 };
 
 use crate::activity::{
-    ActivityConfig, ActivityKind, ActivitySession, RecognitionResult, Rect as ActivityRect,
-    SafeAction, TaskStatus, VisualFeature, extract_feature, features_match, recognize,
-    recognize_popup,
+    ActivityConfig, ActivityKind, ActivitySession, ClickRecord, RecognitionResult,
+    Rect as ActivityRect, SafeAction, TaskStatus, VisualFeature, ensure_frame_matches,
+    extract_feature, features_match, recognize, recognize_popup,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -33,6 +33,7 @@ use crate::preview::{
     PreviewSink, PreviewSinks, ScrcpyPreviewBackend, validate_scrcpy_server,
 };
 use crate::process::background_command;
+use crate::timeline::{ActivityTimeline, TimelineStep};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const ADB_TIMEOUT: Duration = Duration::from_secs(8);
@@ -391,7 +392,12 @@ struct RuntimeState {
     activity_session: ActivitySession,
     activity_deadline: Option<tokio::time::Instant>,
     handled_popups: u8,
+    /// Consecutive failed or invalid captures in the activity session. Unlike the
+    /// shared `retry_count`, any valid capture resets it, so isolated black frames
+    /// during in-game transitions never add up to a pause.
+    capture_failures: u8,
     device_discovery_warnings: Vec<String>,
+    activity_timeline: ActivityTimeline,
 }
 
 impl RuntimeState {
@@ -403,9 +409,21 @@ impl RuntimeState {
             self.activity_session.status,
             TaskStatus::Idle | TaskStatus::Completed | TaskStatus::Failed
         ) {
-            self.activity_session.pause(reason);
+            self.pause_activity_session(reason);
             self.activity_deadline = None;
         }
+    }
+
+    fn record_retry(&mut self, code: &'static str) {
+        self.activity_timeline
+            .push(&self.activity_session, TimelineStep::Retry)
+            .code = Some(code);
+    }
+
+    fn pause_activity_session(&mut self, reason: &str) {
+        self.activity_session.pause(reason);
+        self.activity_timeline
+            .paused(&self.activity_session, reason);
     }
 }
 
@@ -442,6 +460,16 @@ impl DeviceManager {
         );
         manager.scrcpy_server_path = scrcpy_server_path;
         manager
+    }
+
+    /// Directory where the activity timeline is written on pause or failure.
+    pub fn with_timeline_directory(self, directory: Option<PathBuf>) -> Self {
+        self.state
+            .try_write()
+            .expect("new manager state is unshared")
+            .activity_timeline
+            .set_directory(directory);
+        self
     }
 
     #[cfg(test)]
@@ -971,6 +999,7 @@ impl DeviceManager {
         )?;
         let (width, height) =
             diagnostics::sync_step("png_validation", || validate_png(&output.stdout))?;
+        diagnostics::sync_step("frame_content", || ensure_visible_frame(&output.stdout))?;
 
         let mut state = self.state.write().await;
         if state.active_device_serial.as_deref() != Some(&serial) {
@@ -1128,7 +1157,7 @@ impl DeviceManager {
             .retain(|item| item.id != config.id);
         state.config.activity_configs.push(config);
         if changed_active {
-            state.activity_session.pause("正在使用的活动配置已修改");
+            state.pause_activity_session("正在使用的活动配置已修改");
             state.click_generation = state.click_generation.wrapping_add(1);
         }
         self.save_config(&state.config)?;
@@ -1140,7 +1169,7 @@ impl DeviceManager {
         if state.activity_session.config_id == id
             && state.activity_session.status != TaskStatus::Idle
         {
-            state.activity_session.pause("正在使用的活动配置已删除");
+            state.pause_activity_session("正在使用的活动配置已删除");
             state.click_generation = state.click_generation.wrapping_add(1);
         }
         state.config.activity_configs.retain(|item| item.id != id);
@@ -1215,19 +1244,21 @@ impl DeviceManager {
             ));
         }
         state.activity_session = ActivitySession::start(config_id, target_runs)?;
+        state.activity_timeline.clear();
         state.config.click_settings.delay_minimum_ms = config.click_delay.minimum_ms;
         state.config.click_settings.delay_maximum_ms = config.click_delay.maximum_ms;
         state.config.click_settings.press_minimum_ms = config.press_duration.minimum_ms;
         state.config.click_settings.press_maximum_ms = config.press_duration.maximum_ms;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         state.handled_popups = 0;
+        state.capture_failures = 0;
         Ok(state.activity_session.clone())
     }
 
     pub async fn pause_activity(&self, reason: &str) -> ActivitySession {
         self.cancel_pending_click().await;
         let mut state = self.state.write().await;
-        state.activity_session.pause(reason);
+        state.pause_activity_session(reason);
         state.activity_deadline = None;
         state.activity_session.clone()
     }
@@ -1290,6 +1321,13 @@ impl DeviceManager {
         })?;
         resumed.status = TaskStatus::Navigating;
         resumed.pause_reason = None;
+        // The user confirmed the chapter map again, so a target tap that missed may be retried.
+        if matches!(
+            resumed.last_safe_action,
+            Some(SafeAction::ExplorationTarget(_))
+        ) {
+            resumed.last_safe_action = None;
+        }
         if resumed.current_state != Some(page) {
             resumed.observe_for(config.kind, page)?;
         }
@@ -1304,11 +1342,26 @@ impl DeviceManager {
             ));
         }
         state.activity_session = resumed;
+        state.capture_failures = 0;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
         Ok(state.activity_session.clone())
     }
 
     pub async fn advance_activity(&self) -> Result<ActivitySession, AppError> {
+        let result = self.advance_activity_step().await;
+        if let Err(error) = &result
+            && error.code != "ACTIVITY_NOT_RUNNING"
+        {
+            let mut state = self.state.write().await;
+            let state = &mut *state;
+            state
+                .activity_timeline
+                .failed(&state.activity_session, error.code);
+        }
+        result
+    }
+
+    async fn advance_activity_step(&self) -> Result<ActivitySession, AppError> {
         let (config_id, status) = {
             let state = self.state.read().await;
             (
@@ -1335,29 +1388,6 @@ impl DeviceManager {
         {
             return Ok(self.pause_activity("等待页面状态转换超时").await);
         }
-        let bytes = match self.capture_screen().await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let mut state = self.state.write().await;
-                state.activity_session.retry_count += 1;
-                if state.activity_session.retry_count >= 3 {
-                    state
-                        .activity_session
-                        .pause(format!("截图连续失败：{}", error.message));
-                }
-                let retry = state.activity_session.retry_count;
-                drop(state);
-                if retry < 3 {
-                    let mut rng = StdRng::seed_from_u64(self.activity_runtime.random_seed());
-                    let jitter = rng.random_range(0..=250);
-                    self.activity_runtime
-                        .sleep(Duration::from_millis((1u64 << (retry - 1)) * 1000 + jitter))
-                        .await;
-                }
-                let state = self.state.read().await;
-                return Ok(state.activity_session.clone());
-            }
-        };
         let config = {
             let state = self.state.read().await;
             state
@@ -1370,14 +1400,62 @@ impl DeviceManager {
                     AppError::new("ACTIVITY_CONFIG_NOT_FOUND", "活动配置不存在", "任务已暂停")
                 })?
         };
+        // Black or mismatched frames are invalid captures: they share the bounded
+        // retry and never reach popup checks, recognition or input.
+        let captured = self.capture_screen().await.and_then(|bytes| {
+            let (width, height) = validate_png(&bytes)?;
+            ensure_frame_matches(width, height, config.frame)?;
+            Ok(bytes)
+        });
+        let bytes = match captured {
+            Ok(bytes) => {
+                self.state.write().await.capture_failures = 0;
+                bytes
+            }
+            Err(error) => {
+                let mut state = self.state.write().await;
+                state.activity_session.retry_count =
+                    state.activity_session.retry_count.saturating_add(1);
+                state.capture_failures += 1;
+                state.record_retry(error.code);
+                if state.capture_failures >= 3 {
+                    state.pause_activity_session(&format!("截图连续失败：{}", error.message));
+                }
+                let retry = state.capture_failures;
+                drop(state);
+                if retry < 3 {
+                    let mut rng = StdRng::seed_from_u64(self.activity_runtime.random_seed());
+                    let jitter = rng.random_range(0..=250);
+                    self.activity_runtime
+                        .sleep(Duration::from_millis((1u64 << (retry - 1)) * 1000 + jitter))
+                        .await;
+                }
+                let state = self.state.read().await;
+                return Ok(state.activity_session.clone());
+            }
+        };
         if let Some(popup) = recognize_popup(&bytes, &config)? {
             let (allowed, close) = {
                 let mut state = self.state.write().await;
                 state.handled_popups += 1;
+                let runtime = &mut *state;
+                runtime
+                    .activity_timeline
+                    .push(&runtime.activity_session, TimelineStep::Popup);
                 (state.handled_popups <= 3, popup.close_action)
             };
             if !allowed {
                 return Ok(self.pause_activity("已知弹窗重复出现超过安全上限").await);
+            }
+            let click = ClickRecord::ClosePopup(popup.name.clone());
+            let repeated = self
+                .state
+                .read()
+                .await
+                .activity_session
+                .repeated_click(&click);
+            if let Some(reason) = repeated {
+                return Ok(self.pause_activity(&reason).await);
             }
             {
                 let mut state = self.state.write().await;
@@ -1401,18 +1479,27 @@ impl DeviceManager {
                     .pause_activity(&format!("关闭已知弹窗失败：{}", error.message))
                     .await);
             }
-            return Ok(self.state.read().await.activity_session.clone());
+            let mut state = self.state.write().await;
+            state.activity_session.record_click(click);
+            return Ok(state.activity_session.clone());
         }
-        if let Some(realm_raid) = config.realm_raid.as_ref() {
-            for condition in &realm_raid.pause_conditions {
-                if features_match(&bytes, &condition.features, config.matching.threshold)? {
-                    return Ok(self
-                        .pause_activity(&format!("检测到安全暂停条件：{}", condition.name))
-                        .await);
-                }
+        for condition in config.pause_conditions() {
+            if features_match(&bytes, &condition.features, config.matching.threshold)? {
+                return Ok(self
+                    .pause_activity(&format!("检测到安全暂停条件：{}", condition.name))
+                    .await);
             }
         }
         let recognition = recognize(&bytes, &config)?;
+        {
+            let mut state = self.state.write().await;
+            let state = &mut *state;
+            state.activity_timeline.recognized(
+                &state.activity_session,
+                recognition.matched_state,
+                &recognition.scores,
+            );
+        }
         let Some(page) = recognition.matched_state else {
             return Ok(self
                 .pause_activity(
@@ -1491,6 +1578,65 @@ impl DeviceManager {
                         .await);
                 }
             }
+        } else if let Some(exploration) = config.exploration.as_ref()
+            && page == crate::activity::PageState::StageEntry
+        {
+            if !features_match(
+                &bytes,
+                &exploration.chapter_entry,
+                config.matching.threshold,
+            )? {
+                return Ok(self
+                    .pause_activity("探索地图上未找到已校准的第 28 章入口")
+                    .await);
+            }
+            (
+                profile.and_then(|profile| profile.action),
+                SafeAction::ExplorationChapter,
+            )
+        } else if let Some(exploration) = config.exploration.as_ref()
+            && page == crate::activity::PageState::ChapterEntry
+        {
+            if !features_match(
+                &bytes,
+                &exploration.chapter_requirements,
+                config.matching.threshold,
+            )? {
+                return Ok(self
+                    .pause_activity("章节弹窗不是困难第 28 章，未发送输入")
+                    .await);
+            }
+            (
+                profile.and_then(|profile| profile.action),
+                SafeAction::Page(page),
+            )
+        } else if let Some(exploration) = config.exploration.as_ref()
+            && page == crate::activity::PageState::ChapterMap
+        {
+            {
+                // A target was already tapped on this chapter map: wait for battle preparation
+                // instead of tapping another target while the character is still walking.
+                let state = self.state.read().await;
+                if state.activity_session.current_state == Some(page)
+                    && matches!(
+                        state.activity_session.last_safe_action,
+                        Some(SafeAction::ExplorationTarget(_))
+                    )
+                {
+                    return Ok(state.activity_session.clone());
+                }
+            }
+            let mut chosen = None;
+            for (index, target) in exploration.targets.iter().enumerate() {
+                if features_match(&bytes, &target.features, config.matching.threshold)? {
+                    chosen = Some((index, target.action));
+                    break;
+                }
+            }
+            let Some((index, action)) = chosen else {
+                return Ok(self.pause_activity("章节内地图上没有可信的普通目标").await);
+            };
+            (Some(action), SafeAction::ExplorationTarget(index as u8))
         } else if config.kind == ActivityKind::RealmRaid
             && page == crate::activity::PageState::Opponent
         {
@@ -1521,7 +1667,7 @@ impl DeviceManager {
             let mut state = self.state.write().await;
             if state.activity_session.current_state != Some(page) {
                 if let Err(error) = state.activity_session.observe_for(config.kind, page) {
-                    state.activity_session.pause(error.message);
+                    state.pause_activity_session(&error.message);
                 }
                 if config.kind == ActivityKind::RealmRaid
                     && page == crate::activity::PageState::Defeat
@@ -1532,9 +1678,7 @@ impl DeviceManager {
                             .expect("validated realm raid config")
                             .failure_limit
                 {
-                    state
-                        .activity_session
-                        .pause("连续失败达到安全上限，请检查阵容或对手");
+                    state.pause_activity_session("连续失败达到安全上限，请检查阵容或对手");
                 }
                 state.handled_popups = 0;
                 state.activity_deadline = Some(
@@ -1560,6 +1704,16 @@ impl DeviceManager {
             let Some(rect) = action else {
                 return Ok(self.pause_activity("当前页面缺少安全动作区域").await);
             };
+            let click = ClickRecord::Safe(action_key.clone());
+            let repeated = self
+                .state
+                .read()
+                .await
+                .activity_session
+                .repeated_click(&click);
+            if let Some(reason) = repeated {
+                return Ok(self.pause_activity(&reason).await);
+            }
             if let Some(profile) = profile {
                 let mut state = self.state.write().await;
                 let delay = profile.click_delay.unwrap_or(config.click_delay);
@@ -1580,10 +1734,9 @@ impl DeviceManager {
             {
                 let mut state = self.state.write().await;
                 state.activity_session.retry_count += 1;
+                state.record_retry(error.code);
                 if state.activity_session.retry_count >= 3 {
-                    state
-                        .activity_session
-                        .pause(format!("安全动作连续失败：{}", error.message));
+                    state.pause_activity_session(&format!("安全动作连续失败：{}", error.message));
                 }
                 let retry = state.activity_session.retry_count;
                 drop(state);
@@ -1599,7 +1752,13 @@ impl DeviceManager {
             }
             let mut state = self.state.write().await;
             state.activity_session.retry_count = 0;
+            state.activity_session.record_click(click);
             state.activity_session.last_safe_action = Some(action_key.clone());
+            let runtime = &mut *state;
+            runtime
+                .activity_timeline
+                .push(&runtime.activity_session, TimelineStep::Action)
+                .action = Some(action_key.clone());
             if config.kind == ActivityKind::RealmRaid {
                 if action_key == SafeAction::RealmRaidRefresh {
                     state.activity_session.attempted_opponents.clear();
@@ -1618,6 +1777,7 @@ impl DeviceManager {
                     | crate::activity::PageState::ReturnChallenge
                     | crate::activity::PageState::Opponent
                     | crate::activity::PageState::BattleReady
+                    | crate::activity::PageState::ChapterMap
             ) {
                 state.activity_session.status = TaskStatus::Starting;
             }
@@ -2180,6 +2340,42 @@ fn validate_png(bytes: &[u8]) -> Result<(u32, u32), AppError> {
     Ok((width, height))
 }
 
+/// A frame is near-black when fewer than one pixel in a thousand has any channel
+/// above this level. Dark scenes keep lit UI text, icons and tinted backgrounds.
+const BLACK_FRAME_CHANNEL_MAX: u8 = 16;
+
+fn ensure_visible_frame(bytes: &[u8]) -> Result<(), AppError> {
+    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|_| {
+            AppError::new(
+                "INVALID_FRAME",
+                "ADB 返回的截图无法解码",
+                "请确认模拟器已启动并解锁，然后重试截图",
+            )
+        })?
+        .into_rgb8();
+    let total = u64::from(image.width()) * u64::from(image.height());
+    let required = total.div_ceil(1000) as usize;
+    let lit = image
+        .pixels()
+        .filter(|pixel| {
+            pixel
+                .0
+                .iter()
+                .any(|&channel| channel > BLACK_FRAME_CHANNEL_MAX)
+        })
+        .take(required)
+        .count();
+    if lit < required {
+        return Err(AppError::new(
+            "FRAME_BLACK",
+            "截图画面全黑",
+            "请确认模拟器已完成启动、游戏在前台且未最小化，然后重试截图",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_adb_version(output: &str) -> Option<String> {
     output
         .lines()
@@ -2471,16 +2667,18 @@ mod tests {
         AdbSource, AppError, BundledAdbDistribution, BundledAdbFile, CommandOutput, CommandRunner,
         ConnectEndpoint, DeviceManager, DeviceStatus, DeviceSummary, DiscoveredMuMuInstance,
         LocalEmulatorDiscovery, MuMuDiscovery, Point, enrich_devices,
-        ensure_bundled_server_port_available, ensure_success, parse_devices, parse_endpoint,
-        query_adb_server_identity, select_initial_adb, strings, validate_bundled_adb_files,
-        validate_png,
+        ensure_bundled_server_port_available, ensure_success, ensure_visible_frame, parse_devices,
+        parse_endpoint, query_adb_server_identity, select_initial_adb, strings,
+        validate_bundled_adb_files, validate_png,
     };
     use crate::activity::{
-        ActivityConfig, ActivityKind, FeatureAction, FrameSpec, KnownPopup, Orientation, PageState,
+        ActivityConfig, ActivityKind, ActivitySession, ClickRecord, ExplorationConfig,
+        ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, Orientation, PageState,
         RealmRaidConfig, RealmRaidOpponent, RealmRaidPauseCondition, Rect, SafeAction,
         StateProfile, TaskStatus, TimingRange, extract_feature,
     };
     use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
+    use crate::timeline::TimelineStep;
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
@@ -2702,10 +2900,28 @@ mod tests {
     }
 
     fn solid_png(color: [u8; 3]) -> Vec<u8> {
-        let image = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(16, 16, Rgb(color)));
+        sized_png(16, 16, color)
+    }
+
+    fn sized_png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+        encode_png(ImageBuffer::from_pixel(width, height, Rgb(color)))
+    }
+
+    fn encode_png(buffer: ImageBuffer<Rgb<u8>, Vec<u8>>) -> Vec<u8> {
         let mut bytes = Cursor::new(Vec::new());
-        image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+        DynamicImage::ImageRgb8(buffer)
+            .write_to(&mut bytes, ImageFormat::Png)
+            .unwrap();
         bytes.into_inner()
+    }
+
+    /// A 1280×720 night scene: almost all near-black, with `lit` bright pixels of UI text.
+    fn dark_scene_png(lit: u32) -> Vec<u8> {
+        let mut buffer = ImageBuffer::from_pixel(1280, 720, Rgb([6, 6, 8]));
+        for index in 0..lit {
+            buffer.put_pixel(index % 1280, index / 1280, Rgb([230, 220, 180]));
+        }
+        encode_png(buffer)
     }
 
     fn activity_config(pages: &[(PageState, Vec<u8>)]) -> ActivityConfig {
@@ -2865,6 +3081,119 @@ mod tests {
             pause_conditions: vec![],
         });
         config
+    }
+
+    fn exploration_pages() -> Vec<(PageState, Vec<u8>)> {
+        vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::ChapterEntry, solid_png([10, 10, 240])),
+            (PageState::ChapterMap, solid_png([240, 120, 10])),
+            (PageState::BattleReady, solid_png([120, 240, 10])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+        ]
+    }
+
+    /// Hard exploration config whose gates and both target slots match their own pages.
+    fn exploration_config(pages: &[(PageState, Vec<u8>)]) -> ActivityConfig {
+        let mut config = ActivityConfig::example_for_test();
+        config.kind = ActivityKind::HardExploration;
+        config.frame = FrameSpec {
+            width: 16,
+            height: 16,
+            orientation: Orientation::Landscape,
+        };
+        config.click_delay = TimingRange {
+            minimum_ms: 0,
+            maximum_ms: 0,
+        };
+        config.press_duration = TimingRange {
+            minimum_ms: 1,
+            maximum_ms: 1,
+        };
+        config.states = pages
+            .iter()
+            .enumerate()
+            .map(|(index, (state, png))| StateProfile {
+                state: *state,
+                features: vec![
+                    extract_feature(
+                        png,
+                        Rect {
+                            left: 0,
+                            top: 0,
+                            width: 16,
+                            height: 16,
+                        },
+                    )
+                    .unwrap(),
+                ],
+                action: (!matches!(state, PageState::Battling | PageState::ChapterMap)).then_some(
+                    Rect {
+                        left: index as u32 + 1,
+                        top: 1,
+                        width: 1,
+                        height: 1,
+                    },
+                ),
+                click_delay: None,
+                press_duration: None,
+            })
+            .collect();
+        let features = |state: PageState| {
+            config
+                .states
+                .iter()
+                .find(|profile| profile.state == state)
+                .unwrap()
+                .features
+                .clone()
+        };
+        config.exploration = Some(ExplorationConfig {
+            chapter_entry: features(PageState::StageEntry),
+            chapter_requirements: [
+                features(PageState::ChapterEntry),
+                features(PageState::ChapterEntry),
+            ]
+            .concat(),
+            targets: (0..2)
+                .map(|index| ExplorationTarget {
+                    features: vec![
+                        extract_feature(
+                            &pages
+                                .iter()
+                                .find(|(state, _)| *state == PageState::ChapterMap)
+                                .unwrap()
+                                .1,
+                            Rect {
+                                left: index * 8,
+                                top: 0,
+                                width: 8,
+                                height: 16,
+                            },
+                        )
+                        .unwrap(),
+                    ],
+                    action: Rect {
+                        left: 10 + index * 2,
+                        top: 8,
+                        width: 1,
+                        height: 1,
+                    },
+                })
+                .collect(),
+            pause_conditions: vec![],
+        });
+        config
+    }
+
+    fn swipes(calls: &[Vec<String>]) -> Vec<Vec<String>> {
+        calls
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "swipe"))
+            .cloned()
+            .collect()
     }
 
     fn bundled_server_identity(adb_path: &Path) -> AdbServerIdentity {
@@ -3655,10 +3984,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
-        let screenshot = [
-            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
-            0, 5, 0, 0, 0, 2, 208,
-        ];
+        let screenshot = sized_png(1280, 720, [60, 60, 60]);
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success("List of devices attached\nemulator-5554 device model:LDPlayer_9\n"),
@@ -3817,10 +4143,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
-        let screenshot = [
-            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0,
-            0, 0, 2, 0, 0, 0, 1, 0,
-        ];
+        let screenshot = sized_png(2, 1, [60, 60, 60]);
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success(
@@ -4464,6 +4787,305 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hard_exploration_settles_once_and_never_taps_a_second_target_or_during_battle() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        // The chapter map is captured twice after the target tap (character still walking) and
+        // once more after the reward returns to it.
+        for (state, tap) in [
+            (PageState::ActivityEntry, true),
+            (PageState::StageEntry, true),
+            (PageState::ChapterEntry, true),
+            (PageState::ChapterMap, true),
+            (PageState::ChapterMap, false),
+            (PageState::BattleReady, true),
+            (PageState::Battling, false),
+            (PageState::Battling, false),
+            (PageState::Reward, true),
+            (PageState::Reward, false),
+            (PageState::ChapterMap, false),
+        ] {
+            outputs.push(success_bytes(&page(state)));
+            if tap {
+                outputs.push(success(""));
+            }
+        }
+        let steps = outputs.len();
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("exploration.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(exploration_config(&pages))
+            .await
+            .unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+
+        let mut completed_before_return = 0;
+        for _ in 0..11 {
+            let session = manager.advance_activity().await.unwrap();
+            if session.current_state == Some(PageState::Reward) {
+                completed_before_return = completed_before_return.max(session.completed_runs);
+            }
+        }
+
+        let session = manager.state.read().await.activity_session.clone();
+        assert_eq!(completed_before_return, 0);
+        assert_eq!(session.completed_runs, 1);
+        assert_eq!(session.status, TaskStatus::Completed);
+        let calls = runner.calls().await;
+        assert_eq!(calls.len(), steps);
+        let taps = swipes(&calls);
+        assert_eq!(taps.len(), 6);
+        // The fourth tap is the first calibrated normal target; no other target is ever tapped.
+        let point = |args: &Vec<String>| {
+            let swipe = args.iter().position(|arg| arg == "swipe").unwrap();
+            args[swipe + 1..swipe + 3].to_vec()
+        };
+        assert_eq!(point(&taps[3]), strings(&["10", "8"]));
+        assert!(!taps.iter().any(|args| point(args) == strings(&["12", "8"])));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_waits_after_a_target_tap_and_retries_only_after_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mark = [200, 30, 30];
+        let two_tone = |top_right: [u8; 3]| {
+            let image = DynamicImage::ImageRgb8(ImageBuffer::from_fn(16, 16, |x, y| {
+                Rgb(match (x < 8, y < 8) {
+                    (true, _) => [240, 120, 10],
+                    (false, true) => top_right,
+                    (false, false) => mark,
+                })
+            }));
+            let mut bytes = Cursor::new(Vec::new());
+            image.write_to(&mut bytes, ImageFormat::Png).unwrap();
+            bytes.into_inner()
+        };
+        // Both target markers visible, then only slot 1's while the character walks over slot 0.
+        let both = two_tone(mark);
+        let walking = two_tone([30, 30, 200]);
+        let mut pages = exploration_pages();
+        pages[3].1 = both.clone();
+        let mut config = exploration_config(&pages);
+        let half = |left, top, width, height| {
+            extract_feature(
+                &both,
+                Rect {
+                    left,
+                    top,
+                    width,
+                    height,
+                },
+            )
+            .unwrap()
+        };
+        config.states[3].features = vec![half(0, 0, 8, 16)];
+        let exploration = config.exploration.as_mut().unwrap();
+        exploration.targets[0].features = vec![half(8, 0, 8, 8)];
+        // Two legal pixels: a retried tap must land on a different final point than the last one.
+        exploration.targets[0].action = Rect {
+            left: 9,
+            top: 8,
+            width: 2,
+            height: 1,
+        };
+        exploration.targets[1].features = vec![half(8, 8, 8, 8)];
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&pages[0].1),
+            success(""),
+            success_bytes(&pages[1].1),
+            success(""),
+            success_bytes(&pages[2].1),
+            success(""),
+            success_bytes(&both),
+            success(""),
+            success_bytes(&walking),
+            success_bytes(&both),
+            success_bytes(&both),
+            success(""),
+        ]));
+        let manager = DeviceManager::with_runner(
+            directory.path().join("exploration-walk.json"),
+            runner.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+        for _ in 0..5 {
+            manager.advance_activity().await.unwrap();
+        }
+        let point = |args: &Vec<String>| {
+            let swipe = args.iter().position(|arg| arg == "swipe").unwrap();
+            args[swipe + 1..swipe + 3].to_vec()
+        };
+        let taps = swipes(&runner.calls().await);
+        assert_eq!(taps.len(), 4);
+        assert!(!taps.iter().any(|args| point(args) == strings(&["12", "8"])));
+
+        // A missed tap is only retried after the user pauses and confirms the chapter map again.
+        manager.pause_activity("用户暂停").await;
+        manager.resume_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let taps = swipes(&runner.calls().await);
+        assert_eq!(taps.len(), 5);
+        assert_ne!(point(&taps[4]), point(&taps[3]));
+        assert!(
+            [strings(&["9", "8"]), strings(&["10", "8"])].contains(&point(&taps[4])),
+            "the retry stays inside the first target's click area"
+        );
+    }
+
+    async fn run_exploration_until_pause(
+        name: &str,
+        config: ActivityConfig,
+        frames: &[Vec<u8>],
+    ) -> (ActivitySession, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        for (index, frame) in frames.iter().enumerate() {
+            outputs.push(success_bytes(frame));
+            if index + 1 < frames.len() {
+                outputs.push(success(""));
+            }
+        }
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager = DeviceManager::with_runner(directory.path().join(name), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+        let mut session = manager.state.read().await.activity_session.clone();
+        for _ in frames {
+            session = manager.advance_activity().await.unwrap();
+        }
+        (session, swipes(&runner.calls().await).len())
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_without_input_on_the_wrong_chapter_or_difficulty() {
+        let pages = exploration_pages();
+        let mut config = exploration_config(&pages);
+        // The hard-difficulty gate was calibrated on a different frame than the popup shown now.
+        config.exploration.as_mut().unwrap().chapter_requirements[1] =
+            config.states[0].features[0].clone();
+        let frames: Vec<_> = pages[..3].iter().map(|(_, png)| png.clone()).collect();
+
+        let (session, taps) =
+            run_exploration_until_pause("exploration-difficulty.json", config, &frames).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("困难第 28 章")
+        );
+        assert_eq!(taps, 2);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_without_input_when_chapter_28_entry_is_missing() {
+        let pages = exploration_pages();
+        let mut config = exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_entry = config.states[0].features.clone();
+        let frames: Vec<_> = pages[..2].iter().map(|(_, png)| png.clone()).collect();
+
+        let (session, taps) =
+            run_exploration_until_pause("exploration-entry.json", config, &frames).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("第 28 章入口")
+        );
+        assert_eq!(taps, 1);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_without_input_when_no_target_is_trusted() {
+        let pages = exploration_pages();
+        let mut config = exploration_config(&pages);
+        for target in &mut config.exploration.as_mut().unwrap().targets {
+            target.features[0].signature = config.states[0].features[0].signature.clone();
+        }
+        let frames: Vec<_> = pages[..4].iter().map(|(_, png)| png.clone()).collect();
+
+        let (session, taps) =
+            run_exploration_until_pause("exploration-target.json", config, &frames).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("普通目标"));
+        assert_eq!(taps, 3);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_before_tapping_when_stamina_runs_out() {
+        let pages = exploration_pages();
+        let mut config = exploration_config(&pages);
+        let chapter_map = config.exploration.as_ref().unwrap().targets[0]
+            .features
+            .clone();
+        config
+            .exploration
+            .as_mut()
+            .unwrap()
+            .pause_conditions
+            .push(RealmRaidPauseCondition {
+                name: "体力不足".into(),
+                features: chapter_map,
+            });
+        let frames: Vec<_> = pages[..4].iter().map(|(_, png)| png.clone()).collect();
+
+        let (session, taps) =
+            run_exploration_until_pause("exploration-stamina.json", config, &frames).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("体力不足"));
+        assert_eq!(taps, 3);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_without_input_on_an_unknown_frame() {
+        let pages = exploration_pages();
+        let config = exploration_config(&pages);
+        let mut frames: Vec<_> = pages[..4].iter().map(|(_, png)| png.clone()).collect();
+        frames.push(solid_png([128, 128, 128]));
+
+        let (session, taps) =
+            run_exploration_until_pause("exploration-unknown.json", config, &frames).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(taps, 4);
+    }
+
+    #[tokio::test]
     async fn resume_requires_a_fresh_uniquely_recognized_frame() {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
@@ -4661,12 +5283,7 @@ mod tests {
             .start_activity("config".into(), 1)
             .await
             .unwrap();
-        retry_manager
-            .state
-            .write()
-            .await
-            .activity_session
-            .retry_count = 2;
+        retry_manager.state.write().await.capture_failures = 2;
         assert_eq!(
             retry_manager.advance_activity().await.unwrap().status,
             TaskStatus::Paused
@@ -4903,6 +5520,712 @@ mod tests {
                 .filter(|args| args.iter().any(|arg| arg == "swipe"))
                 .count(),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn realm_raid_pauses_a_refresh_and_opponent_ping_pong_before_tapping() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Opponent, solid_png([240, 120, 10])),
+            (PageState::BattleReady, solid_png([120, 240, 10])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::Defeat, solid_png([10, 240, 240])),
+        ];
+        let mut config = realm_raid_config(&pages);
+        // Only the first opponent looks available, and tapping it never opens the details page.
+        let unavailable = config.states[0].features.clone();
+        for opponent in &mut config.realm_raid.as_mut().unwrap().opponents[1..] {
+            opponent.available_features = unavailable.clone();
+        }
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        for page in [&pages[0].1, &pages[1].1] {
+            outputs.push(success_bytes(page));
+            outputs.push(success(""));
+        }
+        for _ in 0..11 {
+            outputs.push(success_bytes(&pages[2].1));
+            outputs.push(success(""));
+        }
+        outputs.push(success_bytes(&pages[2].1));
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("ping-pong.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 30).await.unwrap();
+
+        for _ in 0..14 {
+            manager.advance_activity().await.unwrap();
+        }
+
+        let session = manager.state.read().await.activity_session.clone();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(
+            session.pause_reason.as_ref().unwrap().message,
+            "重复点击：结界刷新/结界对手 1"
+        );
+        assert_eq!(
+            session.last_safe_action,
+            Some(SafeAction::RealmRaidOpponent(0))
+        );
+        let taps = runner
+            .calls()
+            .await
+            .into_iter()
+            .filter(|args| args.iter().any(|arg| arg == "swipe"))
+            .count();
+        assert_eq!(taps, 2 + 11, "the click that closes the loop is never sent");
+        assert_eq!(
+            session.repeated_click(&ClickRecord::Safe(SafeAction::RealmRaidRefresh)),
+            None,
+            "pausing clears the history so a confirmed resume starts fresh"
+        );
+    }
+
+    #[tokio::test]
+    async fn many_settled_runs_never_trigger_the_repeated_click_guard() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let runs = 10;
+        let mut sequence = vec![
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::Challenge,
+        ];
+        for _ in 0..runs {
+            sequence.extend([
+                PageState::Battling,
+                PageState::Reward,
+                PageState::ReturnChallenge,
+            ]);
+        }
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        let sequence_len = sequence.len();
+        for (index, state) in sequence.into_iter().enumerate() {
+            let png = &pages.iter().find(|(page, _)| *page == state).unwrap().1;
+            outputs.push(success_bytes(png));
+            if state != PageState::Battling
+                && !(state == PageState::ReturnChallenge && index + 1 == sequence_len)
+            {
+                outputs.push(success(""));
+            }
+        }
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("config.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(activity_config(&pages))
+            .await
+            .unwrap();
+        manager.start_activity("config".into(), runs).await.unwrap();
+
+        for _ in 0..sequence_len {
+            manager.advance_activity().await.unwrap();
+        }
+
+        let session = manager.state.read().await.activity_session.clone();
+        assert!(session.pause_reason.is_none());
+        assert_eq!(session.completed_runs, runs);
+        assert_eq!(session.status, TaskStatus::Completed);
+        // Reward and return-to-challenge alternate every run; settlement keeps them from piling up.
+        assert_eq!(
+            runner
+                .calls()
+                .await
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "swipe"))
+                .count(),
+            3 + 2 * runs as usize - 1
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_and_device_adb_or_config_changes_clear_the_click_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ]));
+        let manager = DeviceManager::with_runner(directory.path().join("config.json"), runner);
+        manager.set_adb_path(adb_path).await.unwrap();
+        let config = activity_config(&pages);
+        manager.save_activity_config(config.clone()).await.unwrap();
+        let click = ClickRecord::Safe(SafeAction::Page(PageState::Reward));
+        let fill_history = async || {
+            manager.start_activity("config".into(), 1).await.unwrap();
+            let mut state = manager.state.write().await;
+            for _ in 0..7 {
+                state.activity_session.record_click(click.clone());
+            }
+            assert!(state.activity_session.repeated_click(&click).is_some());
+        };
+        let history_cleared = async || {
+            manager
+                .state
+                .read()
+                .await
+                .activity_session
+                .repeated_click(&click)
+                .is_none()
+        };
+
+        fill_history().await;
+        manager.stop_activity().await;
+        assert!(history_cleared().await, "stop");
+
+        fill_history().await;
+        manager
+            .state
+            .write()
+            .await
+            .invalidate_device_context("活动设备已切换");
+        assert!(history_cleared().await, "device or ADB change");
+
+        fill_history().await;
+        manager.save_activity_config(config).await.unwrap();
+        assert!(history_cleared().await, "config change");
+    }
+
+    #[tokio::test]
+    async fn realm_raid_defeats_refresh_and_rewards_never_trigger_the_repeated_click_guard() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Opponent, solid_png([240, 120, 10])),
+            (PageState::BattleReady, solid_png([120, 240, 10])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::Defeat, solid_png([10, 240, 240])),
+        ];
+        // The board is recognized by its left half; a claimable progress reward shows on the right.
+        let left = Rect {
+            left: 0,
+            top: 0,
+            width: 8,
+            height: 16,
+        };
+        let right = Rect { left: 8, ..left };
+        let challenge = pages[2].1.clone();
+        let challenge_with_reward = {
+            let image = ImageBuffer::from_fn(16, 16, |x, _| {
+                if x < 8 {
+                    Rgb([10, 10, 240])
+                } else {
+                    Rgb([200, 200, 200])
+                }
+            });
+            let mut bytes = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(image)
+                .write_to(&mut bytes, ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let mut config = realm_raid_config(&pages);
+        let board = vec![extract_feature(&challenge, left).unwrap()];
+        config
+            .states
+            .iter_mut()
+            .find(|profile| profile.state == PageState::Challenge)
+            .unwrap()
+            .features = board.clone();
+        let realm_raid = config.realm_raid.as_mut().unwrap();
+        for opponent in &mut realm_raid.opponents {
+            opponent.available_features = board.clone();
+        }
+        realm_raid.refresh.features = board;
+        realm_raid.progress_rewards[0].features =
+            vec![extract_feature(&challenge_with_reward, right).unwrap()];
+        realm_raid.failure_limit = 9;
+
+        let round = |result: PageState| {
+            [
+                PageState::Challenge,
+                PageState::Opponent,
+                PageState::BattleReady,
+                PageState::Battling,
+                result,
+            ]
+        };
+        let mut frames = vec![PageState::ActivityEntry, PageState::StageEntry];
+        for _ in 0..8 {
+            frames.extend(round(PageState::Defeat));
+        }
+        frames.extend(round(PageState::Reward));
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        let mut push = |png: &[u8], tap: bool| {
+            outputs.push(success_bytes(png));
+            if tap {
+                outputs.push(success(""));
+            }
+        };
+        for state in &frames {
+            let png = &pages.iter().find(|(page, _)| page == state).unwrap().1;
+            push(png, *state != PageState::Battling);
+        }
+        push(&challenge_with_reward, true); // first win settles, then claim the progress reward
+        push(&challenge, true); // every opponent was attempted, so refresh
+        for state in round(PageState::Reward) {
+            let png = &pages.iter().find(|(page, _)| *page == state).unwrap().1;
+            push(png, state != PageState::Battling);
+        }
+        push(&challenge, false); // second win settles and completes the task
+        let ticks = frames.len() + 2 + 5 + 1;
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("realm-normal.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 2).await.unwrap();
+
+        let mut actions = Vec::new();
+        for _ in 0..ticks {
+            let session = manager.advance_activity().await.unwrap();
+            assert!(session.pause_reason.is_none(), "{:?}", session.pause_reason);
+            actions.push(session.last_safe_action);
+        }
+
+        let session = manager.state.read().await.activity_session.clone();
+        assert_eq!(session.status, TaskStatus::Completed);
+        assert_eq!(session.completed_runs, 2);
+        assert!(actions.contains(&Some(SafeAction::RealmRaidProgressReward(0))));
+        assert!(actions.contains(&Some(SafeAction::RealmRaidRefresh)));
+        assert_eq!(
+            runner
+                .calls()
+                .await
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "swipe"))
+                .count(),
+            2 + 4 * 9 + 2 + 4
+        );
+    }
+
+    fn read_timeline(directory: &Path) -> serde_json::Value {
+        let text = std::fs::read_to_string(directory.join(crate::timeline::TIMELINE_FILE)).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn timeline_steps(snapshot: &serde_json::Value) -> Vec<String> {
+        snapshot["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["step"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn activity_timeline_is_saved_on_pause_without_private_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let log_dir = directory.path().join("log");
+        std::fs::create_dir(&log_dir).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let private = "emulator-5554 192.168.1.9 C:\\Users\\private";
+        let mut results = vec![
+            Ok(success(
+                "Android Debug Bridge version 1.0.41\nVersion 35.0.2",
+            )),
+            Ok(success(
+                "List of devices attached\nemulator-5554 device model:MuMu_12\n",
+            )),
+            Ok(success_bytes(&pages[0].1)),
+            Ok(success("")),
+        ];
+        for _ in 0..3 {
+            results.push(Err(AppError::new("CAPTURE_FAILED", private, "重试")));
+        }
+        let runner = Arc::new(FakeRunner::with_results(results));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner,
+            Arc::new(FakeActivityRuntime::new(3)),
+        )
+        .with_timeline_directory(Some(log_dir.clone()));
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(activity_config(&pages))
+            .await
+            .unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+
+        manager.advance_activity().await.unwrap();
+        assert!(!log_dir.join(crate::timeline::TIMELINE_FILE).exists());
+        for _ in 0..3 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(
+            manager.state.read().await.activity_session.status,
+            TaskStatus::Paused
+        );
+
+        let snapshot = read_timeline(&log_dir);
+        assert_eq!(snapshot["step"], "paused");
+        assert_eq!(
+            timeline_steps(&snapshot),
+            ["recognized", "action", "retry", "retry", "retry", "paused"]
+        );
+        let entries = snapshot["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["recognizedState"], "activityEntry");
+        assert!(entries[0]["scores"][0]["score"].is_number());
+        assert_eq!(entries[1]["action"]["kind"], "page");
+        assert_eq!(entries[4]["code"], "CAPTURE_FAILED");
+        assert_eq!(entries[4]["retryCount"], 3);
+        assert_eq!(entries[5]["reason"], "截图连续失败");
+        let text = std::fs::read_to_string(log_dir.join(crate::timeline::TIMELINE_FILE)).unwrap();
+        for secret in ["emulator-5554", "192.168.1.9", "private", "config.json"] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+
+        manager.start_activity("config".into(), 1).await.unwrap();
+        assert!(
+            manager
+                .state
+                .read()
+                .await
+                .activity_timeline
+                .entries()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn activity_failure_saves_timeline_and_write_errors_do_not_block_the_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let blocked = directory.path().join("blocked");
+        std::fs::write(&blocked, "x").unwrap();
+        let log_dir = directory.path().join("log");
+        std::fs::create_dir(&log_dir).unwrap();
+
+        for (name, timeline_dir) in [("ok", log_dir.clone()), ("blocked", blocked.join("log"))] {
+            let runner = Arc::new(FakeRunner::with_results(vec![
+                Ok(success(
+                    "Android Debug Bridge version 1.0.41\nVersion 35.0.2",
+                )),
+                Ok(success(
+                    "List of devices attached\nemulator-5554 device model:MuMu_12\n",
+                )),
+            ]));
+            let manager = DeviceManager::with_runner_and_activity_runtime(
+                directory.path().join(format!("{name}.json")),
+                runner,
+                Arc::new(FakeActivityRuntime::new(5)),
+            )
+            .with_timeline_directory(Some(timeline_dir));
+            manager.set_adb_path(adb_path.clone()).await.unwrap();
+            manager
+                .save_activity_config(activity_config(&pages))
+                .await
+                .unwrap();
+            manager.start_activity("config".into(), 1).await.unwrap();
+            // Invalid frames are retried (#47), so fail the step through a config
+            // that disappears while the session is still running.
+            manager.state.write().await.config.activity_configs.clear();
+
+            let error = manager.advance_activity().await.unwrap_err();
+            assert_eq!(error.code, "ACTIVITY_CONFIG_NOT_FOUND");
+            assert_eq!(
+                manager.pause_activity("用户暂停").await.status,
+                TaskStatus::Paused
+            );
+            let steps: Vec<_> = manager
+                .state
+                .read()
+                .await
+                .activity_timeline
+                .entries()
+                .iter()
+                .map(|entry| entry.step)
+                .collect();
+            assert_eq!(steps, [TimelineStep::Failed, TimelineStep::Paused]);
+            assert_eq!(
+                manager.advance_activity().await.unwrap_err().code,
+                "ACTIVITY_NOT_RUNNING"
+            );
+        }
+
+        let snapshot = read_timeline(&log_dir);
+        assert_eq!(timeline_steps(&snapshot), ["failed", "paused"]);
+        assert!(snapshot["entries"][0]["code"].is_string());
+        assert_eq!(snapshot["entries"][1]["reason"], "用户暂停");
+        assert!(!blocked.join("log").exists());
+    }
+
+    #[test]
+    fn black_frame_threshold_rejects_blank_screens_but_keeps_dark_scenes() {
+        assert_eq!(
+            ensure_visible_frame(&sized_png(1280, 720, [0, 0, 0]))
+                .unwrap_err()
+                .code,
+            "FRAME_BLACK"
+        );
+        // Renderer noise just above zero is still blank.
+        assert_eq!(
+            ensure_visible_frame(&sized_png(1280, 720, [16, 16, 16]))
+                .unwrap_err()
+                .code,
+            "FRAME_BLACK"
+        );
+        // 921 lit pixels is just under 1 in 1000 of 921600.
+        assert_eq!(
+            ensure_visible_frame(&dark_scene_png(921)).unwrap_err().code,
+            "FRAME_BLACK"
+        );
+        ensure_visible_frame(&dark_scene_png(922)).unwrap();
+        // A uniformly dark but tinted night background is a real frame.
+        ensure_visible_frame(&sized_png(1280, 720, [10, 14, 28])).unwrap();
+        ensure_visible_frame(&sized_png(1280, 720, [17, 17, 17])).unwrap();
+        assert_eq!(
+            ensure_visible_frame(&sized_png(16, 16, [0, 0, 0])[..60])
+                .unwrap_err()
+                .code,
+            "INVALID_FRAME"
+        );
+    }
+
+    #[tokio::test]
+    async fn black_capture_is_rejected_without_replacing_the_last_valid_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let valid = sized_png(16, 16, [240, 10, 10]);
+        let black = sized_png(16, 16, [0, 0, 0]);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&black),
+            success_bytes(&valid),
+            success_bytes(&black),
+        ]));
+        let manager = DeviceManager::with_runner(directory.path().join("config.json"), runner);
+        manager.set_adb_path(adb_path).await.unwrap();
+        let region = Rect {
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+        };
+
+        let error = manager.capture_screen().await.unwrap_err();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            ("FRAME_BLACK", "截图画面全黑")
+        );
+        assert!(manager.snapshot().await.last_frame.is_none());
+        assert_eq!(
+            manager
+                .calibrate_activity_feature(region)
+                .await
+                .unwrap_err()
+                .code,
+            "FRAME_REQUIRED"
+        );
+
+        manager.capture_screen().await.unwrap();
+        let frame = manager.snapshot().await.last_frame.unwrap();
+        assert_eq!(
+            manager.capture_screen().await.unwrap_err().code,
+            "FRAME_BLACK"
+        );
+        let kept = manager.snapshot().await.last_frame.unwrap();
+        assert_eq!(
+            (kept.width, kept.height, kept.captured_at),
+            (frame.width, frame.height, frame.captured_at)
+        );
+        // Calibration still reads the last valid frame, never the black one.
+        let feature = manager.calibrate_activity_feature(region).await.unwrap();
+        assert_eq!(&feature.signature[..3], &[240, 10, 10]);
+    }
+
+    async fn run_session_with_invalid_captures(
+        captures: Vec<Vec<u8>>,
+    ) -> (ActivitySession, Vec<Vec<String>>) {
+        let advances = captures.len();
+        run_session_with_outputs(
+            captures.iter().map(|bytes| success_bytes(bytes)).collect(),
+            advances,
+        )
+        .await
+    }
+
+    async fn run_session_with_outputs(
+        commands: Vec<CommandOutput>,
+        advances: usize,
+    ) -> (ActivitySession, Vec<Vec<String>>) {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let mut outputs = vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+        ];
+        outputs.extend(commands);
+        let runner = Arc::new(FakeRunner::with_outputs(outputs));
+        let runtime = Arc::new(FakeActivityRuntime::new(7));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("config.json"),
+            runner.clone(),
+            runtime,
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        manager
+            .save_activity_config(activity_config(&pages))
+            .await
+            .unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+        let mut session = manager.snapshot().await.activity_session;
+        for _ in 0..advances {
+            session = manager.advance_activity().await.unwrap();
+        }
+        (session, runner.calls().await)
+    }
+
+    #[tokio::test]
+    async fn black_frames_retry_then_pause_without_input() {
+        let black = solid_png([0, 0, 0]);
+        let (session, calls) = run_session_with_invalid_captures(vec![black; 3]).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(session.retry_count, 3);
+        assert_eq!(
+            session.pause_reason.unwrap().message,
+            "截图连续失败：截图画面全黑"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "swipe"))
+        );
+    }
+
+    #[tokio::test]
+    async fn mismatched_frames_pause_with_a_size_reason_instead_of_unknown_page() {
+        let rotated = sized_png(16, 32, [240, 10, 10]);
+        let (session, calls) = run_session_with_invalid_captures(vec![rotated; 3]).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        let reason = session.pause_reason.unwrap().message;
+        assert_eq!(
+            reason,
+            "截图连续失败：截图尺寸或方向与活动配置不符：当前 16×32（竖屏），配置 16×16（横屏）"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "swipe"))
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_black_frames_between_valid_captures_do_not_pause() {
+        // After the entry tap the session waits on the same page; those valid captures
+        // leave the shared retry count alone but still end each black-frame streak.
+        let black = solid_png([0, 0, 0]);
+        let entry = solid_png([240, 10, 10]);
+        let (session, calls) = run_session_with_outputs(
+            vec![
+                success_bytes(&entry),
+                success(""),
+                success_bytes(&black),
+                success_bytes(&entry),
+                success_bytes(&black),
+                success_bytes(&entry),
+                success_bytes(&black),
+            ],
+            6,
+        )
+        .await;
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(session.retry_count, 3);
+        assert!(session.pause_reason.is_none());
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|args| args.iter().any(|arg| arg == "swipe"))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_frame_is_retried_before_the_page_is_recognized() {
+        let (session, calls) = run_session_with_invalid_captures(vec![
+            solid_png([0, 0, 0]),
+            sized_png(16, 32, [240, 10, 10]),
+        ])
+        .await;
+        assert_eq!(session.status, TaskStatus::Navigating);
+        assert_eq!(session.retry_count, 2);
+        assert!(session.current_state.is_none());
+        assert!(
+            calls
+                .iter()
+                .all(|args| !args.iter().any(|arg| arg == "swipe"))
         );
     }
 }
