@@ -44,7 +44,12 @@ Windows x64 的 WebView2 能否持续低延迟解码并显示 MuMu 12 经当前�
 
 ## 已知风险与下一决策
 
-- WebCodecs 与 H.264 hardware acceleration 的实际可用性取决于目标 WebView2 Runtime、GPU 驱动与系统媒体组件。“WebCodecs 不可用或解码失败”的提示路径尚未在目标机实测：第四轮尝试用 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量和当前用户的 WebView2 `AdditionalBrowserArguments` 注册表策略传入 `--disable-blink-features=WebCodecs`，应用的 WebView2 进程命令行都只有 Tauri 自带的 `--disable-features` 参数，预览照常显示，两种办法都未生效；测试用的注册表项已删除。该路径目前也没有前端单元测试覆盖。
+- WebCodecs 与 H.264 hardware acceleration 的实际可用性取决于目标 WebView2 Runtime、GPU 驱动与系统媒体组件。“WebCodecs 不可用或解码失败”的提示路径尚未在目标机实测：第四轮尝试用 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量和当前用户的 WebView2 `AdditionalBrowserArguments` 注册表策略传入 `--disable-blink-features=WebCodecs`，应用的 WebView2 进程命令行都只有 Tauri 自带的 `--disable-features` 参数，预览照常显示，两种办法都未生效；测试用的注册表项已删除。随后 PR #59 加入测试用环境变量 `ONMYOJI_PREVIEW_FAULT`，并补了前端单元测试。同日用该 PR 的 CI 安装包实测（安装包哈希与 CI 产物一致）：
+  - `no-webcodecs`：点“实时预览”后立即停止，状态栏显示“当前 WebView2 不支持 H.264 WebCodecs 解码”和“实时预览已停止，请继续使用“刷新截图””；随后“刷新截图”正常取图。
+  - `decode-error`：收到首个关键帧后停止，状态栏显示“实时预览解码失败：已按 ONMYOJI_PREVIEW_FAULT 模拟 H.264 解码失败”和同样的回退提示；“刷新截图”正常取图。停止后设备上没有残留端口转发、`app_process` 或 scrcpy-server 文件。
+  - 清除变量重启应用后，实时预览恢复正常（约 30 FPS）。
+  
+  真实 WebView2 缺少 WebCodecs 或驱动解码失败的情况仍只能靠模拟覆盖。
 - 原生分辨率编码在 1080p 以上模拟器上负载更高；若达不到 30 FPS，需另行决定缩放与点击坐标换算。
 - 方向变化依赖 scrcpy session 包；MuMu 12 上已验证旋转后尺寸更新、坐标清除和单点点击，横屏、竖屏四角点击也已验证。
 - 码流自然结束、服务端非零退出、读取失败、协议无法识别或首帧前或包体读取中 8 秒码流停滞会触发带稳定原因码、退出码、首末数据时间和截断 stderr 的结束事件并自动回退；仍需在目标设备记录诊断结果。
