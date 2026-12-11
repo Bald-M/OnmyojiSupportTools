@@ -23,6 +23,7 @@ pub enum ActivityKind {
     #[default]
     Generic,
     RealmRaid,
+    HardExploration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -80,6 +81,8 @@ pub enum PageState {
     Reward,
     Defeat,
     ReturnChallenge,
+    ChapterEntry,
+    ChapterMap,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -161,6 +164,29 @@ pub struct RealmRaidConfig {
     pub pause_conditions: Vec<RealmRaidPauseCondition>,
 }
 
+/// One calibrated slot on the chapter map where a normal (non-boss) target can appear.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorationTarget {
+    pub features: Vec<VisualFeature>,
+    pub action: Rect,
+}
+
+/// Maximum calibrated normal-target slots on the chapter map.
+pub const EXPLORATION_TARGET_LIMIT: usize = 6;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExplorationConfig {
+    /// Must match on the exploration map before the chapter 28 entry is tapped.
+    pub chapter_entry: Vec<VisualFeature>,
+    /// Must all match on the chapter popup (chapter 28 title and selected hard difficulty).
+    pub chapter_requirements: Vec<VisualFeature>,
+    pub targets: Vec<ExplorationTarget>,
+    #[serde(default)]
+    pub pause_conditions: Vec<RealmRaidPauseCondition>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityConfig {
@@ -177,6 +203,8 @@ pub struct ActivityConfig {
     pub press_duration: TimingRange,
     #[serde(default)]
     pub realm_raid: Option<RealmRaidConfig>,
+    #[serde(default)]
+    pub exploration: Option<ExplorationConfig>,
 }
 
 fn validate_features(features: &[VisualFeature], frame: FrameSpec) -> Result<(), AppError> {
@@ -244,6 +272,15 @@ impl ActivityConfig {
                 PageState::Reward,
                 PageState::Defeat,
             ],
+            ActivityKind::HardExploration => vec![
+                PageState::ActivityEntry,
+                PageState::StageEntry,
+                PageState::ChapterEntry,
+                PageState::ChapterMap,
+                PageState::BattleReady,
+                PageState::Battling,
+                PageState::Reward,
+            ],
         }
         .into_iter()
         .collect();
@@ -276,8 +313,11 @@ impl ActivityConfig {
             if let Some(action) = profile.action {
                 action.validate(self.frame)?;
             }
-            let uses_dynamic_action =
-                self.kind == ActivityKind::RealmRaid && profile.state == PageState::Challenge;
+            let uses_dynamic_action = matches!(
+                (self.kind, profile.state),
+                (ActivityKind::RealmRaid, PageState::Challenge)
+                    | (ActivityKind::HardExploration, PageState::ChapterMap)
+            );
             if profile.state != PageState::Battling
                 && !uses_dynamic_action
                 && profile.action.is_none()
@@ -326,9 +366,12 @@ impl ActivityConfig {
                 }
             }
         }
-        match (&self.kind, &self.realm_raid) {
-            (ActivityKind::Generic, None) => {}
-            (ActivityKind::RealmRaid, Some(realm_raid)) => {
+        match (&self.kind, &self.realm_raid, &self.exploration) {
+            (ActivityKind::Generic, None, None) => {}
+            (ActivityKind::HardExploration, None, Some(exploration)) => {
+                exploration.validate(self.frame)?;
+            }
+            (ActivityKind::RealmRaid, Some(realm_raid), None) => {
                 if realm_raid.opponents.len() != 9 {
                     return Err(AppError::new(
                         "REALM_RAID_OPPONENTS_INVALID",
@@ -414,15 +457,26 @@ impl ActivityConfig {
                     validate_features(&condition.features, self.frame)?;
                 }
             }
-            (ActivityKind::Generic, Some(_)) | (ActivityKind::RealmRaid, None) => {
+            _ => {
                 return Err(AppError::new(
-                    "REALM_RAID_CONFIG_INVALID",
-                    "活动类型与结界突破配置不一致",
+                    "ACTIVITY_KIND_CONFIG_INVALID",
+                    "活动类型与专用配置不一致",
                     "请重新创建活动配置",
                 ));
             }
         }
         Ok(())
+    }
+
+    /// Pause conditions configured for the activity kind; empty for generic activities.
+    pub fn pause_conditions(&self) -> &[RealmRaidPauseCondition] {
+        if let Some(realm_raid) = &self.realm_raid {
+            &realm_raid.pause_conditions
+        } else if let Some(exploration) = &self.exploration {
+            &exploration.pause_conditions
+        } else {
+            &[]
+        }
     }
 
     #[cfg(test)]
@@ -479,8 +533,84 @@ impl ActivityConfig {
                 maximum_ms: 120,
             },
             realm_raid: None,
+            exploration: None,
         }
     }
+}
+
+impl ExplorationConfig {
+    fn validate(&self, frame: FrameSpec) -> Result<(), AppError> {
+        if self.chapter_entry.is_empty() {
+            return Err(AppError::new(
+                "EXPLORATION_CHAPTER_INVALID",
+                "缺少第 28 章入口识别特征",
+                "请在探索地图上框选“第二十八章”入口添加特征",
+            ));
+        }
+        validate_features(&self.chapter_entry, frame)?;
+        if self.chapter_requirements.len() < 2 {
+            return Err(AppError::new(
+                "EXPLORATION_CHAPTER_INVALID",
+                "章节弹窗至少需要章节名与“困难”选中两项门禁特征",
+                "请在困难第 28 章弹窗上添加两项章节门禁特征",
+            ));
+        }
+        validate_features(&self.chapter_requirements, frame)?;
+        if !(1..=EXPLORATION_TARGET_LIMIT).contains(&self.targets.len()) {
+            return Err(AppError::new(
+                "EXPLORATION_TARGETS_INVALID",
+                "普通目标区域数量必须在 1 到 6 之间",
+                "请在章节内地图上框选普通目标可能出现的位置",
+            ));
+        }
+        for (index, target) in self.targets.iter().enumerate() {
+            if target.features.is_empty() {
+                return Err(AppError::new(
+                    "EXPLORATION_TARGETS_INVALID",
+                    "每个普通目标区域都需要识别特征",
+                    "请为每个目标区域添加普通目标标志特征",
+                ));
+            }
+            target.action.validate(frame)?;
+            validate_features(&target.features, frame)?;
+            // Overlapping click or feature areas let one real target match two slots, so the
+            // chosen slot (and where it taps) would be ambiguous.
+            let overlaps = |other: &ExplorationTarget| {
+                rects_overlap(other.action, target.action)
+                    || other.features.iter().any(|a| {
+                        target
+                            .features
+                            .iter()
+                            .any(|b| rects_overlap(a.region, b.region))
+                    })
+            };
+            if self.targets[..index].iter().any(overlaps) {
+                return Err(AppError::new(
+                    "EXPLORATION_TARGETS_INVALID",
+                    "普通目标的点击区域或识别区域不能互相重叠",
+                    "请重新框选互不重叠的目标区域",
+                ));
+            }
+        }
+        for condition in &self.pause_conditions {
+            if condition.name.trim().is_empty() || condition.features.is_empty() {
+                return Err(AppError::new(
+                    "EXPLORATION_PAUSE_CONDITION_INVALID",
+                    "安全暂停条件缺少名称或视觉特征",
+                    "请重新校准体力不足等暂停条件",
+                ));
+            }
+            validate_features(&condition.features, frame)?;
+        }
+        Ok(())
+    }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.left < b.left + b.width
+        && b.left < a.left + a.width
+        && a.top < b.top + b.height
+        && b.top < a.top + a.height
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -696,6 +826,8 @@ pub enum SafeAction {
     RealmRaidOpponent(u8),
     RealmRaidRefresh,
     RealmRaidProgressReward(u8),
+    ExplorationChapter,
+    ExplorationTarget(u8),
 }
 
 /// A click sent by the activity session: only the action category, never screenshot data.
@@ -718,6 +850,8 @@ impl ClickRecord {
                 PageState::Reward => "胜利奖励",
                 PageState::Defeat => "失败结算",
                 PageState::ReturnChallenge => "返回挑战页",
+                PageState::ChapterEntry => "困难第 28 章探索",
+                PageState::ChapterMap => "章节内地图",
             }
             .into(),
             Self::Safe(SafeAction::RealmRaidOpponent(index)) => {
@@ -726,6 +860,10 @@ impl ClickRecord {
             Self::Safe(SafeAction::RealmRaidRefresh) => "结界刷新".into(),
             Self::Safe(SafeAction::RealmRaidProgressReward(index)) => {
                 format!("进度奖励 {}", u32::from(*index) + 1)
+            }
+            Self::Safe(SafeAction::ExplorationChapter) => "第 28 章入口".into(),
+            Self::Safe(SafeAction::ExplorationTarget(index)) => {
+                format!("普通目标 {}", u32::from(*index) + 1)
             }
             Self::ClosePopup(name) => format!("关闭弹窗 {name}"),
         }
@@ -855,6 +993,17 @@ impl ActivitySession {
                     | (Some(PageState::Reward), PageState::Challenge)
                     | (Some(PageState::Defeat), PageState::Challenge)
             ),
+            ActivityKind::HardExploration => matches!(
+                (previous, state),
+                (None, PageState::ActivityEntry)
+                    | (Some(PageState::ActivityEntry), PageState::StageEntry)
+                    | (Some(PageState::StageEntry), PageState::ChapterEntry)
+                    | (Some(PageState::ChapterEntry), PageState::ChapterMap)
+                    | (Some(PageState::ChapterMap), PageState::BattleReady)
+                    | (Some(PageState::BattleReady), PageState::Battling)
+                    | (Some(PageState::Battling), PageState::Reward)
+                    | (Some(PageState::Reward), PageState::ChapterMap)
+            ),
         };
         if !valid {
             return Err(AppError::new(
@@ -864,10 +1013,13 @@ impl ActivitySession {
             ));
         }
         self.status = match state {
-            PageState::ActivityEntry | PageState::StageEntry => TaskStatus::Navigating,
-            PageState::Challenge | PageState::ReturnChallenge | PageState::Opponent => {
-                TaskStatus::Ready
+            PageState::ActivityEntry | PageState::StageEntry | PageState::ChapterEntry => {
+                TaskStatus::Navigating
             }
+            PageState::Challenge
+            | PageState::ReturnChallenge
+            | PageState::Opponent
+            | PageState::ChapterMap => TaskStatus::Ready,
             PageState::BattleReady => TaskStatus::Starting,
             PageState::Battling => TaskStatus::Battling,
             PageState::Reward => TaskStatus::Rewarding,
@@ -878,6 +1030,7 @@ impl ActivitySession {
                 (kind, state),
                 (ActivityKind::Generic, PageState::ReturnChallenge)
                     | (ActivityKind::RealmRaid, PageState::Challenge)
+                    | (ActivityKind::HardExploration, PageState::ChapterMap)
             );
         if settled {
             self.recent_clicks.clear();
@@ -1179,6 +1332,151 @@ mod tests {
                 .unwrap_err()
                 .code,
             "ACTIVITY_FRAME_MISMATCH"
+        );
+    }
+
+    fn exploration_config() -> ActivityConfig {
+        let mut config = ActivityConfig::example_for_test();
+        let feature = config.states[0].features[0].clone();
+        config.kind = ActivityKind::HardExploration;
+        config.states = [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+            PageState::BattleReady,
+            PageState::Battling,
+            PageState::Reward,
+        ]
+        .into_iter()
+        .map(|state| StateProfile {
+            state,
+            features: vec![feature.clone()],
+            action: (!matches!(state, PageState::Battling | PageState::ChapterMap))
+                .then_some(feature.region),
+            click_delay: None,
+            press_duration: None,
+        })
+        .collect();
+        config.exploration = Some(ExplorationConfig {
+            chapter_entry: vec![feature.clone()],
+            chapter_requirements: vec![feature.clone(); 2],
+            targets: (0..2)
+                .map(|index| ExplorationTarget {
+                    features: vec![VisualFeature {
+                        region: Rect {
+                            left: 100 * index,
+                            top: 200,
+                            width: 16,
+                            height: 16,
+                        },
+                        signature: feature.signature.clone(),
+                    }],
+                    action: Rect {
+                        left: 100 * index,
+                        top: 100,
+                        width: 50,
+                        height: 50,
+                    },
+                })
+                .collect(),
+            pause_conditions: vec![],
+        });
+        config
+    }
+
+    #[test]
+    fn hard_exploration_validates_chapter_gates_and_non_overlapping_targets() {
+        assert!(exploration_config().validate().is_ok());
+
+        let mut config = exploration_config();
+        config
+            .exploration
+            .as_mut()
+            .unwrap()
+            .chapter_requirements
+            .pop();
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_CHAPTER_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().chapter_entry.clear();
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_CHAPTER_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().targets[1].action.left = 25;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_TARGETS_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().targets[1].features[0]
+            .region
+            .left = 8;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_TARGETS_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration.as_mut().unwrap().targets.clear();
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "EXPLORATION_TARGETS_INVALID"
+        );
+
+        let mut config = exploration_config();
+        config.exploration = None;
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_KIND_CONFIG_INVALID"
+        );
+    }
+
+    #[test]
+    fn stored_configs_without_an_exploration_section_still_load() {
+        let mut stored = serde_json::to_value(ActivityConfig::example_for_test()).unwrap();
+        stored.as_object_mut().unwrap().remove("exploration");
+        let config: ActivityConfig = serde_json::from_value(stored).unwrap();
+        assert!(config.exploration.is_none());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn hard_exploration_counts_once_after_reward_returns_to_the_chapter_map() {
+        let mut session = ActivitySession::start("config".into(), 2).unwrap();
+        for state in [
+            PageState::ActivityEntry,
+            PageState::StageEntry,
+            PageState::ChapterEntry,
+            PageState::ChapterMap,
+            PageState::BattleReady,
+            PageState::Battling,
+            PageState::Reward,
+        ] {
+            session
+                .observe_for(ActivityKind::HardExploration, state)
+                .unwrap();
+            assert_eq!(session.completed_runs, 0);
+        }
+        session
+            .observe_for(ActivityKind::HardExploration, PageState::ChapterMap)
+            .unwrap();
+        assert_eq!(session.completed_runs, 1);
+        assert_eq!(session.status, TaskStatus::Ready);
+
+        assert_eq!(
+            session
+                .observe_for(ActivityKind::HardExploration, PageState::ChapterEntry)
+                .unwrap_err()
+                .code,
+            "ACTIVITY_TRANSITION_INVALID"
         );
     }
 
