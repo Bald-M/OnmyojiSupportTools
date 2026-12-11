@@ -102,6 +102,7 @@ const tapCountdown = ref(0)
 const activityName = ref('结界突破')
 const newConfigKind = ref<'realmRaid' | 'hardExploration'>('realmRaid')
 const popupName = ref('悬赏邀请')
+const markerName = ref('普通目标')
 const selectedConfigId = ref('')
 const selectedCalibrationState = ref<PageState>('activityEntry')
 const targetRuns = ref(1)
@@ -127,13 +128,15 @@ const pageLabels: Record<PageState, string> = {
 }
 const realmRaidStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'opponent', 'battleReady', 'battling', 'reward', 'defeat']
 const genericStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'battling', 'reward', 'returnChallenge']
-const explorationStates: PageState[] = ['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward']
+const explorationStates: PageState[] = ['activityEntry', 'stageEntry', 'chapterEntry', 'chapterMap', 'battleReady', 'battling', 'reward', 'defeat']
 const draftKind = computed(() => draftConfig.value?.kind ?? newConfigKind.value)
 const calibrationStates = computed(() => ({ generic: genericStates, realmRaid: realmRaidStates, hardExploration: explorationStates })[draftKind.value])
 const currentPageLabels = computed<Record<PageState, string>>(() => draftKind.value === 'hardExploration' ? { ...pageLabels, stageEntry: '探索地图第 28 章入口' } : pageLabels)
+// Hard exploration spends no raid tickets, so its run budget is larger than realm raid's 30.
+const maxTargetRuns = computed(() => appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value)?.kind === 'hardExploration' ? 200 : 30)
 const targetRunsError = computed(() => {
   const value = Number(targetRuns.value)
-  return Number.isInteger(value) && value >= 1 && value <= 30 ? null : '请输入 1 到 30 的整数。'
+  return Number.isInteger(value) && value >= 1 && value <= maxTargetRuns.value ? null : `请输入 1 到 ${maxTargetRuns.value} 的整数。`
 })
 const adbSourceLabels: Record<AdbSource, string> = {
   bundled: '应用内置',
@@ -281,7 +284,7 @@ function ensureDraft(): ActivityConfig | null {
       failureLimit: 3,
       pauseConditions: [],
     },
-    exploration: exploration ? { chapterEntry: [], chapterRequirements: [], targets: [], pauseConditions: [] } : null,
+    exploration: exploration ? { chapterEntry: [], chapterRequirements: [], targets: [], pauseConditions: [], markers: [], searchArea: null, chapterEnd: null, failureLimit: 3 } : null,
   }
   return draftConfig.value
 }
@@ -420,6 +423,41 @@ function addExplorationTargetFeature() {
   })
 }
 
+function addExplorationMarker() {
+  const rect = selectedRect(); const exploration = ensureDraft()?.exploration; const name = markerName.value.trim()
+  if (!rect || !exploration || !name) { setStatus('error', '请输入目标标志名称，并紧贴目标头顶标志框选。'); return }
+  if (exploration.markers.length >= 6) { setStatus('error', '最多设置 6 个目标标志。'); return }
+  void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
+    exploration.markers.push({ name, feature })
+    setStatus('success', `已添加目标标志“${name}”（优先级 ${exploration.markers.length}）；它会在搜索区域内任意位置查找。`)
+  })
+}
+
+function setExplorationSearchArea() {
+  const rect = selectedRect(); const exploration = ensureDraft()?.exploration
+  if (!rect || !exploration) { setStatus('error', '请框选章节内地图上目标可能出现的范围。'); return }
+  exploration.searchArea = rect
+  setStatus('success', '已设置目标搜索区域。')
+}
+
+function addChapterEndFeature() {
+  const rect = selectedRect(); const exploration = ensureDraft()?.exploration
+  if (!rect || !exploration) { setStatus('error', '请在章节结束宝箱出现时框选它。'); return }
+  void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
+    exploration.chapterEnd ??= { features: [], action: null }
+    exploration.chapterEnd.features.push(feature)
+    setStatus('success', '已添加章节结束宝箱识别特征。')
+  })
+}
+
+function setChapterEndAction() {
+  const rect = selectedRect(); const exploration = ensureDraft()?.exploration
+  if (!rect || !exploration) { setStatus('error', '请框选章节结束宝箱的点击区域。'); return }
+  exploration.chapterEnd ??= { features: [], action: null }
+  exploration.chapterEnd.action = rect
+  setStatus('success', '已设置章节结束宝箱动作区域。')
+}
+
 function addPauseCondition() {
   const rect = selectedRect(); const draft = ensureDraft(); const name = popupName.value.trim()
   const conditions = draft?.realmRaid?.pauseConditions ?? draft?.exploration?.pauseConditions
@@ -455,7 +493,10 @@ function setPopupCloseAction() {
 function saveCalibration() {
   const draft = ensureDraft(); if (!draft) return
   draft.name = activityName.value.trim()
-  void runOperation('activity', () => saveActivityConfig(draft), (configs) => {
+  // The hard exploration defeat page is optional; an uncalibrated one is left out of the saved
+  // copy but stays in the draft so it can still be calibrated later.
+  const saved = draft.kind === 'hardExploration' ? { ...draft, states: draft.states.filter((item) => item.state !== 'defeat' || item.features.length > 0) } : draft
+  void runOperation('activity', () => saveActivityConfig(saved), (configs) => {
     appState.value = { ...appState.value, activityConfigs: configs }
     selectedConfigId.value = draft.id
     setStatus('success', '活动配置已保存；原始截图与裁剪图未持久化。')
@@ -465,7 +506,10 @@ function saveCalibration() {
 function handleConfigSelection() {
   const config = appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value)
   if (!config) return
-  draftConfig.value = JSON.parse(JSON.stringify(config)) as ActivityConfig
+  const draft = JSON.parse(JSON.stringify(config)) as ActivityConfig
+  // Configs saved without the optional defeat page get an empty one so it can be calibrated.
+  if (draft.kind === 'hardExploration' && !draft.states.some((item) => item.state === 'defeat')) draft.states.push({ state: 'defeat', features: [], action: null, clickDelay: null, pressDuration: null })
+  draftConfig.value = draft
   activityName.value = config.name
   selectedCalibrationState.value = 'activityEntry'
 }
@@ -532,8 +576,8 @@ function scheduleActivityStep() {
 
 function handleStartActivity() {
   if (!selectedConfigId.value) { setStatus('error', '请先选择活动配置。'); return }
-  if (!Number.isInteger(Number(targetRuns.value)) || Number(targetRuns.value) < 1 || Number(targetRuns.value) > 30) {
-    setStatus('error', '目标成功次数必须是 1 到 30 的整数。')
+  if (targetRunsError.value) {
+    setStatus('error', `目标成功次数必须是 1 到 ${maxTargetRuns.value} 的整数。`)
     return
   }
   void runOperation('activity', () => startActivity(selectedConfigId.value, Number(targetRuns.value)), (session) => {
@@ -1180,7 +1224,7 @@ onBeforeUnmount(() => {
 
     <section class="panel activity-panel" aria-labelledby="activity-title">
       <div class="panel-header">
-        <div><h2 id="activity-title">活动校准与自动挑战</h2><p>支持结界突破与困难第 28 章探索；按成功结算计数，最多 30 次，失败不会增加完成次数。</p></div>
+        <div><h2 id="activity-title">活动校准与自动挑战</h2><p>支持结界突破与困难第 28 章探索；按成功结算计数（突破最多 30 次，探索最多 200 次），失败不会增加完成次数。</p></div>
         <span class="version-badge">配置 v1</span>
       </div>
       <div class="activity-grid">
@@ -1214,6 +1258,12 @@ onBeforeUnmount(() => {
             <button v-if="selectedCalibrationState === 'chapterEntry' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationChapterRequirement">添加章节与困难门禁特征</button>
             <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationTarget">添加普通目标区域</button>
             <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || !draftConfig.exploration?.targets.length || Boolean(busy)" @click="addExplorationTargetFeature">添加当前目标识别特征</button>
+            <label v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" for="marker-name">目标标志名称（按添加顺序优先）</label>
+            <input v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" id="marker-name" v-model="markerName" type="text" />
+            <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addExplorationMarker">添加目标标志</button>
+            <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setExplorationSearchArea">设为目标搜索区域</button>
+            <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addChapterEndFeature">添加章节结束宝箱特征</button>
+            <button v-if="selectedCalibrationState === 'chapterMap' && draftConfig?.kind === 'hardExploration'" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setChapterEndAction">设为宝箱动作区域</button>
             <button class="button primary" type="button" :disabled="!draftConfig || Boolean(busy)" @click="saveCalibration">保存配置</button>
           </div>
           <div class="click-settings">
@@ -1239,8 +1289,10 @@ onBeforeUnmount(() => {
           </div>
           <label v-if="draftConfig?.kind === 'realmRaid' && draftConfig.realmRaid" for="failure-limit">连续失败暂停上限</label>
           <input v-if="draftConfig?.kind === 'realmRaid' && draftConfig.realmRaid" id="failure-limit" v-model.number="draftConfig.realmRaid.failureLimit" type="number" min="1" max="9" step="1" />
+          <label v-if="draftConfig?.kind === 'hardExploration' && draftConfig.exploration" for="exploration-failure-limit">连续失败暂停上限（需校准失败结算）</label>
+          <input v-if="draftConfig?.kind === 'hardExploration' && draftConfig.exploration" id="exploration-failure-limit" v-model.number="draftConfig.exploration.failureLimit" type="number" min="1" max="9" step="1" />
           <ul v-if="draftConfig" class="calibration-summary">
-            <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ profile.action ? '进攻区域已设置' : '缺少进攻区域' }} · {{ draftConfig.realmRaid?.attackRequirements.length || 0 }} / 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} / 1–6 个普通目标（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征）</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span></li>
+            <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ profile.action ? '进攻区域已设置' : '缺少进攻区域' }} · {{ draftConfig.realmRaid?.attackRequirements.length || 0 }} / 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} 个固定目标区域（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征） · {{ draftConfig.exploration?.markers.length || 0 }} 个目标标志 · {{ draftConfig.exploration?.searchArea ? '搜索区域已设置' : '未设搜索区域' }} · {{ draftConfig.exploration?.chapterEnd?.action && draftConfig.exploration.chapterEnd.features.length ? '章节结束宝箱已设置' : '未设章节结束宝箱' }}</span><span v-else-if="profile.state === 'defeat' && draftConfig.kind === 'hardExploration'"> · 可选 · {{ profile.action ? '动作已设置' : '缺少动作' }}</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span></li>
           </ul>
         </div>
         <div class="activity-card">
@@ -1259,8 +1311,8 @@ onBeforeUnmount(() => {
             <li>结果：{{ recognitionPreview.matchedState ? currentPageLabels[recognitionPreview.matchedState] : recognitionPreview.reason }}</li>
           </ul>
           <label for="target-runs">目标成功次数</label>
-          <input id="target-runs" v-model.number="targetRuns" type="number" min="1" max="30" step="1" aria-describedby="target-runs-help target-runs-error" :aria-invalid="Boolean(targetRunsError)" />
-          <p id="target-runs-help" class="safety-note">按成功结算计数；失败不计次，挑战券持有上限为 30。</p>
+          <input id="target-runs" v-model.number="targetRuns" type="number" min="1" :max="maxTargetRuns" step="1" aria-describedby="target-runs-help target-runs-error" :aria-invalid="Boolean(targetRunsError)" />
+          <p id="target-runs-help" class="safety-note">按成功结算计数；失败不计次。结界突破受挑战券持有上限 30 限制，困难第 28 章探索最多 200 次。</p>
           <p v-if="targetRunsError" id="target-runs-error" class="field-error" role="alert">{{ targetRunsError }}</p>
           <dl class="frame-meta">
             <div><dt>任务状态</dt><dd>{{ appState.activitySession.status }}</dd></div>

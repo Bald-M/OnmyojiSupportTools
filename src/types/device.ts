@@ -69,6 +69,10 @@ export interface ActivityConfig {
     chapterRequirements: VisualFeature[]
     targets: { features: VisualFeature[]; action: ActivityRect }[]
     pauseConditions: { name: string; features: VisualFeature[] }[]
+    markers: { name: string; feature: VisualFeature }[]
+    searchArea: ActivityRect | null
+    chapterEnd: FeatureAction | null
+    failureLimit: number
   } | null
 }
 export type SafeAction =
@@ -78,6 +82,8 @@ export type SafeAction =
   | { kind: 'realmRaidProgressReward'; value: number }
   | { kind: 'explorationChapter' }
   | { kind: 'explorationTarget'; value: number }
+  | { kind: 'explorationMarker'; value: number }
+  | { kind: 'explorationChapterEnd' }
 export interface ActivitySession {
   configId: string; status: TaskStatus; currentState: PageState | null; targetRuns: number
   completedRuns: number; nextOpponentIndex: number; attemptedOpponents: number[]; failedOpponents: number[]; consecutiveFailures: number; retryCount: number; pauseReason: { code: string; message: string } | null; lastSafeAction: SafeAction | null
