@@ -1752,6 +1752,8 @@ pub enum SafeAction {
     ExplorationTarget(u8),
     ExplorationMarker(u8),
     ExplorationChapterEnd,
+    /// The calibrated jump from an empty chapter map back to the chapter popup.
+    ExplorationLeave,
     /// A page jump taken while navigating; the value is the expected destination.
     Navigation(PageRef),
 }
@@ -1805,6 +1807,7 @@ impl ClickRecord {
                 format!("目标标志 {}", u32::from(*index) + 1)
             }
             Self::Safe(SafeAction::ExplorationChapterEnd) => "章节结束宝箱".into(),
+            Self::Safe(SafeAction::ExplorationLeave) => "退出章节".into(),
             Self::Safe(SafeAction::Navigation(page)) => match page {
                 PageRef::State(state) => {
                     format!("跳转到{}", Self::Safe(SafeAction::Page(*state)).label())
@@ -2165,6 +2168,18 @@ impl ActivitySession {
                 farming_loop.exploration_config_id == config_id
                     || farming_loop.raid_config_id == config_id
             })
+    }
+
+    /// Whether the chapter was left since the last battle was started: leaving again would
+    /// re-enter an empty chapter forever.
+    pub fn left_chapter_without_battle(&self) -> bool {
+        self.recent_clicks
+            .iter()
+            .rev()
+            .take_while(|click| {
+                **click != ClickRecord::Safe(SafeAction::Page(PageState::BattleReady))
+            })
+            .any(|click| *click == ClickRecord::Safe(SafeAction::ExplorationLeave))
     }
 
     pub fn record_click(&mut self, click: ClickRecord) {

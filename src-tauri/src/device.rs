@@ -2074,6 +2074,30 @@ impl DeviceManager {
                     .action
                     .map(|action| (action, SafeAction::ExplorationChapterEnd));
             }
+            if chosen.is_none() {
+                // Nothing left in view: leave through the calibrated jump back to the chapter
+                // popup, which enters the chapter again like the chest does.
+                chosen = config
+                    .navigation_edges()
+                    .into_iter()
+                    .find(|edge| {
+                        edge.from == PageRef::State(crate::activity::PageState::ChapterMap)
+                            && edge.to == PageRef::State(crate::activity::PageState::ChapterEntry)
+                    })
+                    .map(|edge| (edge.action, SafeAction::ExplorationLeave));
+                if chosen.is_some()
+                    && self
+                        .state
+                        .read()
+                        .await
+                        .activity_session
+                        .left_chapter_without_battle()
+                {
+                    return Ok(self
+                        .pause_activity("退出并重新进入章节后仍没有可信目标")
+                        .await);
+                }
+            }
             let Some((action, key)) = chosen else {
                 {
                     // Count a settlement that returned to this empty map before pausing, so the
@@ -2169,7 +2193,10 @@ impl DeviceManager {
             let phase_ended = (session.status != TaskStatus::Paused
                 && page == crate::activity::PageState::ChapterEntry
                 && in_loop_phase(LoopPhase::Exploration)
-                && session.last_safe_action == Some(SafeAction::ExplorationChapterEnd))
+                && matches!(
+                    session.last_safe_action,
+                    Some(SafeAction::ExplorationChapterEnd | SafeAction::ExplorationLeave)
+                ))
                 || (session.status == TaskStatus::Completed && in_loop_phase(LoopPhase::RealmRaid));
             if phase_ended {
                 session.status = TaskStatus::Navigating;
@@ -3154,6 +3181,7 @@ fn is_chapter_map_action(action: &SafeAction) -> bool {
         SafeAction::ExplorationTarget(_)
             | SafeAction::ExplorationMarker(_)
             | SafeAction::ExplorationChapterEnd
+            | SafeAction::ExplorationLeave
     )
 }
 
@@ -6488,6 +6516,163 @@ mod tests {
                 .contains("章节结束宝箱")
         );
         assert_eq!(taps.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_leaves_an_empty_chapter_map_and_enters_the_chapter_again() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        let leave = Rect {
+            left: 0,
+            top: 12,
+            width: 4,
+            height: 4,
+        };
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: leave,
+            click_delay: None,
+            press_duration: None,
+        });
+        // The exit confirmation only belongs to the chapter map.
+        let confirm = solid_png([90, 30, 160]);
+        config.known_popups.push(KnownPopup {
+            name: "退出确认".into(),
+            features: vec![whole_frame_feature(&confirm)],
+            close_action: Rect {
+                left: 8,
+                top: 8,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::ChapterMap)),
+        });
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            // Nothing left in view: tap the calibrated exit and confirm it.
+            (chapter_map(None, false), true),
+            (confirm.clone(), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(Some((5, 8)), false), true),
+            (page(PageState::BattleReady), true),
+            (page(PageState::Battling), false),
+            (page(PageState::Reward), true),
+            (chapter_map(Some((1, 1)), false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-leave.json", config, 2, &script).await;
+
+        assert_eq!(session.completed_runs, 2);
+        assert_eq!(session.status, TaskStatus::Completed);
+        assert_eq!(taps.len(), 12);
+        assert!(inside(tap_point(&taps[6]), 0, 12));
+        assert!(inside(tap_point(&taps[7]), 8, 8));
+        assert!(inside(tap_point(&taps[9]), 5, 8));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_waits_after_leaving_instead_of_tapping_the_exit_again() {
+        let pages = exploration_pages();
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: Rect {
+                left: 0,
+                top: 12,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+        });
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(None, false), true),
+            // Still on the map while the exit animates: no second tap.
+            (chapter_map(None, false), false),
+            (chapter_map(Some((2, 2)), false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-leave-wait.json", config, 1, &script).await;
+
+        assert_ne!(session.status, TaskStatus::Paused);
+        assert_eq!(taps.len(), 4);
+        assert!(inside(tap_point(&taps[3]), 0, 12));
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_pauses_when_the_chapter_is_still_empty_after_re_entering() {
+        let pages = exploration_pages();
+        let page = |state: PageState| {
+            pages
+                .iter()
+                .find(|(candidate, _)| *candidate == state)
+                .unwrap()
+                .1
+                .clone()
+        };
+        let mut config = marker_exploration_config(&pages);
+        config.exploration.as_mut().unwrap().chapter_end = None;
+        config.navigation.edges.push(NavigationEdge {
+            from: PageRef::State(PageState::ChapterMap),
+            to: PageRef::State(PageState::ChapterEntry),
+            action: Rect {
+                left: 0,
+                top: 12,
+                width: 4,
+                height: 4,
+            },
+            click_delay: None,
+            press_duration: None,
+        });
+        let script = vec![
+            (page(PageState::ActivityEntry), true),
+            (page(PageState::StageEntry), true),
+            (page(PageState::ChapterEntry), true),
+            (chapter_map(None, false), true),
+            (page(PageState::ChapterEntry), true),
+            // Entered again and still nothing to fight: pause before leaving a second time.
+            (chapter_map(None, false), false),
+        ];
+
+        let (session, taps) =
+            run_exploration_script("exploration-leave-empty.json", config, 1, &script).await;
+
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("重新进入"));
+        assert_eq!(taps.len(), 5);
     }
 
     #[tokio::test]

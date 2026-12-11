@@ -113,6 +113,7 @@ export type SafeAction =
   | { kind: 'explorationTarget'; value: number }
   | { kind: 'explorationMarker'; value: number }
   | { kind: 'explorationChapterEnd' }
+  | { kind: 'explorationLeave' }
   | { kind: 'navigation'; value: PageRef }
 export interface ActivitySession {
   configId: string; status: TaskStatus; currentState: PageState | null; currentPage: PageRef | null
