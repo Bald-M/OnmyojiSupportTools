@@ -306,6 +306,20 @@ fn export_diagnostics(path: String) -> Result<(), AppError> {
     diagnostics::export(Path::new(&path))
 }
 
+/// Test-only preview fault from `ONMYOJI_PREVIEW_FAULT`; unknown values are ignored.
+fn parse_preview_fault(value: Option<&str>) -> Option<&'static str> {
+    match value? {
+        "no-webcodecs" => Some("no-webcodecs"),
+        "decode-error" => Some("decode-error"),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+fn preview_fault() -> Option<&'static str> {
+    parse_preview_fault(std::env::var("ONMYOJI_PREVIEW_FAULT").ok().as_deref())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -355,6 +369,7 @@ pub fn run() {
             advance_activity,
             start_preview,
             stop_preview,
+            preview_fault,
             diagnostics_status,
             report_frontend_error,
             open_diagnostics_directory,
@@ -374,4 +389,24 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_preview_fault;
+
+    #[test]
+    fn preview_fault_accepts_only_known_values() {
+        assert_eq!(parse_preview_fault(None), None);
+        assert_eq!(
+            parse_preview_fault(Some("no-webcodecs")),
+            Some("no-webcodecs")
+        );
+        assert_eq!(
+            parse_preview_fault(Some("decode-error")),
+            Some("decode-error")
+        );
+        assert_eq!(parse_preview_fault(Some("NO-WEBCODECS")), None);
+        assert_eq!(parse_preview_fault(Some("")), None);
+    }
 }

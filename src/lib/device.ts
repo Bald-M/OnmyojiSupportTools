@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
+import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, PreviewFault, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
 
 function newTraceId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -28,6 +28,7 @@ async function tracedInvoke<T>(command: string, args: Record<string, unknown> = 
 export function diagnosticsStatus(): Promise<boolean> { return invoke('diagnostics_status') }
 export function openDiagnosticsDirectory(): Promise<void> { return invoke('open_diagnostics_directory') }
 export function exportDiagnostics(path: string): Promise<void> { return invoke('export_diagnostics', { path }) }
+export function getPreviewFault(): Promise<PreviewFault | null> { return invoke('preview_fault') }
 
 export type PreviewEndCode = 'PREVIEW_STREAM_EOF' | 'PREVIEW_READ_FAILED' | 'PREVIEW_STREAM_STALLED' | 'PREVIEW_PROCESS_EXITED' | 'PREVIEW_PROTOCOL_ERROR'
 
