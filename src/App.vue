@@ -20,6 +20,7 @@ import {
   captureScreen,
   connectDevice,
   getAppAppState,
+  getPreviewFault,
   refreshDevices,
   selectDevice,
   setAdbPath,
@@ -44,7 +45,7 @@ import {
   type PreviewEnd,
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
-import type { ActivityConfig, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageState, RecognitionResult } from './types/device'
+import type { ActivityConfig, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageState, PreviewFault, RecognitionResult } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -91,6 +92,7 @@ const status = reactive<{ tone: StatusTone; message: string; recovery: string | 
 })
 let stageResizeObserver: ResizeObserver | null = null
 let previewDecoder: H264CanvasDecoder | null = null
+let previewFault: PreviewFault | null = null
 const previewAverageFps = ref<number | null>(null)
 const previewFrameCount = ref(0)
 let previewFailurePending = false
@@ -637,6 +639,7 @@ function applyState(nextState: AppState) {
 
 async function initialize() {
   await refreshDiagnosticsAvailability()
+  previewFault = await getPreviewFault().catch(() => null)
   try {
     const state = await getAppAppState()
     applyState(state)
@@ -772,6 +775,7 @@ function handlePreviewChunk(chunk: Uint8Array) {
         previewAverageFps.value = averageFps
         previewFrameCount.value = frameCount
       },
+      previewFault,
     )
     previewDecoder.push(chunk)
   } catch (error) {

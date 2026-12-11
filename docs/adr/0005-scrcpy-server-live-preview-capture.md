@@ -1,6 +1,6 @@
 # ADR-0005：用固定版本 scrcpy-server 作为实时预览采集端
 
-- 状态：接受；Windows x64 + MuMu 12 实测门槛待记录
+- 状态：接受；Windows x64 + MuMu 12 实测门槛已于 2026-12-10 全部通过（见 [实测记录](../prototypes/issue-4-live-preview.md)）
 - 日期：2026-12-09
 - 取代：[ADR-0003](0003-prototype-webview2-h264-preview.md) 中的 `screenrecord` 采集端；WebView2 WebCodecs 解码路径保持不变
 
