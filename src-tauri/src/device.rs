@@ -266,16 +266,19 @@ impl NotificationResult {
     }
 }
 
-/// A safety pause that may still need a mail. Manual pauses never create one.
-#[derive(Default)]
+/// A safety pause that may still need a mail. Pauses the user caused clear it.
 struct PauseNotice {
+    /// Distinguishes this pause from a later one, so a slow delivery never acts on a newer pause.
+    id: u64,
     /// Runtime clock when the dispatcher first saw this pause.
-    since: Option<tokio::time::Instant>,
+    first_seen: Option<tokio::time::Instant>,
     failed_attempts: u8,
+    next_attempt_at: Option<tokio::time::Instant>,
 }
 
 /// Automatic deliveries per pause before giving up, so a transient SMTP error is retried.
 const PAUSE_NOTICE_ATTEMPTS: u8 = 3;
+const PAUSE_NOTICE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, thiserror::Error)]
 #[error("{message}")]
@@ -501,6 +504,7 @@ struct RuntimeState {
     notification_has_password: bool,
     notification_last_result: Option<NotificationResult>,
     pause_notice: Option<PauseNotice>,
+    last_pause_notice_id: u64,
 }
 
 /// Polls a farming loop may wait at the explore map for a confirmed ticket reading.
@@ -686,7 +690,13 @@ impl RuntimeState {
         self.navigation_deadline = None;
         self.activity_timeline
             .paused(&self.activity_session, reason);
-        self.pause_notice = Some(PauseNotice::default());
+        self.last_pause_notice_id = self.last_pause_notice_id.wrapping_add(1);
+        self.pause_notice = Some(PauseNotice {
+            id: self.last_pause_notice_id,
+            first_seen: None,
+            failed_attempts: 0,
+            next_attempt_at: None,
+        });
     }
 
     /// Only a newly observed defeat consumes a failure, including the first frame on resume.
@@ -1276,6 +1286,8 @@ impl DeviceManager {
 
         if state.active_device_serial.as_deref() != Some(&serial) {
             state.invalidate_device_context("活动设备已切换");
+            // The user switched devices at the computer: no mail.
+            state.pause_notice = None;
         }
         state.active_device_serial = Some(serial.clone());
         state.config.active_device_serial = Some(serial);
@@ -1563,7 +1575,7 @@ impl DeviceManager {
     /// configured delay without the session being resumed or stopped.
     pub async fn dispatch_pause_notification(&self) {
         let now = self.activity_runtime.now();
-        let (settings, message, failed_attempts) = {
+        let (notice_id, settings, message) = {
             let mut state = self.state.write().await;
             let state = &mut *state;
             let Some(notice) = state.pause_notice.as_mut() else {
@@ -1575,14 +1587,15 @@ impl DeviceManager {
                 state.pause_notice = None;
                 return;
             }
-            let since = *notice.since.get_or_insert(now);
-            let paused_for = now.saturating_duration_since(since);
+            let first_seen = *notice.first_seen.get_or_insert(now);
+            let paused_for = now.saturating_duration_since(first_seen);
             let settings = state.config.notification.clone();
-            if paused_for < Duration::from_secs(u64::from(settings.delay_minutes) * 60) {
+            if paused_for < Duration::from_secs(u64::from(settings.delay_minutes) * 60)
+                || notice.next_attempt_at.is_some_and(|at| now < at)
+            {
                 return;
             }
-            let failed_attempts = notice.failed_attempts;
-            state.pause_notice = None;
+            let notice_id = notice.id;
             let session = &state.activity_session;
             let config_name = state
                 .config
@@ -1603,7 +1616,7 @@ impl DeviceManager {
                 target_runs: session.target_runs,
                 paused_for,
             });
-            (settings, message, failed_attempts)
+            (notice_id, settings, message)
         };
         // Delivery runs outside the state lock: device work never waits for SMTP.
         let result = self.deliver(&settings, &message).await;
@@ -1612,16 +1625,20 @@ impl DeviceManager {
             Ok(()) => NotificationResult::now(true, "暂停通知邮件已发送"),
             Err(error) => NotificationResult::now(false, error.message.clone()),
         });
-        // Retry on a later tick, unless the session moved on or paused again meanwhile.
-        if result.is_err()
-            && failed_attempts + 1 < PAUSE_NOTICE_ATTEMPTS
-            && state.pause_notice.is_none()
-            && state.activity_session.status == TaskStatus::Paused
-        {
-            state.pause_notice = Some(PauseNotice {
-                since: Some(now),
-                failed_attempts: failed_attempts + 1,
-            });
+        // Meanwhile the user may have paused, resumed or the session paused again: only the
+        // notice this delivery was for may be settled or retried.
+        let Some(notice) = state
+            .pause_notice
+            .as_mut()
+            .filter(|notice| notice.id == notice_id)
+        else {
+            return;
+        };
+        notice.failed_attempts = notice.failed_attempts.saturating_add(1);
+        if result.is_ok() || notice.failed_attempts >= PAUSE_NOTICE_ATTEMPTS {
+            state.pause_notice = None;
+        } else {
+            notice.next_attempt_at = Some(now + PAUSE_NOTICE_RETRY_INTERVAL);
         }
     }
 
@@ -1942,10 +1959,17 @@ impl DeviceManager {
         Ok(state.activity_session.clone())
     }
 
+    /// Safety pause raised by the activity runtime itself; it may send a pause notification.
     pub async fn pause_activity(&self, reason: &str) -> ActivitySession {
         let mut state = self.state.write().await;
         state.pause_and_cancel_input(reason);
-        // A pause the user asked for never sends a mail.
+        state.activity_session.clone()
+    }
+
+    /// The pause button. The user is at the computer, so no mail is sent.
+    pub async fn pause_activity_by_user(&self) -> ActivitySession {
+        let mut state = self.state.write().await;
+        state.pause_and_cancel_input("用户暂停");
         state.pause_notice = None;
         state.activity_session.clone()
     }
@@ -11834,6 +11858,10 @@ mod tests {
             sent: std::sync::Mutex<Vec<(String, NotificationMessage)>>,
             attempts: AtomicUsize,
             fail: std::sync::atomic::AtomicBool,
+            /// When set, each delivery waits for `release` after signalling `started`.
+            gated: std::sync::atomic::AtomicBool,
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
         }
 
         impl FakeNotifier {
@@ -11851,6 +11879,10 @@ mod tests {
                 message: &NotificationMessage,
             ) -> Result<(), AppError> {
                 self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.gated.load(Ordering::SeqCst) {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
                 if self.fail.load(Ordering::SeqCst) {
                     return Err(AppError::new(
                         "NOTIFICATION_SEND_FAILED",
@@ -11995,7 +12027,7 @@ mod tests {
         async fn manual_pauses_stopped_sessions_and_disabled_settings_send_nothing() {
             let harness = running_session().await;
             enable(&harness).await;
-            harness.manager.pause_activity("用户暂停").await;
+            harness.manager.pause_activity_by_user().await;
             harness.manager.dispatch_pause_notification().await;
             harness.runtime.advance(Duration::from_secs(3600));
             harness.manager.dispatch_pause_notification().await;
@@ -12023,6 +12055,72 @@ mod tests {
                 .unwrap();
             time_out(&harness).await;
             harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(3600));
+            harness.manager.dispatch_pause_notification().await;
+            assert!(harness.notifier.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_safety_pause_raised_inside_the_runtime_also_sends_a_mail() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness
+                .manager
+                .pause_activity("当前页面没有通往任务所需页面的跳转")
+                .await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            harness.manager.dispatch_pause_notification().await;
+            let sent = harness.notifier.sent();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0]
+                    .1
+                    .body
+                    .contains("当前页面没有通往任务所需页面的跳转")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_waits_a_minute_and_reports_the_whole_pause() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness.notifier.fail.store(true, Ordering::SeqCst);
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            harness.manager.dispatch_pause_notification().await;
+            assert_eq!(harness.notifier.attempts.load(Ordering::SeqCst), 1);
+
+            harness.notifier.fail.store(false, Ordering::SeqCst);
+            harness.runtime.advance(Duration::from_secs(30));
+            harness.manager.dispatch_pause_notification().await;
+            assert_eq!(harness.notifier.attempts.load(Ordering::SeqCst), 1);
+            harness.runtime.advance(Duration::from_secs(30));
+            harness.manager.dispatch_pause_notification().await;
+            let sent = harness.notifier.sent();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].1.body.contains("已暂停：约 4 分钟"));
+        }
+
+        #[tokio::test]
+        async fn a_user_pause_during_a_failing_delivery_is_never_retried() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness.notifier.fail.store(true, Ordering::SeqCst);
+            harness.notifier.gated.store(true, Ordering::SeqCst);
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            tokio::join!(harness.manager.dispatch_pause_notification(), async {
+                harness.notifier.started.notified().await;
+                harness.manager.pause_activity_by_user().await;
+                harness.notifier.release.notify_one();
+            });
+            assert!(harness.manager.state.read().await.pause_notice.is_none());
+
+            harness.notifier.gated.store(false, Ordering::SeqCst);
+            harness.notifier.fail.store(false, Ordering::SeqCst);
             harness.runtime.advance(Duration::from_secs(3600));
             harness.manager.dispatch_pause_notification().await;
             assert!(harness.notifier.sent().is_empty());

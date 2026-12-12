@@ -267,7 +267,7 @@ async fn pause_activity(
     manager: State<'_, DeviceManager>,
 ) -> Result<ActivitySession, AppError> {
     diagnostics::operation("pause_activity", trace_id, async {
-        Ok(manager.pause_activity("用户暂停").await)
+        Ok(manager.pause_activity_by_user().await)
     })
     .await
 }

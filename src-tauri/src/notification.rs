@@ -298,19 +298,29 @@ mod credential_manager {
                 return Err(credential_error("读取"));
             }
             // SAFETY: `CredReadW` succeeded, so `credential` points to a valid CREDENTIALW
-            // whose blob holds `CredentialBlobSize` bytes.
+            // whose blob holds `CredentialBlobSize` bytes; an empty blob may be a null pointer.
             let bytes = unsafe {
                 let credential = &*credential;
-                std::slice::from_raw_parts(
-                    credential.CredentialBlob,
-                    credential.CredentialBlobSize as usize,
-                )
-                .to_vec()
+                if credential.CredentialBlobSize == 0 || credential.CredentialBlob.is_null() {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(
+                        credential.CredentialBlob,
+                        credential.CredentialBlobSize as usize,
+                    )
+                    .to_vec()
+                }
             };
             unsafe { CredFree(credential as *const c_void) };
-            String::from_utf8(bytes)
-                .map(Some)
-                .map_err(|_| credential_error("读取"))
+            match String::from_utf8(bytes) {
+                Ok(secret) if secret.is_empty() => Ok(None),
+                Ok(secret) => Ok(Some(secret)),
+                Err(_) => Err(AppError::new(
+                    "NOTIFICATION_CREDENTIAL_FAILED",
+                    "保存的邮件授权码无法读取",
+                    "请重新填写授权码并保存",
+                )),
+            }
         }
 
         fn write(&self, secret: &str) -> Result<(), AppError> {
