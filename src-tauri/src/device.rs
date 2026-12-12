@@ -53,6 +53,10 @@ const TRANSITION_GRACE: Duration = Duration::from_secs(30);
 /// How long the task stays on the chapter map after tapping a target before it searches and taps
 /// once more; by then the character has long stopped walking without starting a battle.
 const CHAPTER_MAP_RETRY_AFTER: Duration = Duration::from_secs(15);
+/// How long after a page or jump tap, until a page is recognized again, global known popups are
+/// ignored: loading frames of the next page can look like a popup, and closing it would tap
+/// whatever the next page shows there. A popup that is still there afterwards is closed.
+const POPUP_AFTER_TAP_DELAY: Duration = Duration::from_secs(10);
 
 #[async_trait]
 trait ActivityRuntime: Send + Sync {
@@ -416,6 +420,10 @@ struct RuntimeState {
     /// Whether the single retry on the current chapter map was already sent.
     chapter_map_retried: bool,
     handled_popups: u8,
+    /// Rule index matched on the previous capture. Display names need not be unique.
+    pending_popup: Option<usize>,
+    /// Runtime clock of the last page or jump tap whose next page has not been recognized yet.
+    transition_tap_at: Option<tokio::time::Instant>,
     /// Consecutive failed or invalid captures in the activity session. Unlike the
     /// shared `retry_count`, any valid capture resets it, so isolated black frames
     /// during in-game transitions never add up to a pause.
@@ -497,6 +505,8 @@ impl RuntimeState {
         self.stable_wait = None;
         self.unrecognized_since = None;
         self.unexpected_since = None;
+        self.pending_popup = None;
+        self.transition_tap_at = None;
         self.tapped_since_resume = false;
         self.chapter_map_tapped_at = None;
         self.chapter_map_retried = false;
@@ -515,6 +525,8 @@ impl RuntimeState {
         self.stable_wait = None;
         self.unrecognized_since = None;
         self.unexpected_since = None;
+        self.pending_popup = None;
+        self.transition_tap_at = None;
         self.tapped_since_resume = false;
         self.chapter_map_tapped_at = None;
         self.chapter_map_retried = false;
@@ -1542,6 +1554,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.unexpected_since = None;
+        state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1558,6 +1572,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.unexpected_since = None;
+        state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1686,6 +1702,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.unexpected_since = None;
+        state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1753,7 +1771,10 @@ impl DeviceManager {
             return Ok(self.pause_activity("等待页面状态转换超时").await);
         }
         // Only the immediately preceding poll's sample may be compared; any other path drops it.
-        let mut previous_wait = self.state.write().await.stable_wait.take();
+        let (mut previous_wait, previous_popup) = {
+            let mut state = self.state.write().await;
+            (state.stable_wait.take(), state.pending_popup.take())
+        };
         let config = {
             let state = self.state.read().await;
             state
@@ -1815,10 +1836,27 @@ impl DeviceManager {
                 .cloned()
                 .collect()
         };
-        if let Some(popup) = recognize_popup(&bytes, &config, &popup_pages)? {
-            if waiting_for_tickets {
-                return Ok(self.pause_activity("重读挑战券时检测到弹窗").await);
+        let matched = recognize_popup(&bytes, &config, &popup_pages)?;
+        // A popup interrupts ticket evidence immediately, even during the loading window.
+        if waiting_for_tickets && matched.is_some() {
+            return Ok(self.pause_activity("重读挑战券时检测到弹窗").await);
+        }
+        let popup = {
+            let mut state = self.state.write().await;
+            let now = self.activity_runtime.now();
+            let in_transition = state.transition_tap_at.is_some_and(|tapped| {
+                now.saturating_duration_since(tapped) < POPUP_AFTER_TAP_DELAY
+            });
+            // A global match during loading is not evidence for the next capture.
+            let eligible = matched
+                .filter(|&index| !in_transition || config.known_popups[index].page.is_some());
+            if eligible.is_some() && previous_popup != eligible {
+                state.pending_popup = eligible;
+                return Ok(state.activity_session.clone());
             }
+            eligible.map(|index| &config.known_popups[index])
+        };
+        if let Some(popup) = popup {
             let (allowed, close) = {
                 let mut state = self.state.write().await;
                 state.handled_popups += 1;
@@ -1920,6 +1958,10 @@ impl DeviceManager {
         {
             let mut state = self.state.write().await;
             state.unrecognized_since = None;
+            // The page the tap was sent on can still show for a few frames.
+            if state.activity_session.current_page.as_ref() != Some(&recognized) {
+                state.transition_tap_at = None;
+            }
             let session = &mut state.activity_session;
             if session
                 .last_event
@@ -2347,6 +2389,7 @@ impl DeviceManager {
             state.activity_session.retry_count = 0;
             state.activity_session.record_click(click);
             state.tapped_since_resume = true;
+            state.transition_tap_at = Some(self.activity_runtime.now());
             state.activity_session.last_safe_action = Some(action_key.clone());
             if is_chapter_map_action(&action_key) {
                 state.chapter_map_tapped_at = Some(self.activity_runtime.now());
@@ -2508,6 +2551,8 @@ impl DeviceManager {
         state.stable_wait = None;
         state.unrecognized_since = None;
         state.unexpected_since = None;
+        state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -2811,6 +2856,7 @@ impl DeviceManager {
         state.activity_session.retry_count = 0;
         state.activity_session.record_click(click);
         state.tapped_since_resume = true;
+        state.transition_tap_at = Some(now);
         let action = SafeAction::Navigation(edge.to);
         state.activity_session.last_safe_action = Some(action.clone());
         let runtime = &mut *state;
@@ -6692,6 +6738,7 @@ mod tests {
             (page(PageState::Reward), true),
             // Nothing left in view: tap the calibrated exit and confirm it.
             (chapter_map(None, false), true),
+            (confirm.clone(), false),
             (confirm.clone(), true),
             (page(PageState::ChapterEntry), true),
             (chapter_map(Some((5, 8)), false), true),
@@ -7536,6 +7583,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_black_frame_breaks_popup_confirmation() {
+        let popup = solid_png([120, 120, 120]);
+        let fixture = stable_wait_manager(vec![
+            success_bytes(&popup),
+            success_bytes(&solid_png([0, 0, 0])),
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success(""),
+        ]);
+        let manager = &fixture.manager;
+        start_stable_wait_session(&fixture.directory, manager, &fixture.pages, Some(&popup)).await;
+
+        for _ in 0..3 {
+            manager.advance_activity().await.unwrap();
+            assert_eq!(swipe_count(&fixture.runner).await, 0);
+        }
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&fixture.runner).await, 1);
+    }
+
+    #[tokio::test]
+    async fn loading_frames_after_a_page_tap_never_close_a_global_popup() {
+        let popup = solid_png([120, 120, 120]);
+        let entry = solid_png([240, 10, 10]);
+        let StableWaitFixture {
+            directory,
+            runner,
+            runtime,
+            manager,
+            pages,
+        } = stable_wait_manager(vec![
+            success_bytes(&entry),
+            success_bytes(&entry),
+            success(""),
+            // The next page is still loading and looks like the popup on consecutive frames.
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success(""),
+        ]);
+        start_stable_wait_session(&directory, &manager, &pages, Some(&popup)).await;
+
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 1, "the page action was tapped");
+
+        for _ in 0..2 {
+            let session = manager.advance_activity().await.unwrap();
+            assert_ne!(session.status, TaskStatus::Paused);
+        }
+        assert_eq!(swipe_count(&runner).await, 1, "no popup tap while loading");
+
+        // A popup still shown after the loading window is closed as usual.
+        runtime.advance(super::POPUP_AFTER_TAP_DELAY);
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let calls = runner.calls().await;
+        let taps: Vec<_> = calls
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "swipe"))
+            .collect();
+        assert_eq!(taps.len(), 2);
+        assert!(inside(tap_point(taps[1]), 1, 1));
+    }
+
+    #[tokio::test]
     async fn a_page_requiring_stability_acts_only_after_two_matching_frames() {
         let StableWaitFixture {
             directory,
@@ -7588,6 +7702,7 @@ mod tests {
         } = stable_wait_manager(vec![
             success_bytes(&solid_png([240, 10, 10])),
             success_bytes(&popup),
+            success_bytes(&popup),
             success(""),
             success_bytes(&solid_png([240, 10, 10])),
             success_bytes(&solid_png([240, 10, 10])),
@@ -7595,6 +7710,7 @@ mod tests {
         ]);
         start_stable_wait_session(&directory, &manager, &pages, Some(&popup)).await;
 
+        manager.advance_activity().await.unwrap();
         manager.advance_activity().await.unwrap();
         manager.advance_activity().await.unwrap();
         assert_eq!(swipe_count(&runner).await, 1, "only the popup was closed");
@@ -7809,6 +7925,7 @@ mod tests {
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
             success_bytes(&popup_png),
+            success_bytes(&popup_png),
             success(""),
         ]));
         let manager =
@@ -7843,15 +7960,79 @@ mod tests {
         manager.start_activity("config".into(), 1).await.unwrap();
         let session = manager.advance_activity().await.unwrap();
         assert_eq!(session.current_state, None);
-        assert_eq!(
-            runner
-                .calls()
-                .await
+        let swipes = |calls: Vec<Vec<String>>| {
+            calls
                 .iter()
                 .filter(|args| args.iter().any(|arg| arg == "swipe"))
-                .count(),
-            1
-        );
+                .count()
+        };
+        // The first frame showing the popup only marks it; the next capture confirms it.
+        assert_eq!(swipes(runner.calls().await), 0);
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.current_state, None);
+        assert_eq!(swipes(runner.calls().await), 1);
+    }
+
+    #[tokio::test]
+    async fn a_known_popup_is_closed_only_when_two_consecutive_frames_match_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::ReturnChallenge, solid_png([10, 240, 240])),
+        ];
+        let first_png = solid_png([120, 120, 120]);
+        let second_png = solid_png([60, 120, 60]);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            // A transition frame looks like one popup, then a different popup shows up.
+            success_bytes(&first_png),
+            success_bytes(&second_png),
+            success_bytes(&second_png),
+            success(""),
+        ]));
+        let manager =
+            DeviceManager::with_runner(directory.path().join("config.json"), runner.clone());
+        manager.set_adb_path(adb_path).await.unwrap();
+        let mut config = activity_config(&pages);
+        // Different popup rules can share a display name.
+        for (png, close) in [(&first_png, 1), (&second_png, 8)] {
+            config.known_popups.push(KnownPopup {
+                name: "confirm".into(),
+                features: vec![whole_frame_feature(png)],
+                close_action: Rect {
+                    left: close,
+                    top: close,
+                    width: 4,
+                    height: 4,
+                },
+                click_delay: None,
+                press_duration: None,
+                page: None,
+            });
+        }
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("config".into(), 1).await.unwrap();
+
+        for _ in 0..2 {
+            let session = manager.advance_activity().await.unwrap();
+            assert_ne!(session.status, TaskStatus::Paused);
+            assert_eq!(swipe_count(&runner).await, 0);
+        }
+        manager.advance_activity().await.unwrap();
+        let calls = runner.calls().await;
+        let taps: Vec<_> = calls
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "swipe"))
+            .collect();
+        assert_eq!(taps.len(), 1);
+        assert!(inside(tap_point(taps[0]), 8, 8));
     }
 
     #[tokio::test]
@@ -7875,8 +8056,10 @@ mod tests {
         ];
         for _ in 0..3 {
             outputs.push(success_bytes(&popup_png));
+            outputs.push(success_bytes(&popup_png));
             outputs.push(success(""));
         }
+        outputs.push(success_bytes(&popup_png));
         outputs.push(success_bytes(&popup_png));
         let runner = Arc::new(FakeRunner::with_outputs(outputs));
         let manager =
@@ -7909,7 +8092,7 @@ mod tests {
         });
         manager.save_activity_config(config).await.unwrap();
         manager.start_activity("config".into(), 1).await.unwrap();
-        for _ in 0..3 {
+        for _ in 0..7 {
             assert_ne!(
                 manager.advance_activity().await.unwrap().status,
                 TaskStatus::Paused
@@ -9098,10 +9281,9 @@ mod tests {
                 page: Some(scope),
             });
             let mut outputs = vec![frame(gray_png(120)), tap(), frame(popup_png.clone())];
+            outputs.push(frame(popup_png));
             if closed {
                 outputs.push(tap());
-            } else {
-                outputs.push(frame(popup_png));
             }
             let runtime = Arc::new(FakeActivityRuntime::new(5));
             let (manager, runner) =
@@ -9109,7 +9291,10 @@ mod tests {
             manager.advance_activity().await.unwrap();
             let session = manager.advance_activity().await.unwrap();
             assert_ne!(session.status, TaskStatus::Paused);
-            if !closed {
+            if closed {
+                let session = manager.advance_activity().await.unwrap();
+                assert_ne!(session.status, TaskStatus::Paused);
+            } else {
                 // Out of scope the popup is an unknown frame: it outlasts the transition
                 // window and pauses without closing it.
                 runtime.advance(TRANSITION_GRACE);
@@ -9214,8 +9399,15 @@ mod tests {
             press_duration: None,
             page: Some(entry()),
         });
-        let outputs = vec![frame(gray_png(120)), tap(), frame(popup_png), tap()];
+        let outputs = vec![
+            frame(gray_png(120)),
+            tap(),
+            frame(popup_png.clone()),
+            frame(popup_png),
+            tap(),
+        ];
         let (manager, runner) = navigation_session(&directory, config, outputs, None).await;
+        manager.advance_activity().await.unwrap();
         manager.advance_activity().await.unwrap();
         let session = manager.advance_activity().await.unwrap();
         assert_eq!(session.status, TaskStatus::Navigating);
