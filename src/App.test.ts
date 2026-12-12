@@ -923,6 +923,59 @@ describe('desktop device workflow', () => {
     wrapper.unmount()
   })
 
+  it('removes or replaces single calibrated regions in the draft, highlights them, and saves only on request', async () => {
+    const region = (left: number) => ({ left, top: 10, width: 40, height: 20 })
+    const saved: ActivityConfig = {
+      ...activityConfig, id: 'raid-1', name: '突破', kind: 'realmRaid',
+      frame: { width: 1000, height: 500, orientation: 'landscape' },
+      states: realmRaidStates.map((state) => ({ state, features: state === 'challenge' ? [{ region: region(1), signature: [1] }, { region: region(2), signature: [2] }] : [], action: null, clickDelay: null, pressDuration: null, requireStable: false })),
+      realmRaid: { opponents: [{ action: region(100), availableFeatures: [{ region: region(101), signature: [3] }], detail: { features: [], action: region(102) } }], refresh: { features: [], action: null }, progressRewards: [], failureLimit: 3, pauseConditions: [] },
+    }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [saved] })
+    device.saveActivityConfig.mockRejectedValueOnce({ code: 'ACTIVITY_CONFIG_INVALID', message: '第 1 个对手缺少可挑战特征', recovery: '重新添加特征后保存' })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    const image = wrapper.get('img').element as HTMLImageElement
+    Object.defineProperties(image, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 500 } })
+    await wrapper.get('img').trigger('load')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]')
+    vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 1000, height: 500, right: 1000, bottom: 500, x: 0, y: 0, toJSON: () => ({}) })
+    await wrapper.get('#activity-config').setValue('raid-1')
+    await wrapper.get('#activity-config').trigger('change')
+    const item = (key: string) => wrapper.get(`[data-item="${key}"]`)
+    const itemButton = (key: string, text: string) => item(key).findAll('button').find((button) => button.text() === text)!
+
+    expect(item('opponent.0.attack').text()).toContain('进攻区域 · (102, 10) 40×20')
+    await itemButton('state.challenge.feature.1', '高亮').trigger('click')
+    expect(wrapper.get('[data-testid="calibration-highlight"]').text()).toBe('识别区域 2')
+    expect(itemButton('opponent.0.attack', '用当前选区替换').attributes('disabled')).toBeDefined()
+    await pointer(stage.element, 'pointerdown', 300, 200)
+    await pointer(stage.element, 'pointerup', 360, 240)
+    await itemButton('opponent.0.attack', '用当前选区替换').trigger('click')
+    expect(wrapper.get('[data-testid="calibration-highlight"]').text()).toBe('进攻区域')
+    await itemButton('state.challenge.feature.0', '删除').trigger('click')
+    expect(wrapper.find('[data-testid="calibration-highlight"]').exists()).toBe(false)
+    await itemButton('opponent.0.available.0', '删除').trigger('click')
+    expect(device.saveActivityConfig).not.toHaveBeenCalled()
+
+    const save = () => wrapper.findAll('button').find((button) => button.text() === '保存配置')!.trigger('click')
+    await save()
+    await flushPromises()
+    expect(wrapper.get('.status-bar').text()).toContain('第 1 个对手缺少可挑战特征')
+    const draft = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(draft.states.find((profile) => profile.state === 'challenge')!.features).toEqual([{ region: region(2), signature: [2] }])
+    expect(draft.realmRaid!.opponents[0]).toEqual({ action: region(100), availableFeatures: [], detail: { features: [], action: { left: 300, top: 200, width: 60, height: 40 } } })
+
+    // Choosing the saved config again discards the unsaved draft edits.
+    await wrapper.get('#activity-config').trigger('change')
+    expect(item('state.challenge.feature.1').text()).toContain('(2, 10) 40×20')
+    expect(item('opponent.0.available.0').text()).toContain('可挑战特征 1')
+    expect(item('opponent.0.attack').text()).toContain('(102, 10) 40×20')
+    wrapper.unmount()
+  })
+
   it('uses the selected config for calibration previews and the paused config for resume', async () => {
     const exploration: ActivityConfig = { ...activityConfig, id: 'exploration', kind: 'hardExploration' }
     const raid: ActivityConfig = { ...activityConfig, id: 'raid', kind: 'realmRaid' }
