@@ -1377,22 +1377,23 @@ pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResul
     })
 }
 
-/// Finds the unique known popup on the frame. Global popups always apply; a page-scoped
+/// Returns the configuration index of the unique known popup on the frame. Global popups always apply; a page-scoped
 /// popup applies only when its page is one of `pages` (the page last recognized and the
 /// destination of a pending jump).
-pub fn recognize_popup<'a>(
+pub fn recognize_popup(
     png: &[u8],
-    config: &'a ActivityConfig,
+    config: &ActivityConfig,
     pages: &[PageRef],
-) -> Result<Option<&'a KnownPopup>, AppError> {
+) -> Result<Option<usize>, AppError> {
     let mut matches = Vec::new();
-    for popup in config
+    for (index, popup) in config
         .known_popups
         .iter()
-        .filter(|popup| popup.page.as_ref().is_none_or(|page| pages.contains(page)))
+        .enumerate()
+        .filter(|(_, popup)| popup.page.as_ref().is_none_or(|page| pages.contains(page)))
     {
         if score_features(png, &popup.features)? >= config.matching.threshold {
-            matches.push(popup);
+            matches.push(index);
         }
     }
     Ok((matches.len() == 1).then(|| matches[0]))

@@ -420,9 +420,8 @@ struct RuntimeState {
     /// Whether the single retry on the current chapter map was already sent.
     chapter_map_retried: bool,
     handled_popups: u8,
-    /// Known popup matched on the previous capture; a popup is closed only when the next
-    /// capture matches it again, so a single transition frame never receives a tap.
-    pending_popup: Option<String>,
+    /// Rule index matched on the previous capture. Display names need not be unique.
+    pending_popup: Option<usize>,
     /// Runtime clock of the last page or jump tap whose next page has not been recognized yet.
     transition_tap_at: Option<tokio::time::Instant>,
     /// Consecutive failed or invalid captures in the activity session. Unlike the
@@ -1771,7 +1770,10 @@ impl DeviceManager {
             return Ok(self.pause_activity("等待页面状态转换超时").await);
         }
         // Only the immediately preceding poll's sample may be compared; any other path drops it.
-        let mut previous_wait = self.state.write().await.stable_wait.take();
+        let (mut previous_wait, previous_popup) = {
+            let mut state = self.state.write().await;
+            (state.stable_wait.take(), state.pending_popup.take())
+        };
         let config = {
             let state = self.state.read().await;
             state
@@ -1833,24 +1835,21 @@ impl DeviceManager {
                 .cloned()
                 .collect()
         };
-        let popup = recognize_popup(&bytes, &config, &popup_pages)?;
+        let matched = recognize_popup(&bytes, &config, &popup_pages)?;
         let popup = {
             let mut state = self.state.write().await;
             let now = self.activity_runtime.now();
             let in_transition = state.transition_tap_at.is_some_and(|tapped| {
                 now.saturating_duration_since(tapped) < POPUP_AFTER_TAP_DELAY
             });
-            // Right after a tap the next page may still be loading; only popups bound to a page
-            // are handled then.
-            let popup = popup.filter(|popup| popup.page.is_some() || !in_transition);
-            let seen = popup.map(|popup| popup.name.clone());
-            if seen.is_some() && state.pending_popup != seen {
-                // First frame with this popup: wait for the next capture to confirm it.
-                state.pending_popup = seen;
+            // A global match during loading is not evidence for the next capture.
+            let eligible = matched
+                .filter(|&index| !in_transition || config.known_popups[index].page.is_some());
+            if eligible.is_some() && previous_popup != eligible {
+                state.pending_popup = eligible;
                 return Ok(state.activity_session.clone());
             }
-            state.pending_popup = None;
-            popup
+            eligible.map(|index| &config.known_popups[index])
         };
         if let Some(popup) = popup {
             let (allowed, close) = {
@@ -5999,28 +5998,8 @@ mod tests {
             let mut state = manager.state.write().await;
             let fading = &mut state.config.activity_configs[0];
             for opponent in &mut fading.realm_raid.as_mut().unwrap().opponents {
-                opponent.detail.as_mut().unwrap().features = vec![
-                    extract_feature(
-                        &pages[6].1,
-                        Rect {
-                            left: 0,
-                            top: 0,
-                            width: 16,
-                            height: 16,
-                        },
-                    )
-                    .unwrap(),
-                    extract_feature(
-                        &pages[6].1,
-                        Rect {
-                            left: 0,
-                            top: 0,
-                            width: 16,
-                            height: 16,
-                        },
-                    )
-                    .unwrap(),
-                ];
+                opponent.detail.as_mut().unwrap().features =
+                    vec![whole_frame_feature(&pages[6].1); 2];
             }
         }
         let session = manager.advance_activity().await.unwrap();
@@ -7587,6 +7566,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_black_frame_breaks_popup_confirmation() {
+        let popup = solid_png([120, 120, 120]);
+        let fixture = stable_wait_manager(vec![
+            success_bytes(&popup),
+            success_bytes(&solid_png([0, 0, 0])),
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success(""),
+        ]);
+        let manager = &fixture.manager;
+        start_stable_wait_session(&fixture.directory, manager, &fixture.pages, Some(&popup)).await;
+
+        for _ in 0..3 {
+            manager.advance_activity().await.unwrap();
+            assert_eq!(swipe_count(&fixture.runner).await, 0);
+        }
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&fixture.runner).await, 1);
+    }
+
+    #[tokio::test]
     async fn loading_frames_after_a_page_tap_never_close_a_global_popup() {
         let popup = solid_png([120, 120, 120]);
         let entry = solid_png([240, 10, 10]);
@@ -7984,9 +7984,10 @@ mod tests {
             DeviceManager::with_runner(directory.path().join("config.json"), runner.clone());
         manager.set_adb_path(adb_path).await.unwrap();
         let mut config = activity_config(&pages);
-        for (name, png, close) in [("first", &first_png, 1), ("second", &second_png, 8)] {
+        // Different popup rules can share a display name.
+        for (png, close) in [(&first_png, 1), (&second_png, 8)] {
             config.known_popups.push(KnownPopup {
-                name: name.into(),
+                name: "confirm".into(),
                 features: vec![whole_frame_feature(png)],
                 close_action: Rect {
                     left: close,
