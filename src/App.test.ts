@@ -17,7 +17,7 @@ const device = vi.hoisted(() => ({
   startPreview: vi.fn(),
   stopPreview: vi.fn(),
   diagnosticsStatus: vi.fn(), openDiagnosticsDirectory: vi.fn(), exportDiagnostics: vi.fn(), reportPreviewError: vi.fn(),
-  setClickSettings: vi.fn(), setNotificationSettings: vi.fn(), sendTestNotification: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
+  setClickSettings: vi.fn(), setNotificationSettings: vi.fn(), sendTestNotification: vi.fn(), getNotificationState: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
 }))
 
 vi.mock('./lib/device', () => device)
@@ -1470,5 +1470,35 @@ describe('desktop device workflow', () => {
     await flushPromises()
     expect(device.sendTestNotification).toHaveBeenCalledOnce()
     expect(card.text()).toContain('测试邮件已发送')
+  })
+
+  it('shows a pause mail sent after the task paused, and stops checking once it resumes', async () => {
+    vi.useFakeTimers()
+    try {
+      const notification = { ...readyState.notification, settings: { ...readyState.notification.settings, enabled: true }, hasPassword: true }
+      const paused: AppState = {
+        ...readyState,
+        notification,
+        activitySession: { ...readyState.activitySession, configId: 'activity-1', status: 'paused', pauseReason: { code: 'lowConfidence', message: 'lowConfidence' } },
+      }
+      device.getAppAppState.mockResolvedValue(paused)
+      device.getNotificationState.mockResolvedValue({ ...notification, lastResult: { success: true, message: '暂停通知邮件已发送', atMs: 1 } })
+      const wrapper = mount(App)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="notification-settings"]').text()).not.toContain('暂停通知邮件已发送')
+
+      await vi.advanceTimersByTimeAsync(15000)
+      expect(device.getNotificationState).toHaveBeenCalledOnce()
+      expect(wrapper.get('[data-testid="notification-settings"]').text()).toContain('暂停通知邮件已发送')
+
+      device.stopActivity.mockResolvedValue({ ...paused.activitySession, status: 'idle', pauseReason: null })
+      const stop = wrapper.findAll('button').find((button) => button.text() === '停止')!
+      await stop.trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(30000)
+      expect(device.getNotificationState).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
