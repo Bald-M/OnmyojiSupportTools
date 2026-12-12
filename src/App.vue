@@ -117,6 +117,7 @@ const detailOpponentIndex = ref(0)
 const targetRuns = ref(1)
 const resumePreview = ref<RecognitionResult | null>(null)
 const recognitionPreview = ref<RecognitionResult | null>(null)
+const explorationPreview = computed(() => recognitionPreview.value?.explorationPreview)
 const overrideDelayMinimum = ref<number | null>(null)
 const overrideDelayMaximum = ref<number | null>(null)
 const overridePressMinimum = ref<number | null>(null)
@@ -205,6 +206,7 @@ const loopRaidConfigId = ref('')
 const loopExplorationRuns = ref(30)
 const loopRaidRunsPerRound = ref(30)
 const loopMaxMinutes = ref(120)
+const loopSettingsLocked = computed(() => appState.value.activitySession.status !== 'idle' || Boolean(busy.value))
 const loopExplorationConfigs = computed(() => appState.value.activityConfigs.filter((item) => item.kind === 'hardExploration'))
 const loopRaidConfigs = computed(() => appState.value.activityConfigs.filter((item) => item.kind === 'realmRaid'))
 const loopBudgetError = computed(() => {
@@ -350,6 +352,8 @@ async function runOperation<T>(
 
 function clearScreenshot() {
   endSelectionEdit()
+  resumePreview.value = null
+  recognitionPreview.value = null
   if (screenshotUrl.value) {
     URL.revokeObjectURL(screenshotUrl.value)
   }
@@ -712,6 +716,8 @@ function saveCalibration() {
   void runOperation('activity', () => saveActivityConfig(saved), (configs) => {
     appState.value = { ...appState.value, activityConfigs: configs }
     selectedConfigId.value = draft.id
+    resumePreview.value = null
+    recognitionPreview.value = null
     ticketReading.value = null
     setStatus('success', '活动配置已保存；原始截图与裁剪图未持久化。')
   })
@@ -726,6 +732,7 @@ function handleConfigSelection() {
   draftConfig.value = draft
   activityName.value = config.name
   selectedCalibrationState.value = 'activityEntry'
+  recognitionPreview.value = null
   ticketReading.value = null
 }
 
@@ -756,8 +763,11 @@ function deleteCalibration() {
 }
 
 function previewCalibration() {
-  if (!selectedConfigId.value) return
-  void runOperation('activity', () => previewActivityRecognition(selectedConfigId.value), (result) => {
+  const configId = selectedConfigId.value
+  if (!configId) return
+  recognitionPreview.value = null
+  void runOperation('activity', () => previewActivityRecognition(configId), (result) => {
+    if (configId !== selectedConfigId.value) return
     recognitionPreview.value = result
     setStatus('neutral', result.matchedPage ? `唯一识别：${pageRefLabel(result.matchedPage)}` : `未产生动作建议：${result.reason}`)
   })
@@ -787,6 +797,7 @@ function applyPopupTimingOverride() {
 }
 
 function scheduleActivityStep() {
+  recognitionPreview.value = null
   if (activityTimer) window.clearTimeout(activityTimer)
   const active = !['idle', 'paused', 'completed', 'failed'].includes(appState.value.activitySession.status)
   if (!active) return
@@ -808,25 +819,49 @@ function handleStartActivity() {
   })
 }
 
+function confirmFarmingEvent() {
+  return confirm('是否已在游戏内确认当前绘卷活动仍可获得碎片？无法确认时请取消。', {
+    title: '确认绘卷活动', kind: 'warning', okLabel: '已确认', cancelLabel: '取消',
+  })
+}
+
 function handleStartFarmingLoop() {
   if (!loopExplorationConfigId.value || !loopRaidConfigId.value) { setStatus('error', '请先选择困难第 28 章探索配置和结界突破配置。'); return }
   if (loopBudgetError.value) { setStatus('error', loopBudgetError.value); return }
-  void runOperation('activity', () => startFarmingLoop(loopExplorationConfigId.value, loopRaidConfigId.value, Number(loopExplorationRuns.value), Number(loopRaidRunsPerRound.value), Number(loopMaxMinutes.value)), (session) => {
+  const settings: Parameters<typeof startFarmingLoop> = [
+    loopExplorationConfigId.value, loopRaidConfigId.value, Number(loopExplorationRuns.value), Number(loopRaidRunsPerRound.value), Number(loopMaxMinutes.value),
+  ]
+  void runOperation('activity', async () => {
+    if (!(await confirmFarmingEvent())) return null
+    return startFarmingLoop(...settings)
+  }, (session) => {
+    if (!session) { setStatus('neutral', '未确认活动仍可获得碎片，未启动绘卷循环。'); return }
     appState.value.activitySession = session; resumePreview.value = null; scheduleActivityStep(); setStatus('success', '绘卷循环已开始。')
   })
 }
 
 function handlePauseActivity() { void runOperation('activity', pauseActivity, (session) => { appState.value.activitySession = session; scheduleActivityStep(); setStatus('neutral', '任务已暂停，不会继续发送输入。') }) }
-function handleStopActivity() { void runOperation('activity', stopActivity, (session) => { appState.value.activitySession = session; scheduleActivityStep(); setStatus('neutral', '任务已停止。') }) }
+function handleStopActivity() { void runOperation('activity', stopActivity, (session) => { appState.value.activitySession = session; resumePreview.value = null; scheduleActivityStep(); setStatus('neutral', '任务已停止。') }) }
 function handleResumePreview() {
+  resumePreview.value = null
   void runOperation('activity', async () => {
-    const bytes = await captureScreen()
-    clearScreenshot()
-    screenshotUrl.value = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: 'image/png' }))
+    showScreenshot(await captureScreen())
     return previewActivityRecognition(appState.value.activitySession.configId)
   }, (result) => { resumePreview.value = result; setStatus('neutral', result.matchedPage ? `当前识别：${pageRefLabel(result.matchedPage)}。请确认后恢复。` : '当前页面无法唯一识别，不能恢复。') })
 }
-function handleResumeConfirm() { void runOperation('activity', resumeActivity, (session) => { appState.value.activitySession = session; resumePreview.value = null; scheduleActivityStep(); setStatus('success', '已确认恢复任务。') }) }
+function handleResumeConfirm() {
+  resumePreview.value = null
+  void runOperation('activity', async () => {
+    if (farmingLoop.value && !(await confirmFarmingEvent())) return null
+    return resumeActivity()
+  }, (session) => {
+    if (!session) { setStatus('neutral', '未确认活动仍可获得碎片，绘卷循环保持暂停。请核实后重新识别。'); return }
+    appState.value.activitySession = session
+    scheduleActivityStep()
+    if (session.status === 'paused') setStatus('error', session.pauseReason?.message || '任务仍处于暂停状态。')
+    else setStatus('success', '已确认恢复任务。')
+  })
+}
 
 function closePreviewDecoder() {
   previewSessionOpen = false
@@ -1572,6 +1607,10 @@ onBeforeUnmount(() => {
           <ul v-if="recognitionPreview" class="calibration-summary">
             <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page) }}：{{ (score.score * 100).toFixed(1) }}%</li>
             <li>结果：{{ recognitionPreview.matchedPage ? pageRefLabel(recognitionPreview.matchedPage) : recognitionPreview.reason }}</li>
+            <li v-if="explorationPreview">
+              单帧预览（不会点击） · {{ explorationPreview.label }}
+              <span v-if="explorationPreview.region"> · 左上角 ({{ explorationPreview.region.left }}, {{ explorationPreview.region.top }})，尺寸 {{ explorationPreview.region.width }} × {{ explorationPreview.region.height }} 像素</span>
+            </li>
           </ul>
           <label for="target-runs">目标成功次数</label>
           <input id="target-runs" v-model.number="targetRuns" type="number" min="1" :max="maxTargetRuns" step="1" aria-describedby="target-runs-help target-runs-error" :aria-invalid="Boolean(targetRunsError)" />
@@ -1590,39 +1629,41 @@ onBeforeUnmount(() => {
             <button data-testid="activity-start" class="button primary" type="button" :disabled="appState.activitySession.status !== 'idle' || Boolean(busy)" @click="handleStartActivity">开始</button>
             <button class="button secondary" type="button" :disabled="['idle','paused','completed','failed'].includes(appState.activitySession.status) || Boolean(busy)" @click="handlePauseActivity">暂停</button>
             <button v-if="appState.activitySession.status === 'paused'" class="button secondary" type="button" :disabled="Boolean(busy)" @click="handleResumePreview">重新识别</button>
-            <button v-if="resumePreview?.matchedPage" class="button primary" type="button" :disabled="Boolean(busy)" @click="handleResumeConfirm">确认恢复</button>
+            <button v-if="appState.activitySession.status === 'paused' && resumePreview?.matchedPage" class="button primary" type="button" :disabled="Boolean(busy)" @click="handleResumeConfirm">确认恢复</button>
             <button class="button secondary" type="button" :disabled="appState.activitySession.status === 'idle' || Boolean(busy)" @click="handleStopActivity">停止</button>
           </div>
           <p class="safety-note">本工具不承诺规避或绕过游戏检测、风控或服务条款；请遵守适用规则。</p>
         </div>
         <div class="activity-card">
           <h3>绘卷循环</h3>
-          <p class="safety-note">困难第 28 章探索与结界突破交替：每刷完一章回到探索地图读取挑战券，连续两帧确认已满才切到结界突破；本轮突破完成后返回探索地图继续探索。券数无法确定、页面不明或超出预算时暂停。不会购买体力、挑战券，也不会捐献绘卷。</p>
+          <p class="safety-note"><strong>本机 ADB 活动设备</strong> {{ appState.activeDeviceSerial || '未选择' }}<br />使用 UU 远程时，请在被控 Windows 上同时运行本工具和 MuMu。UU 只用于查看和操作桌面。</p>
+          <p class="safety-note">每刷完一章回到探索地图，连续两帧确认挑战券已满才切到结界突破。本轮突破完成后返回探索地图继续探索。券数无法确定、页面不明或达到时限时暂停。不会购买体力或挑战券。</p>
+          <p class="safety-note">请在游戏内确认活动仍可获取碎片。成功次数只表示流程进度，绘卷碎片掉落未知，请在游戏内核对并手动捐献。</p>
           <label for="loop-exploration-config">困难第 28 章探索配置</label>
-          <select id="loop-exploration-config" v-model="loopExplorationConfigId" :disabled="appState.activitySession.status !== 'idle'">
+          <select id="loop-exploration-config" v-model="loopExplorationConfigId" :disabled="loopSettingsLocked">
             <option value="" disabled>选择探索配置</option>
             <option v-for="config in loopExplorationConfigs" :key="config.id" :value="config.id">{{ config.name }}</option>
           </select>
           <label for="loop-raid-config">结界突破配置</label>
-          <select id="loop-raid-config" v-model="loopRaidConfigId" :disabled="appState.activitySession.status !== 'idle'">
+          <select id="loop-raid-config" v-model="loopRaidConfigId" :disabled="loopSettingsLocked">
             <option value="" disabled>选择结界突破配置</option>
             <option v-for="config in loopRaidConfigs" :key="config.id" :value="config.id">{{ config.name }}</option>
           </select>
           <label for="loop-exploration-runs">探索成功次数上限</label>
-          <input id="loop-exploration-runs" v-model.number="loopExplorationRuns" type="number" min="1" max="200" step="1" />
+          <input id="loop-exploration-runs" v-model.number="loopExplorationRuns" :disabled="loopSettingsLocked" type="number" min="1" max="200" step="1" />
           <label for="loop-raid-runs">每轮突破成功次数</label>
-          <input id="loop-raid-runs" v-model.number="loopRaidRunsPerRound" type="number" min="1" max="30" step="1" />
+          <input id="loop-raid-runs" v-model.number="loopRaidRunsPerRound" :disabled="loopSettingsLocked" type="number" min="1" max="30" step="1" />
           <label for="loop-max-minutes">总时长上限（分钟）</label>
-          <input id="loop-max-minutes" v-model.number="loopMaxMinutes" type="number" min="1" max="600" step="1" />
+          <input id="loop-max-minutes" v-model.number="loopMaxMinutes" :disabled="loopSettingsLocked" type="number" min="1" max="600" step="1" />
           <p v-if="loopBudgetError" class="field-error" role="alert">{{ loopBudgetError }}</p>
           <dl v-if="farmingLoop && loopTotals" class="frame-meta">
             <div><dt>当前阶段</dt><dd>{{ farmingLoop.phase === 'exploration' ? '困难第 28 章探索' : '结界突破' }}</dd></div>
             <div><dt>探索成功</dt><dd>{{ loopTotals.exploration }} / {{ farmingLoop.explorationTarget }}</dd></div>
             <div><dt>突破成功</dt><dd>{{ loopTotals.raid }}（第 {{ farmingLoop.raidRounds }} 轮）</dd></div>
-            <div><dt>挑战券</dt><dd>{{ loopTicketText }}</dd></div>
+            <div><dt>上次读券（探索地图）</dt><dd>{{ loopTicketText }}</dd></div>
           </dl>
           <div class="activity-actions">
-            <button data-testid="farming-loop-start" class="button primary" type="button" :disabled="appState.activitySession.status !== 'idle' || Boolean(busy)" @click="handleStartFarmingLoop">开始循环</button>
+            <button data-testid="farming-loop-start" class="button primary" type="button" :disabled="loopSettingsLocked" @click="handleStartFarmingLoop">开始循环</button>
           </div>
           <p class="safety-note">暂停、恢复和停止使用上方“任务控制”中的按钮。</p>
         </div>

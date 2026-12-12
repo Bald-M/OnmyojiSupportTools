@@ -135,6 +135,7 @@ export interface RecognitionResult {
   matchedState: PageState | null
   scores: { page: PageRef; score: number }[]
   reason: string | null
+  explorationPreview?: { label: string; region: ActivityRect | null } | null
 }
 
 export interface FrameSummary {

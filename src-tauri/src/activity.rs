@@ -447,10 +447,8 @@ impl ActivityConfig {
         }
     }
 
-    /// Every jump the session may take: the entry jumps implied by the activity flow's own
-    /// page actions, followed by the user-calibrated jumps.
-    pub fn navigation_edges(&self) -> Vec<NavigationEdge> {
-        let entry_jumps: &[(PageState, PageState)] = match self.kind {
+    fn entry_jumps(&self) -> &'static [(PageState, PageState)] {
+        match self.kind {
             ActivityKind::Generic | ActivityKind::RealmRaid => &[
                 (PageState::ActivityEntry, PageState::StageEntry),
                 (PageState::StageEntry, PageState::Challenge),
@@ -460,9 +458,14 @@ impl ActivityConfig {
                 (PageState::StageEntry, PageState::ChapterEntry),
                 (PageState::ChapterEntry, PageState::ChapterMap),
             ],
-        };
+        }
+    }
+
+    /// Every jump the session may take: the entry jumps implied by the activity flow's own
+    /// page actions, followed by the user-calibrated jumps.
+    pub fn navigation_edges(&self) -> Vec<NavigationEdge> {
         let mut edges = Vec::new();
-        for &(from, to) in entry_jumps {
+        for &(from, to) in self.entry_jumps() {
             if let Some(profile) = self.states.iter().find(|profile| profile.state == from)
                 && let Some(action) = profile.action
             {
@@ -1039,6 +1042,14 @@ pub struct RecognitionResult {
     pub matched_state: Option<PageState>,
     pub scores: Vec<CandidateScore>,
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exploration_preview: Option<ExplorationPreview>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplorationPreview {
+    label: String,
+    region: Option<Rect>,
 }
 
 fn decode_png(bytes: &[u8]) -> Result<image::DynamicImage, AppError> {
@@ -1374,7 +1385,147 @@ pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResul
         matched_state,
         scores,
         reason,
+        exploration_preview: None,
     })
+}
+
+impl ActivityConfig {
+    pub fn chapter_exit(&self) -> Option<(Rect, SafeAction)> {
+        self.navigation
+            .edges
+            .iter()
+            .find(|edge| {
+                edge.from == PageRef::State(PageState::ChapterMap)
+                    && edge.to == PageRef::State(PageState::ChapterEntry)
+            })
+            .map(|edge| (edge.action, SafeAction::ExplorationLeave))
+    }
+
+    /// Shared single-frame choice. Waiting, retries and the decision to send input stay
+    /// with the running session, never the calibration preview.
+    pub fn exploration_action(
+        &self,
+        png: &[u8],
+        page: PageState,
+    ) -> Result<Option<(Rect, SafeAction)>, AppError> {
+        let Some(exploration) = &self.exploration else {
+            return Ok(None);
+        };
+        let threshold = self.matching.threshold;
+        let unsafe_action =
+            |message| AppError::new("EXPLORATION_ACTION_UNSAFE", message, "请检查画面和校准区域");
+        if page == PageState::Battling {
+            return Ok(None);
+        }
+        if page != PageState::ChapterMap {
+            if let Some(&(_, to)) = self.entry_jumps().iter().find(|(from, _)| *from == page)
+                && let Some((features, reason)) =
+                    self.navigation_gate(&PageRef::State(page), &PageRef::State(to))
+                && !features_match(png, features, threshold)?
+            {
+                return Err(unsafe_action(reason));
+            }
+            let key = if page == PageState::StageEntry {
+                SafeAction::ExplorationChapter
+            } else {
+                SafeAction::Page(page)
+            };
+            return Ok(self
+                .states
+                .iter()
+                .find(|profile| profile.state == page)
+                .and_then(|profile| profile.action)
+                .map(|rect| (rect, key)));
+        }
+        for (index, target) in exploration.targets.iter().enumerate() {
+            if features_match(png, &target.features, threshold)? {
+                return Ok(Some((
+                    target.action,
+                    SafeAction::ExplorationTarget(index as u8),
+                )));
+            }
+        }
+        if let Some(area) = exploration.search_area
+            && !exploration.markers.is_empty()
+        {
+            let search = MarkerSearch::new(png)?;
+            let hits = exploration
+                .markers
+                .iter()
+                .map(|marker| search.best(&marker.feature, area, threshold))
+                .collect::<Result<Vec<_>, _>>()?;
+            if let Some((index, best)) = hits
+                .iter()
+                .enumerate()
+                .find_map(|(index, hit)| hit.map(|hit| (index, hit)))
+            {
+                // Similar scores at the same position leave the target type uncertain.
+                if hits.iter().enumerate().any(|(other, hit)| {
+                    other != index
+                        && hit.is_some_and(|hit| {
+                            hit.region.overlaps(best.region)
+                                && best.score - hit.score < self.matching.minimum_margin
+                        })
+                }) {
+                    return Err(unsafe_action(
+                        "章节内地图上的目标标志不唯一，无法判断目标类型",
+                    ));
+                }
+                return Ok(Some((
+                    best.region,
+                    SafeAction::ExplorationMarker(index as u8),
+                )));
+            }
+        }
+        if let Some(end) = &exploration.chapter_end
+            && let Some(action) = end.action
+            && features_match(png, &end.features, threshold)?
+        {
+            return Ok(Some((action, SafeAction::ExplorationChapterEnd)));
+        }
+        self.chapter_exit()
+            .map(Some)
+            .ok_or_else(|| unsafe_action("章节内地图上没有可信目标或章节结束宝箱"))
+    }
+
+    pub fn preview_recognition(&self, png: &[u8]) -> Result<RecognitionResult, AppError> {
+        let mut result = recognize(png, self)?;
+        let (Some(exploration), Some(page)) = (&self.exploration, result.matched_state) else {
+            return Ok(result);
+        };
+        let blocked = |reason: &str| ExplorationPreview {
+            label: reason.into(),
+            region: None,
+        };
+        if recognize_popup(png, self, result.matched_page.as_slice())?.is_some() {
+            result.exploration_preview = Some(blocked("检测到已知弹窗"));
+            return Ok(result);
+        }
+        for condition in &exploration.pause_conditions {
+            if features_match(png, &condition.features, self.matching.threshold)? {
+                result.exploration_preview = Some(blocked("检测到安全暂停条件"));
+                return Ok(result);
+            }
+        }
+        result.exploration_preview = Some(match self.exploration_action(png, page) {
+            Ok(Some((region, action))) => {
+                let label = match action {
+                    SafeAction::ExplorationMarker(index) => format!(
+                        "目标标志「{}」",
+                        exploration.markers[usize::from(index)].name
+                    ),
+                    _ => ClickRecord::Safe(action).label(),
+                };
+                ExplorationPreview {
+                    label,
+                    region: Some(region),
+                }
+            }
+            Ok(None) => blocked("战斗中，无操作"),
+            Err(error) => blocked(&error.message),
+        });
+        Ok(result)
+    }
 }
 
 /// Returns the configuration index of the unique known popup on the frame. Global popups always apply; a page-scoped
@@ -2101,7 +2252,6 @@ impl ActivitySession {
                 "任务已停止输入，请检查当前页面",
             ));
         }
-        self.status = status_for(state);
         let settled = previous == Some(PageState::Reward)
             && matches!(
                 (kind, state),
@@ -2109,6 +2259,14 @@ impl ActivitySession {
                     | (ActivityKind::RealmRaid, PageState::Challenge)
                     | (ActivityKind::HardExploration, PageState::ChapterMap)
             );
+        if settled && self.last_safe_action != Some(SafeAction::Page(PageState::Reward)) {
+            return Err(AppError::new(
+                "ACTIVITY_TRANSITION_INVALID",
+                "未确认执行领取奖励，无法计为成功结算",
+                "请检查游戏内结算结果并重新开始任务",
+            ));
+        }
+        self.status = status_for(state);
         if settled {
             self.recent_clicks.clear();
             self.completed_runs += 1;
@@ -2131,6 +2289,27 @@ impl ActivitySession {
             kind: "stateObserved".into(),
             detail: format!("{:?}", state),
         });
+        // Resuming on the first frame after a chapter or raid round must take the same
+        // return path as an uninterrupted step, before selecting another target.
+        let phase_ended = match self.farming_loop.as_ref().map(|progress| progress.phase) {
+            Some(LoopPhase::RealmRaid) => self.status == TaskStatus::Completed,
+            Some(LoopPhase::Exploration) => {
+                state == PageState::ChapterEntry
+                    && matches!(
+                        self.last_safe_action,
+                        Some(SafeAction::ExplorationChapterEnd | SafeAction::ExplorationLeave)
+                    )
+            }
+            None => false,
+        };
+        if phase_ended {
+            self.status = TaskStatus::Navigating;
+            self.return_to = Some(PageState::StageEntry);
+            self.last_event = Some(TaskEvent {
+                kind: "loopReturning".into(),
+                detail: "返回探索地图读取挑战券".into(),
+            });
+        }
         Ok(())
     }
 
@@ -2184,6 +2363,9 @@ impl ActivitySession {
     }
 
     pub fn record_click(&mut self, click: ClickRecord) {
+        if let ClickRecord::Safe(action) = &click {
+            self.last_safe_action = Some(action.clone());
+        }
         self.recent_clicks.push_back(click);
         while self.recent_clicks.len() > CLICK_HISTORY_WINDOW {
             self.recent_clicks.pop_front();
@@ -2269,6 +2451,7 @@ mod tests {
             .observe_for(ActivityKind::Generic, PageState::Reward)
             .unwrap();
         assert_eq!(session.completed_runs, 0);
+        session.record_click(ClickRecord::Safe(SafeAction::Page(PageState::Reward)));
         session
             .observe_for(ActivityKind::Generic, PageState::ReturnChallenge)
             .unwrap();
@@ -2329,6 +2512,7 @@ mod tests {
         session
             .observe_for(ActivityKind::RealmRaid, PageState::Reward)
             .unwrap();
+        session.record_click(ClickRecord::Safe(SafeAction::Page(PageState::Reward)));
         session
             .observe_for(ActivityKind::RealmRaid, PageState::Challenge)
             .unwrap();
@@ -2600,6 +2784,7 @@ mod tests {
                 .unwrap();
             assert_eq!(session.completed_runs, 0);
         }
+        session.record_click(ClickRecord::Safe(SafeAction::Page(PageState::Reward)));
         session
             .observe_for(ActivityKind::HardExploration, PageState::ChapterMap)
             .unwrap();
@@ -2759,6 +2944,7 @@ mod tests {
         }
         assert_eq!(session.completed_runs, 0);
         assert_eq!(session.consecutive_failures, 1);
+        session.record_click(ClickRecord::Safe(SafeAction::Page(PageState::Reward)));
         for state in [
             PageState::ChapterMap,
             PageState::ChapterEntry,
