@@ -1993,7 +1993,7 @@ impl DeviceManager {
         };
         drop(state);
         let recognition = recognize(&bytes, &config)?;
-        let (popup_pages, within_battle_grace) = {
+        let (popup_pages, within_battle_grace, wait_for_battle) = {
             let state = self.state.read().await;
             let session = &state.activity_session;
             // A battle effect can match both a different page and its popup. Only a
@@ -2002,14 +2002,12 @@ impl DeviceManager {
             let battle_ended = recognition
                 .matched_state
                 .is_some_and(|page| transition_allowed(config.kind, session.current_state, page));
-            let pages = (!within_grace || battle_ended)
-                .then(|| session.popup_pages(recognition.matched_page.as_ref()));
-            (pages, within_grace)
+            let wait = within_grace && !battle_ended;
+            // Keep checking the battle's own rules and global conflicts while waiting.
+            let detected = recognition.matched_page.as_ref().filter(|_| !wait);
+            (session.popup_pages(detected), within_grace, wait)
         };
-        let matched = match popup_pages {
-            Some(pages) => recognize_popup(&bytes, &config, &pages)?,
-            None => PopupMatch::Clear,
-        };
+        let matched = recognize_popup(&bytes, &config, &popup_pages)?;
         let popup = {
             let mut state = self.state.write().await;
             if !state.accepts_step_result(&config_id, generation) {
@@ -2039,7 +2037,8 @@ impl DeviceManager {
             // A global match during loading is not evidence for the next capture.
             let eligible = match matched {
                 PopupMatch::Unique(index)
-                    if !in_transition || config.known_popups[index].page.is_some() =>
+                    if !wait_for_battle
+                        && (!in_transition || config.known_popups[index].page.is_some()) =>
                 {
                     Some(index)
                 }
@@ -10132,6 +10131,49 @@ mod tests {
         );
         assert_eq!(manager.advance_activity().await.unwrap().config_id, "raid");
         assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn conflicting_global_popups_still_pause_an_ongoing_battle() {
+        let mut config = loop_exploration_config();
+        let battle = exploration_page(PageState::Battling);
+        let mut overlay = image::load_from_memory(&battle).unwrap().to_rgb8();
+        for y in 0..4 {
+            for x in 0..4 {
+                overlay.put_pixel(x, y, Rgb([60, 60, 60]));
+            }
+        }
+        let overlay = encode_png(overlay);
+        assert_eq!(
+            crate::activity::recognize(&overlay, &config)
+                .unwrap()
+                .matched_state,
+            Some(PageState::Battling)
+        );
+        for left in [0, 8] {
+            config.known_popups.push(KnownPopup {
+                name: format!("global-{left}"),
+                features: vec![extract_feature(&overlay, loop_rect(0, 0, 4, 4)).unwrap()],
+                close_action: loop_rect(left, 1, 4, 4),
+                click_delay: None,
+                press_duration: None,
+                page: None,
+            });
+        }
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let script = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (battle, false),
+            (overlay, false),
+        ];
+        let session = run_loop_with_config(config, 2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("弹窗"));
     }
 
     #[tokio::test]
