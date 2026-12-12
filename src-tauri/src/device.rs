@@ -461,6 +461,8 @@ const TICKET_CONFIRMATION_WINDOW: Duration = Duration::from_secs(5);
 struct TicketGaugeObservation {
     config_id: String,
     config_revision: u64,
+    /// None for the manual readout. Only adjacent polls of the same loop can confirm a switch.
+    loop_generation: Option<u64>,
     frame_generation: u64,
     observed_at: tokio::time::Instant,
     raw: TicketGaugeEvaluation,
@@ -603,6 +605,13 @@ impl RuntimeState {
     }
 
     fn pause_activity_session(&mut self, reason: &str) {
+        // A config edit or a late pause request must never reopen an exhausted budget.
+        if matches!(
+            self.activity_session.status,
+            TaskStatus::Idle | TaskStatus::Completed | TaskStatus::Failed
+        ) {
+            return;
+        }
         self.activity_session.pause(reason);
         self.navigation_deadline = None;
         self.activity_timeline
@@ -1494,8 +1503,24 @@ impl DeviceManager {
     /// Judges the current frame's ticket counter. A definite verdict needs this frame and the
     /// previously read frame, captured within the confirmation window, to agree.
     pub async fn read_ticket_gauge(&self, config_id: &str) -> Result<TicketGaugeReading, AppError> {
+        self.read_ticket_frame(config_id, None).await
+    }
+
+    async fn read_ticket_frame(
+        &self,
+        config_id: &str,
+        checkpoint: Option<InputGeneration>,
+    ) -> Result<TicketGaugeReading, AppError> {
+        let loop_generation = checkpoint.map(|generation| generation.click);
         let (config, bytes, frame, generation, revision, frame_instant, cached) = {
             let state = self.state.read().await;
+            if checkpoint.is_some_and(|expected| state.input_generation() != expected) {
+                return Err(AppError::new(
+                    "FRAME_CHANGED",
+                    "读券前截图或任务已变化",
+                    "请重新读取挑战券",
+                ));
+            }
             let config = state
                 .config
                 .activity_configs
@@ -1533,6 +1558,7 @@ impl DeviceManager {
                 .as_ref()
                 .filter(|observation| {
                     observation.config_id == config_id
+                        && observation.loop_generation == loop_generation
                         && observation.config_revision == revision
                         && observation.frame_generation == generation
                 })
@@ -1569,6 +1595,7 @@ impl DeviceManager {
             .as_ref()
             .filter(|observation| {
                 observation.config_id == config_id
+                    && observation.loop_generation == loop_generation
                     && observation.config_revision == revision
                     && observation.frame_generation.wrapping_add(1) == generation
                     && frame_instant.duration_since(observation.observed_at)
@@ -1586,6 +1613,7 @@ impl DeviceManager {
         state.ticket_gauge = Some(TicketGaugeObservation {
             config_id: config_id.to_owned(),
             config_revision: revision,
+            loop_generation,
             frame_generation: generation,
             observed_at: frame_instant,
             raw,
@@ -1967,6 +1995,15 @@ impl DeviceManager {
         let popup = {
             let mut state = self.state.write().await;
             if !state.accepts_step_result(&config_id, generation) {
+                return Ok(state.activity_session.clone());
+            }
+            // The wrong destination must not acquire a click through its own popup rules.
+            if let Some(progress) = &state.activity_session.navigation
+                && let Some(page) = &recognition.matched_page
+                && page != &progress.from
+                && page != &progress.expected
+            {
+                state.pause_and_cancel_input("页面跳转后到达非预期页面");
                 return Ok(state.activity_session.clone());
             }
             // Conflicting rules never fall through to the underlying page. A popup also
@@ -2493,7 +2530,7 @@ impl DeviceManager {
                 .await;
         }
         let reading = self
-            .read_ticket_gauge(&farming_loop.exploration_config_id)
+            .read_ticket_frame(&farming_loop.exploration_config_id, Some(generation))
             .await;
         let mut state = self.state.write().await;
         // A pause, stop or resume while the gauge was read owns the session now.
@@ -2742,12 +2779,8 @@ impl DeviceManager {
                     // The jump has not taken effect yet; wait without further input.
                     return Ok(NavigationOutcome::Done(Box::new(session.clone())));
                 }
-                if recognized != progress.expected {
-                    drop(state);
-                    return Ok(NavigationOutcome::Done(Box::new(
-                        self.pause_activity("页面跳转后到达非预期页面").await,
-                    )));
-                }
+                // Unexpected destinations were rejected before popup handling.
+                debug_assert_eq!(recognized, progress.expected);
                 if in_flow {
                     if let PageRef::State(page) = recognized
                         && session.current_state == Some(page)
@@ -9185,10 +9218,19 @@ mod tests {
     #[tokio::test]
     async fn arriving_at_an_unexpected_page_pauses_without_input() {
         let directory = tempfile::tempdir().unwrap();
-        let config = navigation_config(
+        let mut config = navigation_config(
             &[("town", 120)],
             vec![navigation_jump(custom("town"), entry())],
         );
+        // A popup calibrated on the wrong destination must not hide the failed jump.
+        config.known_popups.push(KnownPopup {
+            name: "wrong destination".into(),
+            features: vec![whole_frame_feature(&page_png(PageState::StageEntry))],
+            close_action: loop_rect(0, 1, 4, 4),
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::StageEntry)),
+        });
         let outputs = vec![
             frame(gray_png(120)),
             tap(),
@@ -10691,6 +10733,79 @@ mod tests {
         assert_eq!(progress.phase, LoopPhase::Exploration);
         assert_eq!(progress.raid_runs, 1);
         assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn manual_ticket_readings_cannot_confirm_a_farming_loop_checkpoint() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let (manager, runner) = loop_manager(&[
+            (explore_map(TICKETS_ONE_BELOW), false),
+            (full(), false),
+            (full(), false),
+            (full(), false),
+            (full(), false),
+        ])
+        .await;
+        manager.advance_activity().await.unwrap();
+        for _ in 0..2 {
+            manager.capture_screen().await.unwrap();
+            manager.read_ticket_gauge("exploration").await.unwrap();
+        }
+        let first = manager.advance_activity().await.unwrap();
+        assert_eq!(first.config_id, "exploration");
+        assert_eq!(
+            first.farming_loop.unwrap().ticket_verdict,
+            Some(TicketVerdict::Unknown)
+        );
+        assert_eq!(manager.advance_activity().await.unwrap().config_id, "raid");
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn saving_a_config_cannot_reopen_a_completed_farming_loop() {
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let frames = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+            (exploration_page(PageState::Reward), true),
+            (chapter_map(Some((2, 2)), false), false),
+        ];
+        let (manager, runner) = loop_manager(&frames).await;
+        manager.stop_activity().await;
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 1, 1, 60)
+            .await
+            .unwrap();
+        for _ in frames {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(
+            manager.snapshot().await.activity_session.status,
+            TaskStatus::Completed
+        );
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.snapshot().await.activity_session.status,
+            TaskStatus::Completed
+        );
+        manager.delete_activity_config("exploration").await.unwrap();
+        assert_eq!(
+            manager.pause_activity("用户暂停").await.status,
+            TaskStatus::Completed
+        );
+        assert_eq!(
+            manager.resume_activity().await.unwrap_err().code,
+            "ACTIVITY_RESUME_INVALID"
+        );
+        assert_eq!(swipe_count(&runner).await, 5);
     }
 
     #[tokio::test]
