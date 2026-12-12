@@ -21,6 +21,7 @@ import {
   captureScreen,
   connectDevice,
   getAppAppState,
+  getNotificationState,
   getPreviewFault,
   refreshDevices,
   selectDevice,
@@ -857,6 +858,25 @@ function applyPopupTimingOverride() {
   setStatus('success', `已更新“${popup.name}”的关闭时序覆盖。`)
 }
 
+// The pause notification is sent by a backend timer after the session paused, when Vue no
+// longer polls; this keeps the card's last result current without a full state refresh.
+const notificationWatchActive = computed(() => appState.value.activitySession.status === 'paused' && appState.value.notification.settings.enabled)
+let notificationTimer: number | null = null
+function stopNotificationWatch() {
+  if (notificationTimer !== null) window.clearInterval(notificationTimer)
+  notificationTimer = null
+}
+watch(notificationWatchActive, (active) => {
+  stopNotificationWatch()
+  if (!active) return
+  notificationTimer = window.setInterval(async () => {
+    try {
+      const notification = await getNotificationState()
+      if (notificationWatchActive.value) appState.value.notification = notification
+    } catch { /* The next tick retries; a read failure must not interrupt device work. */ }
+  }, 15000)
+}, { immediate: true })
+
 function cancelActivityStep() {
   if (activityTimer !== null) window.clearTimeout(activityTimer)
   activityTimer = null
@@ -1331,6 +1351,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (clockTimer) window.clearInterval(clockTimer)
   cancelActivityStep()
+  stopNotificationWatch()
   if (tapCountdownTimer) window.clearInterval(tapCountdownTimer)
   stageResizeObserver?.disconnect()
   clearScreenshot()
