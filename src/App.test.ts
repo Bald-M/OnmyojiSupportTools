@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { confirm, save } from '@tauri-apps/plugin-dialog'
 
 import App from './App.vue'
-import type { ActivityConfig, AppState, FrameSummary, PageState } from './types/device'
+import type { ActivityConfig, AppState, ChecklistItem, FrameSummary, PageState } from './types/device'
 
 const device = vi.hoisted(() => ({
   getAppAppState: vi.fn(),
@@ -17,7 +17,7 @@ const device = vi.hoisted(() => ({
   startPreview: vi.fn(),
   stopPreview: vi.fn(),
   diagnosticsStatus: vi.fn(), openDiagnosticsDirectory: vi.fn(), exportDiagnostics: vi.fn(), reportPreviewError: vi.fn(),
-  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
+  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), activityCalibrationChecklist: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
 }))
 
 vi.mock('./lib/device', () => device)
@@ -67,6 +67,7 @@ describe('desktop device workflow', () => {
     device.getAppAppState.mockResolvedValue(readyState)
     device.getPreviewFault.mockResolvedValue(null)
     device.diagnosticsStatus.mockResolvedValue(true)
+    device.activityCalibrationChecklist.mockResolvedValue([])
     device.captureScreen.mockResolvedValue(new Uint8Array([137, 80, 78, 71]))
     device.tapScreen.mockResolvedValue({
       deviceSerial: '127.0.0.1:16384',
@@ -874,6 +875,57 @@ describe('desktop device workflow', () => {
     await remove.trigger('click')
     await flushPromises()
     expect(device.deleteActivityConfig).toHaveBeenCalledWith('activity-1')
+  })
+
+  it('shows the backend calibration checklist and jumps to the page and opponent of an item', async () => {
+    const rect = { left: 0, top: 0, width: 10, height: 10 }
+    const raid: ActivityConfig = {
+      ...activityConfig, id: 'raid', kind: 'realmRaid', states: realmRaidStates.map((state) => ({ state, features: [], action: null, clickDelay: null, pressDuration: null, requireStable: false })),
+      realmRaid: { opponents: [0, 1, 2].map(() => ({ action: rect, availableFeatures: [] })), refresh: { features: [], action: null }, progressRewards: [], failureLimit: 3, pauseConditions: [] },
+    }
+    const item = (overrides: Partial<ChecklistItem>): ChecklistItem => ({ group: 'required', status: 'done', title: '', page: null, opponent: null, missing: [], note: null, ...overrides })
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [raid] })
+    device.activityCalibrationChecklist.mockResolvedValue([
+      item({ title: '庭院探索入口', page: 'activityEntry' }),
+      item({ title: '结界突破九宫格', page: 'challenge', status: 'missing', missing: ['对手 4–9 的可挑战特征', '刷新区域'] }),
+      item({ title: '对手 2 详情', page: 'opponent', opponent: 1, status: 'missing', missing: ['进攻区域'] }),
+      item({ title: '对手 5 详情', page: 'opponent', opponent: 4, status: 'missing', missing: ['先在九宫格添加该对手区域'] }),
+      item({ group: 'optional', title: '挑战券门禁', status: 'notSet', note: '只读判断挑战券是否已满' }),
+      item({ group: 'farmingLoop', title: '返回探索地图', page: 'challenge', status: 'missing', missing: ['跳转：结界突破九宫格 → 探索地图'] }),
+    ])
+    const wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.find('.calibration-checklist').exists()).toBe(false)
+    await wrapper.get('#activity-config').setValue(raid.id)
+    await wrapper.get('#activity-config').trigger('change')
+    await flushPromises()
+
+    expect(device.activityCalibrationChecklist).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'raid' }))
+    const checklist = wrapper.get('.calibration-checklist')
+    expect(checklist.text()).toContain('1 / 4 项必需已完成')
+    expect(checklist.text()).toContain('结界突破九宫格缺 对手 4–9 的可挑战特征、刷新区域')
+    expect(checklist.text()).toContain('挑战券门禁可选 · 只读判断挑战券是否已满')
+    expect(checklist.text()).toContain('绘卷循环需要（不影响保存）')
+    const row = (title: string) => checklist.findAll('.checklist-item').find((button) => button.text().startsWith(title))!
+    expect(row('挑战券门禁').attributes('disabled')).toBeDefined()
+
+    await row('对手 2 详情').trigger('click')
+    expect((wrapper.get('#calibration-state').element as HTMLSelectElement).value).toBe('opponent')
+    expect((wrapper.get('#detail-opponent').element as HTMLSelectElement).value).toBe('1')
+    expect(row('对手 2 详情').attributes('aria-current')).toBe('step')
+    // An opponent that is not on the grid yet is added on the grid page first.
+    await row('对手 5 详情').trigger('click')
+    expect((wrapper.get('#calibration-state').element as HTMLSelectElement).value).toBe('challenge')
+
+    await wrapper.get('#calibration-state').setValue('battling')
+    await checklist.findAll('button').find((button) => button.text() === '下一个未完成项')!.trigger('click')
+    expect((wrapper.get('#calibration-state').element as HTMLSelectElement).value).toBe('challenge')
+
+    // Editing the draft asks the backend again so the checklist stays current.
+    const calls = device.activityCalibrationChecklist.mock.calls.length
+    await wrapper.get('#failure-limit').setValue('4')
+    await flushPromises()
+    expect(device.activityCalibrationChecklist.mock.calls.length).toBeGreaterThan(calls)
   })
 
   it('calibrates a navigation page, a page jump and a page-scoped popup', async () => {

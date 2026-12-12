@@ -28,6 +28,7 @@ import {
   stopPreview,
   tapScreen,
   cancelPendingClick,
+  activityCalibrationChecklist,
   advanceActivity,
   calibrateActivityFeature,
   pauseActivity,
@@ -47,7 +48,7 @@ import {
   type PreviewEnd,
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
-import type { ActivityConfig, ActivityKind, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
+import type { ActivityConfig, ActivityKind, ChecklistGroup, ChecklistItem, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -126,6 +127,44 @@ const draftConfig = ref<ActivityConfig | null>(null)
 watch(() => [draftConfig.value?.id, draftConfig.value?.realmRaid?.opponents.length ?? 0] as const, ([, count], previous) => {
   if (draftConfig.value?.id !== previous?.[0] || detailOpponentIndex.value >= count) detailOpponentIndex.value = 0
 })
+// Same rules as the save check: the backend derives the checklist from the draft.
+const checklist = ref<ChecklistItem[]>([])
+let checklistRequest = 0
+watch(draftConfig, (draft) => {
+  const request = ++checklistRequest
+  if (!draft) { checklist.value = []; return }
+  activityCalibrationChecklist(draft).then(
+    (items) => { if (request === checklistRequest) checklist.value = items },
+    () => { if (request === checklistRequest) checklist.value = [] },
+  )
+}, { deep: true, immediate: true })
+const checklistGroupLabels: Record<ChecklistGroup, string> = { required: '必需（保存前完成）', optional: '可选', farmingLoop: '绘卷循环需要（不影响保存）' }
+const checklistGroups = computed(() => (Object.keys(checklistGroupLabels) as ChecklistGroup[])
+  .map((key) => ({ key, label: checklistGroupLabels[key], items: checklist.value.filter((item) => item.group === key) }))
+  .filter((group) => group.items.length))
+const checklistProgress = computed(() => {
+  const required = checklist.value.filter((item) => item.group === 'required')
+  return `${required.filter((item) => item.status === 'done').length} / ${required.length} 项必需已完成`
+})
+// Required and started optional items block saving, so they come before farming-loop items.
+const nextChecklistItem = computed(() => checklist.value.find((item) => item.status === 'missing' && item.group !== 'farmingLoop')
+  ?? checklist.value.find((item) => item.status === 'missing') ?? null)
+function checklistStatusText(item: ChecklistItem): string {
+  if (item.status === 'missing') return `缺 ${item.missing.join('、')}`
+  if (item.status === 'notSet') return `可选 · ${item.note ?? ''}`
+  return item.group === 'required' ? '已完成' : '已设置'
+}
+function isCurrentChecklistItem(item: ChecklistItem): boolean {
+  return item.page === selectedCalibrationState.value && (item.opponent === null || item.opponent === detailOpponentIndex.value)
+}
+function selectChecklistItem(item: ChecklistItem) {
+  if (!item.page || !calibrationStates.value.includes(item.page)) return
+  const opponents = draftConfig.value?.realmRaid?.opponents.length ?? 0
+  // An opponent that is not on the grid yet is added on the grid page first.
+  if (item.opponent !== null && item.opponent >= opponents) { selectedCalibrationState.value = 'challenge'; return }
+  selectedCalibrationState.value = item.page
+  if (item.opponent !== null) detailOpponentIndex.value = item.opponent
+}
 const gaugeSourceName = ref('探索地图')
 const ticketReading = ref<TicketGaugeReading | null>(null)
 const nowMs = ref(Date.now())
@@ -1564,6 +1603,24 @@ onBeforeUnmount(() => {
       <div class="activity-grid">
         <div class="activity-card">
           <h3>本机校准</h3>
+          <section v-if="draftConfig && checklist.length" class="calibration-checklist" aria-label="校准清单">
+            <div class="checklist-header">
+              <strong>校准清单</strong>
+              <span>{{ checklistProgress }}</span>
+              <button class="button secondary" type="button" :disabled="!nextChecklistItem" @click="nextChecklistItem && selectChecklistItem(nextChecklistItem)">{{ nextChecklistItem ? '下一个未完成项' : '已全部完成' }}</button>
+            </div>
+            <template v-for="group in checklistGroups" :key="group.key">
+              <p class="checklist-group">{{ group.label }}</p>
+              <ul>
+                <li v-for="item in group.items" :key="item.title">
+                  <button type="button" class="checklist-item" :data-status="item.status" :aria-current="isCurrentChecklistItem(item) ? 'step' : undefined" :disabled="!item.page" @click="selectChecklistItem(item)">
+                    <span class="checklist-title">{{ item.title }}</span>
+                    <span class="checklist-state">{{ checklistStatusText(item) }}</span>
+                  </button>
+                </li>
+              </ul>
+            </template>
+          </section>
           <label for="activity-name">配置名称</label>
           <input id="activity-name" v-model="activityName" type="text" />
           <label for="activity-kind">新建类型</label>

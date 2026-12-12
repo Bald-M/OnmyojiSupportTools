@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, PreviewFault, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
+import type { ActivityConfig, ActivityRect, ChecklistItem, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, PreviewFault, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
 
 function newTraceId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -72,6 +72,7 @@ export function tapScreen(target: ClickTarget): Promise<TapReceipt> {
 export function setClickSettings(settings: ClickSettings): Promise<AppState> { return tracedInvoke('set_click_settings', { settings }) }
 export function cancelPendingClick(): Promise<void> { return tracedInvoke('cancel_pending_click') }
 export function saveActivityConfig(config: ActivityConfig): Promise<ActivityConfig[]> { return tracedInvoke('save_activity_config', { config }) }
+export function activityCalibrationChecklist(config: ActivityConfig): Promise<ChecklistItem[]> { return invoke('activity_calibration_checklist', { config }) }
 export function deleteActivityConfig(id: string): Promise<ActivityConfig[]> { return tracedInvoke('delete_activity_config', { id }) }
 export function calibrateActivityFeature(region: ActivityRect): Promise<VisualFeature> { return tracedInvoke('calibrate_activity_feature', { region }) }
 export function previewActivityRecognition(configId: string): Promise<RecognitionResult> { return tracedInvoke('preview_activity_recognition', { configId }) }

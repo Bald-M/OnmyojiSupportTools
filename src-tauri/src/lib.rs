@@ -1,4 +1,5 @@
 mod activity;
+mod checklist;
 mod click;
 mod device;
 mod diagnostics;
@@ -10,6 +11,7 @@ mod timeline;
 use std::path::{Path, PathBuf};
 
 use activity::{ActivityConfig, ActivitySession, RecognitionResult, Rect, VisualFeature};
+use checklist::ChecklistItem;
 use click::ClickTarget;
 use device::{
     AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary, TapReceipt,
@@ -130,6 +132,13 @@ async fn save_activity_config(
         manager.save_activity_config(config),
     )
     .await
+}
+
+/// Read-only: what the given (possibly unsaved) configuration still needs before it can be saved
+/// or used in a farming loop.
+#[tauri::command]
+fn activity_calibration_checklist(config: ActivityConfig) -> Vec<ChecklistItem> {
+    config.calibration_checklist()
 }
 
 #[tauri::command]
@@ -382,6 +391,7 @@ pub fn run() {
             set_click_settings,
             cancel_pending_click,
             save_activity_config,
+            activity_calibration_checklist,
             delete_activity_config,
             calibrate_activity_feature,
             preview_activity_recognition,
