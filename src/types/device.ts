@@ -177,3 +177,16 @@ export interface AppError {
   message: string
   recovery?: string | null
 }
+
+export type ChecklistGroup = 'required' | 'optional' | 'farmingLoop'
+export type ChecklistStatus = 'done' | 'missing' | 'notSet'
+
+export interface ChecklistItem {
+  group: ChecklistGroup
+  status: ChecklistStatus
+  title: string
+  page: PageState | null
+  opponent: number | null
+  missing: string[]
+  note: string | null
+}

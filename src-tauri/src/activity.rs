@@ -5,6 +5,9 @@ use std::{
     io::Cursor,
 };
 
+use crate::checklist::{
+    has_full_ticket_pair, needs_fixed_action, required_states, returns_to_explore_map,
+};
 use crate::device::AppError;
 
 pub const ACTIVITY_CONFIG_VERSION: u32 = 2;
@@ -548,37 +551,31 @@ impl ActivityConfig {
                 "请修正配置范围",
             ));
         }
-        let required: HashSet<_> = match self.kind {
-            ActivityKind::Generic => vec![
-                PageState::ActivityEntry,
-                PageState::StageEntry,
-                PageState::Challenge,
-                PageState::Battling,
-                PageState::Reward,
-                PageState::ReturnChallenge,
-            ],
-            ActivityKind::RealmRaid => vec![
-                PageState::ActivityEntry,
-                PageState::StageEntry,
-                PageState::Challenge,
-                PageState::Opponent,
-                PageState::BattleReady,
-                PageState::Battling,
-                PageState::Reward,
-                PageState::Defeat,
-            ],
-            ActivityKind::HardExploration => vec![
-                PageState::ActivityEntry,
-                PageState::StageEntry,
-                PageState::ChapterEntry,
-                PageState::ChapterMap,
-                PageState::BattleReady,
-                PageState::Battling,
-                PageState::Reward,
-            ],
+        let sections_match = matches!(
+            (self.kind, &self.realm_raid, &self.exploration),
+            (ActivityKind::Generic, None, None)
+                | (ActivityKind::RealmRaid, Some(_), None)
+                | (ActivityKind::HardExploration, None, Some(_))
+        );
+        // The calibration checklist decides what is missing, so the save check and the
+        // checklist the user follows cannot disagree; every missing item is listed at once.
+        let missing = if sections_match {
+            self.blocking_checklist_lines()
+        } else {
+            Vec::new()
+        };
+        if !missing.is_empty() {
+            return Err(AppError::new(
+                "ACTIVITY_CONFIG_INCOMPLETE",
+                format!(
+                    "还有 {} 项校准未完成：{}",
+                    missing.len(),
+                    missing.join("；")
+                ),
+                "请按校准清单补齐缺项后再保存",
+            ));
         }
-        .into_iter()
-        .collect();
+        let required: HashSet<_> = required_states(self.kind).iter().copied().collect();
         let mut present: HashSet<_> = self.states.iter().map(|profile| profile.state).collect();
         let mut expected_len = required.len();
         // The hard exploration defeat page is optional; without it a defeat stays unrecognized
@@ -614,17 +611,7 @@ impl ActivityConfig {
             if let Some(action) = profile.action {
                 action.validate(self.frame)?;
             }
-            let uses_dynamic_action = matches!(
-                (self.kind, profile.state),
-                (
-                    ActivityKind::RealmRaid,
-                    PageState::Challenge | PageState::Opponent
-                ) | (ActivityKind::HardExploration, PageState::ChapterMap)
-            );
-            if profile.state != PageState::Battling
-                && !uses_dynamic_action
-                && profile.action.is_none()
-            {
+            if needs_fixed_action(self.kind, profile.state) && profile.action.is_none() {
                 return Err(AppError::new(
                     "ACTIVITY_CONFIG_INCOMPLETE",
                     "可操作页面缺少安全动作区域",
@@ -2241,12 +2228,7 @@ pub fn validate_farming_loop(
         );
     }
     // Partial references can be saved between calibrations, but a loop needs one complete pair.
-    if !exploration.ticket_gauge.as_ref().is_some_and(|gauge| {
-        gauge
-            .sources
-            .iter()
-            .any(|source| source.full.is_some() && source.one_below_full.is_some())
-    }) {
+    if !has_full_ticket_pair(exploration) {
         return invalid(
             "探索配置尚未完整校准挑战券门禁",
             "请在探索地图同一来源下记录 29/30 和 30/30 读数",
@@ -2264,16 +2246,13 @@ pub fn validate_farming_loop(
             "请在两份配置中校准探索地图",
         );
     }
-    let returns = |config: &ActivityConfig, from: PageState| {
-        next_navigation_step(config, &PageRef::State(from), &[PageState::StageEntry]).is_some()
-    };
-    if !returns(exploration, PageState::ChapterEntry) {
+    if !returns_to_explore_map(exploration, PageState::ChapterEntry) {
         return invalid(
             "探索配置缺少从章节弹窗回到探索地图的跳转",
             "请在探索配置中添加跳转：章节弹窗 → 探索地图（框选关闭按钮）",
         );
     }
-    if !returns(raid, PageState::Challenge) {
+    if !returns_to_explore_map(raid, PageState::Challenge) {
         return invalid(
             "结界突破配置缺少从九宫格回到探索地图的跳转",
             "请在结界突破配置中添加跳转：结界突破九宫格 → 探索地图（框选返回按钮）",
@@ -2750,7 +2729,7 @@ mod tests {
 
         assert_eq!(
             config.validate().unwrap_err().code,
-            "REALM_RAID_OPPONENTS_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
         config
             .realm_raid
@@ -2763,15 +2742,15 @@ mod tests {
                 detail: None,
             });
         let error = config.validate().unwrap_err();
-        assert_eq!(error.code, "REALM_RAID_ATTACK_INVALID");
-        assert!(error.message.contains("第 9 个对手"));
+        assert_eq!(error.code, "ACTIVITY_CONFIG_INCOMPLETE");
+        assert!(error.message.contains("对手 9 详情：缺进攻区域"));
         config.realm_raid.as_mut().unwrap().opponents[8].detail = Some(FeatureAction {
             features: vec![config.states[0].features[0].clone()],
             action: Some(config.states[0].features[0].region),
         });
         assert_eq!(
             config.validate().unwrap_err().code,
-            "REALM_RAID_ATTACK_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
         config.realm_raid.as_mut().unwrap().opponents[8]
             .detail
@@ -2893,14 +2872,14 @@ mod tests {
             .pop();
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_CHAPTER_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
 
         let mut config = exploration_config();
         config.exploration.as_mut().unwrap().chapter_entry.clear();
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_CHAPTER_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
 
         let mut config = exploration_config();
@@ -2923,7 +2902,7 @@ mod tests {
         config.exploration.as_mut().unwrap().targets.clear();
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_TARGETS_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
 
         let mut config = exploration_config();
@@ -3038,7 +3017,7 @@ mod tests {
         }
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_MARKERS_INVALID",
+            "ACTIVITY_CONFIG_INCOMPLETE",
             "markers need a search area"
         );
         config.exploration.as_mut().unwrap().search_area = Some(Rect {
@@ -3066,7 +3045,7 @@ mod tests {
         });
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_CHAPTER_END_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
         config.exploration.as_mut().unwrap().chapter_end = Some(FeatureAction {
             features: vec![feature.clone()],
