@@ -51,7 +51,7 @@ function clearPassword() {
     <p class="safety-note">
       任务因超时、未知页面等安全原因暂停，并在等待时间内没有恢复或停止时，发送一封邮件。手动暂停不发送。切换设备同样不发送。邮件只包含暂停原因、配置名称、当前页面、完成次数和已暂停时长。
     </p>
-    <label class="stable-toggle"><input v-model="draft.enabled" type="checkbox" />启用邮件通知</label>
+    <label class="stable-toggle notification-toggle"><input v-model="draft.enabled" type="checkbox" />启用邮件通知</label>
     <div class="click-settings">
       <label>SMTP 服务器<input v-model="draft.smtpHost" placeholder="例如 smtp.qq.com" autocomplete="off" /></label>
       <label>端口<input v-model.number="draft.smtpPort" type="number" min="1" max="65535" /></label>
@@ -86,3 +86,8 @@ function clearPassword() {
     </p>
   </div>
 </template>
+
+<style scoped>
+.notification-toggle input { width: auto; height: auto; }
+.click-settings select { margin-top: 4px; }
+</style>
