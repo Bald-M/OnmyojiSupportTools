@@ -5072,7 +5072,11 @@ mod tests {
     fn ticket_frame(icon: [u8; 3], digits: [u8; 3]) -> Vec<u8> {
         let image = ImageBuffer::from_fn(16, 16, |x, y| {
             Rgb(if y >= 8 {
-                digits
+                if x < 8 {
+                    digits
+                } else {
+                    digits.map(|value| 255 - value)
+                }
             } else if x < 8 {
                 [30, 120, 30]
             } else {
@@ -10411,6 +10415,25 @@ mod tests {
         let session = run_loop_with_config(config, 2, 1, &script).await;
         assert_eq!(session.status, TaskStatus::Paused);
         assert!(session.pause_reason.unwrap().message.contains("弹窗"));
+    }
+
+    #[tokio::test]
+    async fn farming_loop_pauses_without_input_when_only_the_ticket_digits_are_covered() {
+        let full = explore_map(TICKETS_AT_CAP);
+        let mut covered = image::load_from_memory(&full).unwrap().to_rgb8();
+        for y in 8..16 {
+            for x in 0..16 {
+                covered.put_pixel(x, y, Rgb([20, 40, 60]));
+            }
+        }
+        let session = run_loop_script(2, 1, &[(full, false), (encode_png(covered), false)]).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(session.config_id, "exploration");
+        assert_eq!(
+            session.farming_loop.unwrap().ticket_verdict,
+            Some(TicketVerdict::Unknown)
+        );
+        assert!(session.pause_reason.unwrap().message.contains("遮挡"));
     }
 
     #[tokio::test]

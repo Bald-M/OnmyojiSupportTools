@@ -1592,7 +1592,7 @@ pub enum TicketUnknownReason {
     PageAmbiguous,
     /// The matched page lacks the full or one-below-full reading.
     NotCalibrated,
-    /// The counter's static anchor is covered, e.g. by a popup or chat.
+    /// The counter's static anchor is missing or the digit area has no visible contrast.
     Occluded,
     /// The reading is neither close to a reference nor clearly away from the full one.
     LowConfidence,
@@ -1695,7 +1695,16 @@ pub fn evaluate_ticket_gauge(
             name,
         ));
     };
-    if !features_match(png, &source.anchor_features, threshold)? {
+    // A solid cover can leave the icon visible and even resemble a low-contrast
+    // full reference after averaging. Check the pixels before reducing them to 4x4.
+    let digits = full.region;
+    let counter = image.view(digits.left, digits.top, digits.width, digits.height);
+    let first = counter.get_pixel(0, 0);
+    if !features_match(png, &source.anchor_features, threshold)?
+        || counter
+            .pixels()
+            .all(|(_, _, pixel)| pixel.0[..3] == first.0[..3])
+    {
         return Ok(TicketGaugeEvaluation::unknown(
             TicketUnknownReason::Occluded,
             name,
@@ -3132,7 +3141,12 @@ mod tests {
     fn gauge_frame(page: [u8; 3], icon: [u8; 3], digits: [u8; 3]) -> Vec<u8> {
         let image = ImageBuffer::from_fn(16, 16, |x, y| {
             Rgb(if y >= 8 {
-                digits
+                // The two halves preserve the distances between readings but have visible contrast.
+                if x < 8 {
+                    digits
+                } else {
+                    digits.map(|value| 255 - value)
+                }
             } else if x < 8 {
                 page
             } else {
@@ -3215,6 +3229,32 @@ mod tests {
                 Some(TicketUnknownReason::LowConfidence)
             )
         );
+    }
+
+    #[test]
+    fn ticket_gauge_rejects_a_solid_mask_over_only_the_digits() {
+        let mut source = gauge_source("探索地图", MAP);
+        // A uniform cover can even fall inside the full band of a low-contrast reference.
+        let full = gauge_frame(MAP, ICON, [126; 3]);
+        source.full = Some(extract_feature(&full, DIGITS).unwrap());
+        let config = gauge_config(vec![source]);
+        assert_eq!(evaluate(&full, &config), (TicketVerdict::Full, None));
+        for color in [[127; 3], [20, 40, 60]] {
+            let mut masked = image::load_from_memory(&full).unwrap().to_rgb8();
+            for y in DIGITS.top..DIGITS.top + DIGITS.height {
+                for x in DIGITS.left..DIGITS.left + DIGITS.width {
+                    masked.put_pixel(x, y, Rgb(color));
+                }
+            }
+            let mut bytes = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(masked)
+                .write_to(&mut bytes, ImageFormat::Png)
+                .unwrap();
+            assert_eq!(
+                evaluate(&bytes.into_inner(), &config),
+                (TicketVerdict::Unknown, Some(TicketUnknownReason::Occluded))
+            );
+        }
     }
 
     #[test]
