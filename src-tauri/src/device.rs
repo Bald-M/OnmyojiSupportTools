@@ -653,6 +653,8 @@ impl RuntimeState {
 enum NavigationOutcome {
     /// The recognized page belongs to the activity flow; continue with its page action.
     Proceed(crate::activity::PageState),
+    /// The raid skipped the battle frame. Check stability before adopting the new page.
+    ConfirmRaidResult(crate::activity::PageState),
     /// This step is finished: a jump was taken, the session waits, or it paused.
     Done(Box<ActivitySession>),
 }
@@ -1383,14 +1385,12 @@ impl DeviceManager {
                 state.pause_and_cancel_input(reason);
                 return Err(AppError::new("CLICK_CANCELLED", reason, "请检查任务状态"));
             }
-            // Manual intervention supersedes a refresh confirmation, even if the
-            // device never acknowledges the manual command. Cancel delayed closes too.
+            // Manual intervention supersedes the previous raid tap, even if the
+            // device never acknowledges the manual command.
             if dispatch && activity_generation.is_none() {
                 state.manual_generation = state.manual_generation.wrapping_add(1);
                 state.pending_popup = None;
-                if state.activity_session.can_confirm_refresh() {
-                    state.activity_session.record_click(ClickRecord::Manual);
-                }
+                state.activity_session.interrupt_raid_confirmation();
             }
             Ok(())
         };
@@ -2190,7 +2190,7 @@ impl DeviceManager {
                 session.last_event = None;
             }
         }
-        let page = match self
+        let (page, missed_battle) = match self
             .navigate_activity(
                 &config,
                 &bytes,
@@ -2201,7 +2201,8 @@ impl DeviceManager {
             )
             .await?
         {
-            NavigationOutcome::Proceed(page) => page,
+            NavigationOutcome::Proceed(page) => (page, false),
+            NavigationOutcome::ConfirmRaidResult(page) => (page, true),
             NavigationOutcome::Done(session) => return Ok(*session),
         };
         if page == crate::activity::PageState::StageEntry {
@@ -2212,6 +2213,18 @@ impl DeviceManager {
             };
             if checkpoint {
                 return self.farming_loop_checkpoint(&bytes, generation).await;
+            }
+        }
+        let profile = config.states.iter().find(|profile| profile.state == page);
+        // A missed battle needs two consecutive, stable result frames before
+        // committing a win or loss, even if the action normally needs only one.
+        if missed_battle {
+            let profile = profile.expect("recognized raid result has a profile");
+            if let Some(session) = self
+                .wait_for_stable_frame(previous_wait.take(), &bytes, page, &profile.features)
+                .await?
+            {
+                return Ok(session);
             }
         }
         // Settle a return before checking for another opponent, target or available refresh.
@@ -2247,7 +2260,6 @@ impl DeviceManager {
                 return Ok(state.activity_session.clone());
             }
         }
-        let profile = config.states.iter().find(|profile| profile.state == page);
         let (action, action_key) = if config.kind == ActivityKind::RealmRaid
             && page == crate::activity::PageState::Challenge
         {
@@ -2423,7 +2435,8 @@ impl DeviceManager {
             let Some(rect) = action else {
                 return Ok(self.pause_activity("当前页面缺少安全动作区域").await);
             };
-            if let Some(profile) = profile.filter(|profile| profile.require_stable)
+            if let Some(profile) =
+                profile.filter(|profile| profile.require_stable && !missed_battle)
                 && let Some(session) = self
                     .wait_for_stable_frame(previous_wait.take(), &bytes, page, &profile.features)
                     .await?
@@ -2485,12 +2498,11 @@ impl DeviceManager {
                 .push(&runtime.activity_session, TimelineStep::Action)
                 .action = Some(action_key.clone());
             if config.kind == ActivityKind::RealmRaid {
+                // A manual tap sent while waiting for the reply takes precedence.
+                if generation.manual != state.manual_generation {
+                    state.activity_session.interrupt_raid_confirmation();
+                }
                 if action_key == SafeAction::RealmRaidRefresh {
-                    // A manual tap sent while waiting for the refresh reply takes
-                    // precedence, even when its own reply has not arrived yet.
-                    if generation.manual != state.manual_generation {
-                        state.activity_session.record_click(ClickRecord::Manual);
-                    }
                     state.activity_session.attempted_opponents.clear();
                     state.activity_session.failed_opponents.clear();
                     state.activity_session.next_opponent_index = 0;
@@ -2820,6 +2832,12 @@ impl DeviceManager {
             {
                 session.return_to = Some(explore_map);
                 session.status = TaskStatus::Navigating;
+            }
+            // Do not carry a single unconfirmed result into the next poll's popup scopes.
+            if let PageRef::State(page) = recognized
+                && session.pending_raid_result(config.kind, page)
+            {
+                return Ok(NavigationOutcome::ConfirmRaidResult(page));
             }
             let in_flow = match (recognized.clone(), session.return_to) {
                 (PageRef::State(page), Some(target)) => page == target,
@@ -11063,37 +11081,192 @@ mod tests {
         assert_eq!(tap_point(&taps[3]), (8, 2));
     }
 
+    async fn manual_tap_before_action_reply(
+        manager: &mut DeviceManager,
+        runner: &FakeRunner,
+    ) -> ActivitySession {
+        manager.activity_runtime = Arc::new(FakeActivityRuntime::new(42));
+        let sent = swipe_count(runner).await;
+        // Queue a manual swipe reply immediately after the capture and task tap.
+        runner.outputs.lock().await.insert(2, Ok(tap()));
+        let replies = runner.swipe_reply.lock().await;
+        let action = manager.advance_activity();
+        let manual = manager.tap_screen(Point { x: 8, y: 8 });
+        tokio::pin!(action, manual);
+        tokio::select! {
+            biased;
+            _ = &mut action => panic!("task tap finished without its reply"),
+            _ = &mut manual => panic!("manual tap finished without its reply"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(swipe_count(runner).await, sent + 2);
+        drop(replies);
+        let session = action.await.unwrap();
+        manual.await.unwrap();
+        session
+    }
+
     #[tokio::test]
     async fn a_manual_tap_before_the_raid_refresh_reply_prevents_automatic_confirmation() {
         let modal = solid_png([120; 3]);
         let (mut manager, runner) =
             prepare_raid_refresh(&modal, &[(modal.clone(), false), (modal.clone(), false)]).await;
-        manager.activity_runtime = Arc::new(FakeActivityRuntime::new(42));
-        // Queue a manual swipe reply immediately after the grid capture and refresh tap.
-        runner.outputs.lock().await.insert(2, Ok(tap()));
-        let replies = runner.swipe_reply.lock().await;
-        let refresh = manager.advance_activity();
-        let manual = manager.tap_screen(Point { x: 8, y: 8 });
-        tokio::pin!(refresh, manual);
-        tokio::select! {
-            biased;
-            _ = &mut refresh => panic!("refresh finished without its reply"),
-            _ = &mut manual => panic!("manual tap finished without its reply"),
-            () = std::future::ready(()) => {}
-        }
-        assert_eq!(swipe_count(&runner).await, 4);
-        drop(replies);
-        let refreshed = refresh.await.unwrap();
+        let refreshed = manual_tap_before_action_reply(&mut manager, &runner).await;
         assert_eq!(
             refreshed.last_safe_action,
             Some(SafeAction::RealmRaidRefresh)
         );
-        manual.await.unwrap();
         for _ in 0..2 {
             let step = manager.advance_activity().await.unwrap();
             assert_eq!(step.last_event.unwrap().kind, "waitingForTransition");
         }
         assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    fn raid_through_ready() -> Vec<(Vec<u8>, bool)> {
+        vec![
+            (explore_map(TICKETS_AT_CAP), false),
+            (explore_map(TICKETS_AT_CAP), false),
+            (explore_map(TICKETS_AT_CAP), true),
+            (raid_page(PageState::Challenge), true),
+            (raid_page(PageState::Opponent), true),
+            (raid_page(PageState::BattleReady), true),
+        ]
+    }
+
+    #[tokio::test]
+    async fn raid_result_without_battle_waits_for_fresh_stable_frames_and_returns_once() {
+        let mut frames = raid_through_ready();
+        // The field trace went from an acknowledged ready tap through seven unknown
+        // frames straight to the reward. A transient result must not commit the state.
+        frames.extend(vec![(solid_png([120; 3]), false); 7]);
+        frames.extend([
+            (raid_page(PageState::Defeat), false),
+            (raid_page(PageState::Reward), false),
+            (solid_png([120; 3]), false),
+            // Still a unique reward, but the sampled regions change by more than 2%.
+            (solid_png([230, 20, 230]), false),
+            (raid_page(PageState::Reward), false),
+            (raid_page(PageState::Reward), true),
+            (raid_page(PageState::Reward), false),
+            (raid_page(PageState::Challenge), false),
+            (raid_page(PageState::Challenge), true),
+            (explore_map(TICKETS_ONE_BELOW), false),
+        ]);
+        let (manager, runner) = loop_manager(&frames).await;
+        for _ in 0..6 {
+            manager.advance_activity().await.unwrap();
+        }
+        for _ in 0..12 {
+            let pending = manager.advance_activity().await.unwrap();
+            assert_eq!(pending.status, TaskStatus::Starting);
+            assert_eq!(pending.current_state, Some(PageState::BattleReady));
+            // An unconfirmed result must not grant that page's popup scope.
+            assert_eq!(
+                pending.current_page,
+                Some(PageRef::State(PageState::BattleReady))
+            );
+            assert_eq!(pending.consecutive_failures, 0);
+            assert_eq!(swipe_count(&runner).await, 4);
+        }
+        for _ in 0..2 {
+            let claimed = manager.advance_activity().await.unwrap();
+            assert_eq!(claimed.status, TaskStatus::Rewarding);
+            assert_eq!(claimed.completed_runs, 0);
+            assert_eq!(swipe_count(&runner).await, 5);
+        }
+        let settled = manager.advance_activity().await.unwrap();
+        assert_eq!(settled.completed_runs, 1);
+        assert_eq!(settled.return_to, Some(PageState::StageEntry));
+        manager.advance_activity().await.unwrap();
+        let progress = manager
+            .advance_activity()
+            .await
+            .unwrap()
+            .farming_loop
+            .unwrap();
+        assert_eq!(progress.phase, LoopPhase::Exploration);
+        assert_eq!((progress.raid_rounds, progress.raid_runs), (1, 1));
+        assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn raid_result_without_battle_rejects_failed_and_interrupted_ready_replies() {
+        for manual in [false, true] {
+            let mut frames = raid_through_ready();
+            frames.push((raid_page(PageState::Reward), false));
+            let (mut manager, runner) = loop_manager(&frames).await;
+            for _ in 0..5 {
+                manager.advance_activity().await.unwrap();
+            }
+            if manual {
+                let ready = manual_tap_before_action_reply(&mut manager, &runner).await;
+                assert_eq!(
+                    ready.last_safe_action,
+                    Some(SafeAction::Page(PageState::BattleReady))
+                );
+            } else {
+                manager.activity_runtime = Arc::new(FakeActivityRuntime::new(42));
+                runner.outputs.lock().await[1] = Ok(CommandOutput {
+                    success: false,
+                    ..tap()
+                });
+                let retry = manager.advance_activity().await.unwrap();
+                assert_eq!(retry.retry_count, 1);
+            }
+            let paused = manager.advance_activity().await.unwrap();
+            assert_eq!(paused.status, TaskStatus::Paused);
+            assert_eq!(paused.completed_runs, 0);
+            assert_eq!(swipe_count(&runner).await, if manual { 5 } else { 4 });
+        }
+    }
+
+    #[tokio::test]
+    async fn raid_result_without_battle_counts_a_stable_loss_only_once() {
+        let mut frames = raid_through_ready();
+        frames.extend([
+            (raid_page(PageState::Defeat), false),
+            (raid_page(PageState::Defeat), true),
+            (raid_page(PageState::Defeat), false),
+        ]);
+        let (manager, runner) = loop_manager(&frames).await;
+        for _ in 0..7 {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(swipe_count(&runner).await, 4);
+        for _ in 0..2 {
+            let lost = manager.advance_activity().await.unwrap();
+            assert_eq!(lost.current_state, Some(PageState::Defeat));
+            assert_eq!(lost.completed_runs, 0);
+            assert_eq!(lost.consecutive_failures, 1);
+            assert_eq!(lost.failed_opponents, vec![0]);
+            assert_eq!(swipe_count(&runner).await, 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn raid_result_without_battle_requires_uninterrupted_ready_evidence() {
+        for manual in [false, true] {
+            let mut frames = raid_through_ready();
+            frames.extend([
+                (raid_page(PageState::Reward), manual),
+                (raid_page(PageState::Reward), false),
+            ]);
+            let (manager, runner) = loop_manager(&frames).await;
+            for _ in 0..7 {
+                manager.advance_activity().await.unwrap();
+            }
+            if manual {
+                manager.tap_screen(Point { x: 8, y: 8 }).await.unwrap();
+                let paused = manager.advance_activity().await.unwrap();
+                assert_eq!(paused.status, TaskStatus::Paused);
+            } else {
+                manager.pause_activity("用户暂停").await;
+                assert!(manager.resume_activity().await.is_err());
+            }
+            assert_eq!(swipe_count(&runner).await, if manual { 5 } else { 4 });
+            assert_eq!(manager.snapshot().await.activity_session.completed_runs, 0);
+        }
     }
 
     #[tokio::test]

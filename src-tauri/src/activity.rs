@@ -2363,6 +2363,23 @@ impl ActivitySession {
         })
     }
 
+    fn awaiting_raid_result(&self) -> bool {
+        self.current_state == Some(PageState::BattleReady)
+            && !self.attempted_opponents.is_empty()
+            && self.recent_clicks.back()
+                == Some(&ClickRecord::Safe(SafeAction::Page(PageState::BattleReady)))
+    }
+
+    /// A short raid can finish between captures. Only an acknowledged ready tap
+    /// on this attempt permits checking a result without a battle frame.
+    pub fn pending_raid_result(&self, kind: ActivityKind, next: PageState) -> bool {
+        kind == ActivityKind::RealmRaid
+            && matches!(next, PageState::Reward | PageState::Defeat)
+            && self.return_to.is_none()
+            && self.navigation.is_none()
+            && self.awaiting_raid_result()
+    }
+
     pub fn observe_for(&mut self, kind: ActivityKind, state: PageState) -> Result<(), AppError> {
         if matches!(
             self.status,
@@ -2375,7 +2392,7 @@ impl ActivitySession {
             ));
         }
         let previous = self.current_state;
-        if !transition_allowed(kind, previous, state) {
+        if !transition_allowed(kind, previous, state) && !self.pending_raid_result(kind, state) {
             return Err(AppError::new(
                 "ACTIVITY_TRANSITION_INVALID",
                 "识别到的页面不符合安全状态转换",
@@ -2404,7 +2421,7 @@ impl ActivitySession {
             if self.completed_runs >= self.target_runs {
                 self.status = TaskStatus::Completed;
             }
-        } else if previous == Some(PageState::Battling) && state == PageState::Defeat {
+        } else if state == PageState::Defeat {
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             if let Some(index) = self.attempted_opponents.last().copied()
                 && !self.failed_opponents.contains(&index)
@@ -2494,6 +2511,12 @@ impl ActivitySession {
 
     pub fn can_confirm_refresh(&self) -> bool {
         self.recent_clicks.back() == Some(&ClickRecord::Safe(SafeAction::RealmRaidRefresh))
+    }
+
+    pub fn interrupt_raid_confirmation(&mut self) {
+        if self.can_confirm_refresh() || self.awaiting_raid_result() {
+            self.record_click(ClickRecord::Manual);
+        }
     }
 
     pub fn record_click(&mut self, click: ClickRecord) {
