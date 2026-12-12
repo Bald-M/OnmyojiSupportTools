@@ -398,6 +398,7 @@ enum BundledAdbIntegrity {
 struct InputGeneration {
     click: u64,
     frame: u64,
+    manual: u64,
 }
 
 #[derive(Default)]
@@ -410,6 +411,8 @@ struct RuntimeState {
     last_frame: Option<FrameSummary>,
     config: StoredConfig,
     click_generation: u64,
+    /// Manual input invalidates planned actions without discarding replies for sent commands.
+    manual_generation: u64,
     last_click: Option<(String, Point)>,
     last_frame_bytes: Option<Vec<u8>>,
     activity_session: ActivitySession,
@@ -595,11 +598,12 @@ impl RuntimeState {
         InputGeneration {
             click: self.click_generation,
             frame: self.frame_generation,
+            manual: self.manual_generation,
         }
     }
 
     fn accepts_step_result(&self, config_id: &str, generation: InputGeneration) -> bool {
-        self.frame_generation == generation.frame && self.accepts_tap_result(config_id, generation)
+        self.input_generation() == generation && self.accepts_tap_result(config_id, generation)
     }
 
     // Once sent, input belongs to the session even if a new frame arrives before ADB replies.
@@ -1381,13 +1385,12 @@ impl DeviceManager {
             }
             // Manual intervention supersedes a refresh confirmation, even if the
             // device never acknowledges the manual command. Cancel delayed closes too.
-            if dispatch
-                && activity_generation.is_none()
-                && state.activity_session.can_confirm_refresh()
-            {
-                state.activity_session.record_click(ClickRecord::Manual);
+            if dispatch && activity_generation.is_none() {
+                state.manual_generation = state.manual_generation.wrapping_add(1);
                 state.pending_popup = None;
-                state.click_generation = state.click_generation.wrapping_add(1);
+                if state.activity_session.can_confirm_refresh() {
+                    state.activity_session.record_click(ClickRecord::Manual);
+                }
             }
             Ok(())
         };
@@ -2483,6 +2486,11 @@ impl DeviceManager {
                 .action = Some(action_key.clone());
             if config.kind == ActivityKind::RealmRaid {
                 if action_key == SafeAction::RealmRaidRefresh {
+                    // A manual tap sent while waiting for the refresh reply takes
+                    // precedence, even when its own reply has not arrived yet.
+                    if generation.manual != state.manual_generation {
+                        state.activity_session.record_click(ClickRecord::Manual);
+                    }
                     state.activity_session.attempted_opponents.clear();
                     state.activity_session.failed_opponents.clear();
                     state.activity_session.next_opponent_index = 0;
@@ -10951,7 +10959,7 @@ mod tests {
         assert!(x >= 14 && y < 2, "only the return button may be tapped");
     }
 
-    async fn start_raid_refresh(
+    async fn prepare_raid_refresh(
         modal: &[u8],
         after_refresh: &[(Vec<u8>, bool)],
     ) -> (DeviceManager, Arc<FakeRunner>) {
@@ -10984,18 +10992,13 @@ mod tests {
         manager.start_activity("raid".into(), 1).await.unwrap();
         manager.advance_activity().await.unwrap();
         manager.advance_activity().await.unwrap();
-        let refreshed = manager.advance_activity().await.unwrap();
-        assert_eq!(
-            refreshed.last_safe_action,
-            Some(SafeAction::RealmRaidRefresh)
-        );
         (manager, runner)
     }
 
     #[tokio::test]
     async fn a_manual_tap_cancels_pending_raid_refresh_confirmation() {
         let modal = solid_png([120; 3]);
-        let (manager, runner) = start_raid_refresh(
+        let (manager, runner) = prepare_raid_refresh(
             &modal,
             &[
                 (modal.clone(), true), // the user taps while the first match is pending
@@ -11004,6 +11007,7 @@ mod tests {
             ],
         )
         .await;
+        manager.advance_activity().await.unwrap();
         manager.advance_activity().await.unwrap();
         assert_eq!(swipe_count(&runner).await, 3);
         manager.tap_screen(Point { x: 8, y: 8 }).await.unwrap();
@@ -11021,7 +11025,7 @@ mod tests {
     async fn raid_refresh_confirmation_requires_a_refresh_and_two_fresh_matches() {
         let modal = solid_png([120; 3]);
         let fading = grid_with_popup_patch([120; 3]);
-        let (manager, runner) = start_raid_refresh(
+        let (manager, runner) = prepare_raid_refresh(
             &modal,
             &[
                 (modal.clone(), false),
@@ -11033,6 +11037,11 @@ mod tests {
             ],
         )
         .await;
+        let refreshed = manager.advance_activity().await.unwrap();
+        assert_eq!(
+            refreshed.last_safe_action,
+            Some(SafeAction::RealmRaidRefresh)
+        );
         for expected in [3, 4, 4, 4] {
             manager.advance_activity().await.unwrap();
             assert_eq!(swipe_count(&runner).await, expected);
@@ -11052,6 +11061,39 @@ mod tests {
         assert_eq!(taps.len(), 4);
         assert_eq!(tap_point(&taps[2]), (12, 12));
         assert_eq!(tap_point(&taps[3]), (8, 2));
+    }
+
+    #[tokio::test]
+    async fn a_manual_tap_before_the_raid_refresh_reply_prevents_automatic_confirmation() {
+        let modal = solid_png([120; 3]);
+        let (mut manager, runner) =
+            prepare_raid_refresh(&modal, &[(modal.clone(), false), (modal.clone(), false)]).await;
+        manager.activity_runtime = Arc::new(FakeActivityRuntime::new(42));
+        // Queue a manual swipe reply immediately after the grid capture and refresh tap.
+        runner.outputs.lock().await.insert(2, Ok(tap()));
+        let replies = runner.swipe_reply.lock().await;
+        let refresh = manager.advance_activity();
+        let manual = manager.tap_screen(Point { x: 8, y: 8 });
+        tokio::pin!(refresh, manual);
+        tokio::select! {
+            biased;
+            _ = &mut refresh => panic!("refresh finished without its reply"),
+            _ = &mut manual => panic!("manual tap finished without its reply"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(swipe_count(&runner).await, 4);
+        drop(replies);
+        let refreshed = refresh.await.unwrap();
+        assert_eq!(
+            refreshed.last_safe_action,
+            Some(SafeAction::RealmRaidRefresh)
+        );
+        manual.await.unwrap();
+        for _ in 0..2 {
+            let step = manager.advance_activity().await.unwrap();
+            assert_eq!(step.last_event.unwrap().kind, "waitingForTransition");
+        }
+        assert_eq!(swipe_count(&runner).await, 4);
     }
 
     #[tokio::test]
