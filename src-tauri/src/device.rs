@@ -1725,11 +1725,12 @@ impl DeviceManager {
     }
 
     async fn advance_activity_step(&self) -> Result<ActivitySession, AppError> {
-        let (config_id, status) = {
+        let (config_id, status, waiting_for_tickets) = {
             let state = self.state.read().await;
             (
                 state.activity_session.config_id.clone(),
                 state.activity_session.status,
+                state.ticket_waits > 0,
             )
         };
         if matches!(
@@ -1836,6 +1837,10 @@ impl DeviceManager {
                 .collect()
         };
         let matched = recognize_popup(&bytes, &config, &popup_pages)?;
+        // A popup interrupts ticket evidence immediately, even during the loading window.
+        if waiting_for_tickets && matched.is_some() {
+            return Ok(self.pause_activity("重读挑战券时检测到弹窗").await);
+        }
         let popup = {
             let mut state = self.state.write().await;
             let now = self.activity_runtime.now();
@@ -1917,6 +1922,13 @@ impl DeviceManager {
                 recognition.matched_state,
                 &recognition.scores,
             );
+        }
+        // A pending ticket check must not navigate back or act on another page.
+        if waiting_for_tickets
+            && recognition.matched_page
+                != Some(PageRef::State(crate::activity::PageState::StageEntry))
+        {
+            return Ok(self.pause_activity("重读挑战券时无法确认探索地图").await);
         }
         let Some(recognized) = recognition.matched_page else {
             let mut state = self.state.write().await;
@@ -2219,7 +2231,14 @@ impl DeviceManager {
             // attack button and requirements; use the opponent tapped last in this round.
             let tapped = {
                 let state = self.state.read().await;
-                state.activity_session.attempted_opponents.last().copied()
+                let session = &state.activity_session;
+                // The fading panel can still match the page after its cost label disappears.
+                if session.current_state == Some(page)
+                    && session.last_safe_action == Some(SafeAction::Page(page))
+                {
+                    return Ok(session.clone());
+                }
+                session.attempted_opponents.last().copied()
             };
             let Some(detail) = tapped
                 .and_then(|index| realm_raid.opponents.get(index as usize))
@@ -2514,7 +2533,11 @@ impl DeviceManager {
         }
         let waiting = matches!(
             evaluation.reason,
-            Some(TicketUnknownReason::AwaitingConfirmation | TicketUnknownReason::Unstable)
+            Some(
+                TicketUnknownReason::AwaitingConfirmation
+                    | TicketUnknownReason::Unstable
+                    | TicketUnknownReason::LowConfidence
+            )
         );
         if waiting && state.ticket_waits < LOOP_TICKET_WAIT_LIMIT {
             state.ticket_waits += 1;
@@ -5923,7 +5946,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn realm_raid_attacks_through_the_detail_panel_of_the_tapped_opponent() {
+    async fn realm_raid_attacks_the_selected_opponent_once_and_waits_for_panel_fade() {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
@@ -5937,6 +5960,25 @@ mod tests {
             (PageState::Reward, solid_png([240, 10, 240])),
             (PageState::Defeat, solid_png([10, 240, 240])),
         ];
+        // The panel fades in one corner while the page as a whole still matches.
+        let mut config = realm_raid_config(&pages);
+        let cost = Rect {
+            left: 0,
+            top: 0,
+            width: 4,
+            height: 4,
+        };
+        let detail = config.realm_raid.as_mut().unwrap().opponents[4]
+            .detail
+            .as_mut()
+            .unwrap();
+        detail.features[1] = extract_feature(&pages[3].1, cost).unwrap();
+        let mut fading = ImageBuffer::from_pixel(16, 16, Rgb([240, 120, 10]));
+        for y in 0..4 {
+            for x in 0..4 {
+                fading.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
@@ -5948,16 +5990,16 @@ mod tests {
             success(""),
             success_bytes(&pages[3].1),
             success(""),
+            success_bytes(&encode_png(fading)),
+            success_bytes(&pages[4].1),
+            success(""),
         ]));
         let manager = DeviceManager::with_runner(
             directory.path().join("realm-opponent-detail.json"),
             runner.clone(),
         );
         manager.set_adb_path(adb_path).await.unwrap();
-        manager
-            .save_activity_config(realm_raid_config(&pages))
-            .await
-            .unwrap();
+        manager.save_activity_config(config).await.unwrap();
         manager.start_activity("config".into(), 1).await.unwrap();
         for _ in 0..2 {
             manager.advance_activity().await.unwrap();
@@ -5973,7 +6015,8 @@ mod tests {
             manager.advance_activity().await.unwrap();
         }
 
-        let session = manager.state.read().await.activity_session.clone();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.current_state, Some(PageState::Opponent));
         assert_ne!(session.status, TaskStatus::Paused);
         let taps: Vec<_> = runner
             .calls()
@@ -5985,6 +6028,11 @@ mod tests {
         // Opponent 5's card, then the attack button of opponent 5's own detail panel.
         assert!(taps[2].windows(3).any(|items| items == ["swipe", "5", "2"]));
         assert!(taps[3].windows(3).any(|items| items == ["swipe", "5", "4"]));
+        let ready = manager.advance_activity().await.unwrap();
+        assert_eq!(
+            ready.last_safe_action,
+            Some(SafeAction::Page(PageState::BattleReady))
+        );
     }
 
     #[tokio::test]
@@ -9566,6 +9614,21 @@ mod tests {
         raid_runs_per_round: u32,
         script: &[(Vec<u8>, bool)],
     ) -> ActivitySession {
+        run_loop_with_config(
+            loop_exploration_config(),
+            exploration_runs,
+            raid_runs_per_round,
+            script,
+        )
+        .await
+    }
+
+    async fn run_loop_with_config(
+        exploration: ActivityConfig,
+        exploration_runs: u32,
+        raid_runs_per_round: u32,
+        script: &[(Vec<u8>, bool)],
+    ) -> ActivitySession {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
@@ -9585,10 +9648,7 @@ mod tests {
         let manager =
             DeviceManager::with_runner(directory.path().join("loop.json"), runner.clone());
         manager.set_adb_path(adb_path).await.unwrap();
-        manager
-            .save_activity_config(loop_exploration_config())
-            .await
-            .unwrap();
+        manager.save_activity_config(exploration).await.unwrap();
         manager
             .save_activity_config(loop_raid_config())
             .await
@@ -9759,6 +9819,62 @@ mod tests {
             "a lasting explore map is a return to it"
         );
         assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_low_confidence_breaks_the_full_streak_before_switching() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let script = [
+            (full(), false),
+            (explore_map([150; 3]), false),
+            (full(), false),
+        ];
+        let pending = run_loop_script(2, 1, &script).await;
+        assert_eq!(pending.status, TaskStatus::Navigating);
+        let pending_loop = pending.farming_loop.unwrap();
+        assert_eq!(pending_loop.phase, LoopPhase::Exploration);
+        assert_eq!(pending_loop.ticket_verdict, Some(TicketVerdict::Unknown));
+
+        let mut recovered = script.to_vec();
+        recovered.push((full(), false));
+        let session = run_loop_script(2, 1, &recovered).await;
+        assert_eq!(session.farming_loop.unwrap().phase, LoopPhase::RealmRaid);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_low_confidence_pauses_without_input_after_bounded_retries() {
+        let script = vec![(explore_map([150; 3]), false); 5];
+        let session = run_loop_script(2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("读数置信度不足")
+        );
+    }
+
+    #[tokio::test]
+    async fn farming_loop_ticket_retry_never_navigates_or_closes_a_popup() {
+        let chapter = exploration_page(PageState::ChapterEntry);
+        let script = [(explore_map([150; 3]), false), (chapter.clone(), false)];
+        let session = run_loop_script(2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("探索地图"));
+
+        let mut config = loop_exploration_config();
+        config.known_popups.push(KnownPopup {
+            name: "popup".into(),
+            features: vec![extract_feature(&chapter, loop_rect(0, 0, 16, 16)).unwrap()],
+            close_action: loop_rect(1, 1, 4, 4),
+            click_delay: None,
+            press_duration: None,
+            page: None,
+        });
+        let session = run_loop_with_config(config, 2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("弹窗"));
     }
 
     #[tokio::test]
