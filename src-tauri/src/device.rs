@@ -53,6 +53,10 @@ const TRANSITION_GRACE: Duration = Duration::from_secs(30);
 /// How long the task stays on the chapter map after tapping a target before it searches and taps
 /// once more; by then the character has long stopped walking without starting a battle.
 const CHAPTER_MAP_RETRY_AFTER: Duration = Duration::from_secs(15);
+/// How long after a page or jump tap, until a page is recognized again, global known popups are
+/// ignored: loading frames of the next page can look like a popup, and closing it would tap
+/// whatever the next page shows there. A popup that is still there afterwards is closed.
+const POPUP_AFTER_TAP_DELAY: Duration = Duration::from_secs(10);
 
 #[async_trait]
 trait ActivityRuntime: Send + Sync {
@@ -419,6 +423,8 @@ struct RuntimeState {
     /// Known popup matched on the previous capture; a popup is closed only when the next
     /// capture matches it again, so a single transition frame never receives a tap.
     pending_popup: Option<String>,
+    /// Runtime clock of the last page or jump tap whose next page has not been recognized yet.
+    transition_tap_at: Option<tokio::time::Instant>,
     /// Consecutive failed or invalid captures in the activity session. Unlike the
     /// shared `retry_count`, any valid capture resets it, so isolated black frames
     /// during in-game transitions never add up to a pause.
@@ -501,6 +507,7 @@ impl RuntimeState {
         self.unrecognized_since = None;
         self.unexpected_since = None;
         self.pending_popup = None;
+        self.transition_tap_at = None;
         self.tapped_since_resume = false;
         self.chapter_map_tapped_at = None;
         self.chapter_map_retried = false;
@@ -520,6 +527,7 @@ impl RuntimeState {
         self.unrecognized_since = None;
         self.unexpected_since = None;
         self.pending_popup = None;
+        self.transition_tap_at = None;
         self.tapped_since_resume = false;
         self.chapter_map_tapped_at = None;
         self.chapter_map_retried = false;
@@ -1548,6 +1556,7 @@ impl DeviceManager {
         state.unrecognized_since = None;
         state.unexpected_since = None;
         state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1565,6 +1574,7 @@ impl DeviceManager {
         state.unrecognized_since = None;
         state.unexpected_since = None;
         state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1694,6 +1704,7 @@ impl DeviceManager {
         state.unrecognized_since = None;
         state.unexpected_since = None;
         state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -1823,8 +1834,15 @@ impl DeviceManager {
                 .collect()
         };
         let popup = recognize_popup(&bytes, &config, &popup_pages)?;
-        {
+        let popup = {
             let mut state = self.state.write().await;
+            let now = self.activity_runtime.now();
+            let in_transition = state.transition_tap_at.is_some_and(|tapped| {
+                now.saturating_duration_since(tapped) < POPUP_AFTER_TAP_DELAY
+            });
+            // Right after a tap the next page may still be loading; only popups bound to a page
+            // are handled then.
+            let popup = popup.filter(|popup| popup.page.is_some() || !in_transition);
             let seen = popup.map(|popup| popup.name.clone());
             if seen.is_some() && state.pending_popup != seen {
                 // First frame with this popup: wait for the next capture to confirm it.
@@ -1832,7 +1850,8 @@ impl DeviceManager {
                 return Ok(state.activity_session.clone());
             }
             state.pending_popup = None;
-        }
+            popup
+        };
         if let Some(popup) = popup {
             let (allowed, close) = {
                 let mut state = self.state.write().await;
@@ -1928,6 +1947,10 @@ impl DeviceManager {
         {
             let mut state = self.state.write().await;
             state.unrecognized_since = None;
+            // The page the tap was sent on can still show for a few frames.
+            if state.activity_session.current_page.as_ref() != Some(&recognized) {
+                state.transition_tap_at = None;
+            }
             let session = &mut state.activity_session;
             if session
                 .last_event
@@ -2348,6 +2371,7 @@ impl DeviceManager {
             state.activity_session.retry_count = 0;
             state.activity_session.record_click(click);
             state.tapped_since_resume = true;
+            state.transition_tap_at = Some(self.activity_runtime.now());
             state.activity_session.last_safe_action = Some(action_key.clone());
             if is_chapter_map_action(&action_key) {
                 state.chapter_map_tapped_at = Some(self.activity_runtime.now());
@@ -2506,6 +2530,7 @@ impl DeviceManager {
         state.unrecognized_since = None;
         state.unexpected_since = None;
         state.pending_popup = None;
+        state.transition_tap_at = None;
         state.tapped_since_resume = false;
         state.chapter_map_tapped_at = None;
         state.chapter_map_retried = false;
@@ -2809,6 +2834,7 @@ impl DeviceManager {
         state.activity_session.retry_count = 0;
         state.activity_session.record_click(click);
         state.tapped_since_resume = true;
+        state.transition_tap_at = Some(now);
         let action = SafeAction::Navigation(edge.to);
         state.activity_session.last_safe_action = Some(action.clone());
         let runtime = &mut *state;
@@ -7507,6 +7533,52 @@ mod tests {
         }
         manager.save_activity_config(config).await.unwrap();
         manager.start_activity("config".into(), 1).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loading_frames_after_a_page_tap_never_close_a_global_popup() {
+        let popup = solid_png([120, 120, 120]);
+        let entry = solid_png([240, 10, 10]);
+        let StableWaitFixture {
+            directory,
+            runner,
+            runtime,
+            manager,
+            pages,
+        } = stable_wait_manager(vec![
+            success_bytes(&entry),
+            success_bytes(&entry),
+            success(""),
+            // The next page is still loading and looks like the popup on consecutive frames.
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success_bytes(&popup),
+            success(""),
+        ]);
+        start_stable_wait_session(&directory, &manager, &pages, Some(&popup)).await;
+
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 1, "the page action was tapped");
+
+        for _ in 0..2 {
+            let session = manager.advance_activity().await.unwrap();
+            assert_ne!(session.status, TaskStatus::Paused);
+        }
+        assert_eq!(swipe_count(&runner).await, 1, "no popup tap while loading");
+
+        // A popup still shown after the loading window is closed as usual.
+        runtime.advance(super::POPUP_AFTER_TAP_DELAY);
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let calls = runner.calls().await;
+        let taps: Vec<_> = calls
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "swipe"))
+            .collect();
+        assert_eq!(taps.len(), 2);
+        assert!(inside(tap_point(taps[1]), 1, 1));
     }
 
     #[tokio::test]
