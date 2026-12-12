@@ -541,6 +541,30 @@ impl RuntimeState {
             .code = Some(code);
     }
 
+    fn pause_and_cancel_input(&mut self, reason: &str) {
+        self.click_generation = self.click_generation.wrapping_add(1);
+        self.pause_activity_session(reason);
+        self.activity_deadline = None;
+        self.stable_wait = None;
+        self.unrecognized_since = None;
+        self.unexpected_since = None;
+        self.pending_popup = None;
+        self.transition_tap_at = None;
+        self.tapped_since_resume = false;
+        self.chapter_map_tapped_at = None;
+        self.chapter_map_retried = false;
+    }
+
+    // A capture or click may finish after stop and restart with the same config.
+    fn accepts_step_result(&self, config_id: &str, generation: u64) -> bool {
+        self.click_generation == generation
+            && self.activity_session.config_id == config_id
+            && !matches!(
+                self.activity_session.status,
+                TaskStatus::Idle | TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed
+            )
+    }
+
     fn pause_activity_session(&mut self, reason: &str) {
         self.activity_session.pause(reason);
         self.navigation_deadline = None;
@@ -563,6 +587,9 @@ pub struct DeviceManager {
     bundled_adb_integrity: BundledAdbIntegrity,
     bundled_server_port: u16,
     bundled_server_owned: Mutex<bool>,
+    // Hold a read guard from final click validation through ADB dispatch. Shutdown
+    // waits for dispatched input before it tears down the owned server.
+    input_closed: RwLock<bool>,
     server_probe: Arc<dyn AdbServerProbe>,
     scrcpy_server_path: Option<PathBuf>,
     state: Arc<RwLock<RuntimeState>>,
@@ -667,6 +694,7 @@ impl DeviceManager {
             bundled_adb_integrity,
             bundled_server_port,
             bundled_server_owned: Mutex::new(false),
+            input_closed: RwLock::new(false),
             server_probe,
             scrcpy_server_path: None,
             state: Arc::new(RwLock::new(RuntimeState::default())),
@@ -1113,6 +1141,10 @@ impl DeviceManager {
     }
 
     pub async fn capture_screen(&self) -> Result<Vec<u8>, AppError> {
+        self.capture_frame(None).await
+    }
+
+    async fn capture_frame(&self, activity_generation: Option<u64>) -> Result<Vec<u8>, AppError> {
         let (adb, serial) =
             diagnostics::step("active_device", self.active_command_context()).await?;
         self.ensure_bundled_server(&adb).await?;
@@ -1135,6 +1167,13 @@ impl DeviceManager {
             return Err(AppError::new(
                 "DEVICE_CHANGED",
                 "截图期间活动设备已切换",
+                "请重新获取当前设备截图",
+            ));
+        }
+        if activity_generation.is_some_and(|generation| generation != state.click_generation) {
+            return Err(AppError::new(
+                "CAPTURE_CANCELLED",
+                "截图期间活动任务已变更",
                 "请重新获取当前设备截图",
             ));
         }
@@ -1211,7 +1250,15 @@ impl DeviceManager {
         self.activity_runtime
             .sleep(Duration::from_millis(delay_ms))
             .await;
-        diagnostics::step("post_delay_validation", async {
+        let input_closed = self.input_closed.read().await;
+        if *input_closed {
+            return Err(AppError::new(
+                "CLICK_CANCELLED",
+                "应用正在退出，点击已取消",
+                "请重新打开应用",
+            ));
+        }
+        let validate = || async {
             let state = self.state.read().await;
             let valid = state.click_generation == generation
                 && state.active_device_serial.as_deref() == Some(&serial)
@@ -1226,12 +1273,14 @@ impl DeviceManager {
                 ));
             }
             Ok(())
-        })
-        .await?;
+        };
+        diagnostics::step("post_delay_validation", validate()).await?;
         let x = final_point.x.to_string();
         let y = final_point.y.to_string();
         let duration = press_duration_ms.to_string();
         self.ensure_bundled_server(&adb).await?;
+        // Server preparation can yield while shutdown cancels the current generation.
+        validate().await?;
         let args = self.adb_args(
             &adb,
             &[
@@ -1239,6 +1288,7 @@ impl DeviceManager {
             ],
         );
         let output = self.runner.run(&adb, &args, ADB_TIMEOUT).await?;
+        drop(input_closed);
         ensure_success(
             output.success,
             &output.stdout,
@@ -1547,24 +1597,14 @@ impl DeviceManager {
     }
 
     pub async fn pause_activity(&self, reason: &str) -> ActivitySession {
-        self.cancel_pending_click().await;
         let mut state = self.state.write().await;
-        state.pause_activity_session(reason);
-        state.activity_deadline = None;
-        state.stable_wait = None;
-        state.unrecognized_since = None;
-        state.unexpected_since = None;
-        state.pending_popup = None;
-        state.transition_tap_at = None;
-        state.tapped_since_resume = false;
-        state.chapter_map_tapped_at = None;
-        state.chapter_map_retried = false;
+        state.pause_and_cancel_input(reason);
         state.activity_session.clone()
     }
 
     pub async fn stop_activity(&self) -> ActivitySession {
-        self.cancel_pending_click().await;
         let mut state = self.state.write().await;
+        state.click_generation = state.click_generation.wrapping_add(1);
         state.activity_session = ActivitySession::idle();
         state.activity_deadline = None;
         state.loop_deadline = None;
@@ -1725,12 +1765,13 @@ impl DeviceManager {
     }
 
     async fn advance_activity_step(&self) -> Result<ActivitySession, AppError> {
-        let (config_id, status, waiting_for_tickets) = {
+        let (config_id, status, waiting_for_tickets, generation) = {
             let state = self.state.read().await;
             (
                 state.activity_session.config_id.clone(),
                 state.activity_session.status,
                 state.ticket_waits > 0,
+                state.click_generation,
             )
         };
         if matches!(
@@ -1789,18 +1830,24 @@ impl DeviceManager {
         };
         // Black or mismatched frames are invalid captures: they share the bounded
         // retry and never reach popup checks, recognition or input.
-        let captured = self.capture_screen().await.and_then(|bytes| {
-            let (width, height) = validate_png(&bytes)?;
-            ensure_frame_matches(width, height, config.frame)?;
-            Ok(bytes)
-        });
+        let captured = self
+            .capture_frame(Some(generation))
+            .await
+            .and_then(|bytes| {
+                let (width, height) = validate_png(&bytes)?;
+                ensure_frame_matches(width, height, config.frame)?;
+                Ok(bytes)
+            });
+        let mut state = self.state.write().await;
+        if !state.accepts_step_result(&config_id, generation) {
+            return Ok(state.activity_session.clone());
+        }
         let bytes = match captured {
             Ok(bytes) => {
-                self.state.write().await.capture_failures = 0;
+                state.capture_failures = 0;
                 bytes
             }
             Err(error) => {
-                let mut state = self.state.write().await;
                 state.activity_session.retry_count =
                     state.activity_session.retry_count.saturating_add(1);
                 state.capture_failures += 1;
@@ -1821,6 +1868,7 @@ impl DeviceManager {
                 return Ok(state.activity_session.clone());
             }
         };
+        drop(state);
         let popup_pages: Vec<PageRef> = {
             let state = self.state.read().await;
             let session = &state.activity_session;
@@ -1888,20 +1936,22 @@ impl DeviceManager {
                 state.config.click_settings.press_minimum_ms = press.minimum_ms;
                 state.config.click_settings.press_maximum_ms = press.maximum_ms;
             }
-            if let Err(error) = self
+            let tapped = self
                 .tap_screen(ClickTarget::Rect {
                     left: close.left,
                     top: close.top,
                     width: close.width,
                     height: close.height,
                 })
-                .await
-            {
-                return Ok(self
-                    .pause_activity(&format!("关闭已知弹窗失败：{}", error.message))
-                    .await);
-            }
+                .await;
             let mut state = self.state.write().await;
+            if !state.accepts_step_result(&config_id, generation) {
+                return Ok(state.activity_session.clone());
+            }
+            if let Err(error) = tapped {
+                state.pause_and_cancel_input(&format!("关闭已知弹窗失败：{}", error.message));
+                return Ok(state.activity_session.clone());
+            }
             state.activity_session.record_click(click);
             state.tapped_since_resume = true;
             return Ok(state.activity_session.clone());
@@ -1972,7 +2022,7 @@ impl DeviceManager {
             }
         }
         let page = match self
-            .navigate_activity(&config, &bytes, recognized, &mut previous_wait)
+            .navigate_activity(&config, &bytes, recognized, &mut previous_wait, generation)
             .await?
         {
             NavigationOutcome::Proceed(page) => page,
@@ -2358,16 +2408,19 @@ impl DeviceManager {
                 state.config.click_settings.press_minimum_ms = press.minimum_ms;
                 state.config.click_settings.press_maximum_ms = press.maximum_ms;
             }
-            if let Err(error) = self
+            let tapped = self
                 .tap_screen(ClickTarget::Rect {
                     left: rect.left,
                     top: rect.top,
                     width: rect.width,
                     height: rect.height,
                 })
-                .await
-            {
-                let mut state = self.state.write().await;
+                .await;
+            let mut state = self.state.write().await;
+            if !state.accepts_step_result(&config_id, generation) {
+                return Ok(state.activity_session.clone());
+            }
+            if let Err(error) = tapped {
                 state.activity_session.retry_count += 1;
                 state.record_retry(error.code);
                 if state.activity_session.retry_count >= 3 {
@@ -2385,7 +2438,6 @@ impl DeviceManager {
                 let state = self.state.read().await;
                 return Ok(state.activity_session.clone());
             }
-            let mut state = self.state.write().await;
             state.activity_session.retry_count = 0;
             state.activity_session.record_click(click);
             state.tapped_since_resume = true;
@@ -2669,6 +2721,7 @@ impl DeviceManager {
         bytes: &[u8],
         recognized: PageRef,
         previous_wait: &mut Option<StableWait>,
+        generation: u64,
     ) -> Result<NavigationOutcome, AppError> {
         let config_id = config.id.clone();
         let edge = {
@@ -2823,22 +2876,15 @@ impl DeviceManager {
             })
             .await;
         let mut state = self.state.write().await;
-        // A stop, pause or config change while the jump was pending owns the session now.
-        let still_running = state.activity_session.config_id == config_id
-            && !matches!(
-                state.activity_session.status,
-                TaskStatus::Idle | TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed
-            );
-        if !still_running {
+        if !state.accepts_step_result(&config_id, generation) {
             return Ok(NavigationOutcome::Done(Box::new(
                 state.activity_session.clone(),
             )));
         }
         if let Err(error) = tapped {
-            drop(state);
+            state.pause_and_cancel_input(&format!("页面跳转动作失败：{}", error.message));
             return Ok(NavigationOutcome::Done(Box::new(
-                self.pause_activity(&format!("页面跳转动作失败：{}", error.message))
-                    .await,
+                state.activity_session.clone(),
             )));
         }
         let now = self.activity_runtime.now();
@@ -2963,6 +3009,8 @@ impl DeviceManager {
     }
 
     pub async fn shutdown(&self) -> Result<(), AppError> {
+        self.stop_activity().await;
+        *self.input_closed.write().await = true;
         diagnostics::step("bundled_server_shutdown", async {
             self.preview.stop().await;
             let mut owned = self.bundled_server_owned.lock().await;
@@ -3819,6 +3867,8 @@ mod tests {
     }
 
     struct FakeRunner {
+        capture_reply: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        swipe_reply: Mutex<()>,
         outputs: Mutex<VecDeque<Result<CommandOutput, AppError>>>,
         calls: Mutex<Vec<Vec<String>>>,
     }
@@ -3918,6 +3968,8 @@ mod tests {
 
         fn with_results(outputs: Vec<Result<CommandOutput, AppError>>) -> Self {
             Self {
+                capture_reply: Mutex::new(None),
+                swipe_reply: Mutex::new(()),
                 outputs: Mutex::new(outputs.into()),
                 calls: Mutex::new(Vec::new()),
             }
@@ -3989,11 +4041,22 @@ mod tests {
             _timeout: Duration,
         ) -> Result<CommandOutput, AppError> {
             self.calls.lock().await.push(args.to_vec());
-            self.outputs
+            if args.iter().any(|arg| arg == "swipe") {
+                drop(self.swipe_reply.lock().await);
+            }
+            let output = self
+                .outputs
                 .lock()
                 .await
                 .pop_front()
-                .expect("queued output")
+                .expect("queued output");
+            if args.iter().any(|arg| arg == "screencap") {
+                let reply = self.capture_reply.lock().await.take();
+                if let Some(reply) = reply {
+                    reply.await.unwrap();
+                }
+            }
+            output
         }
     }
 
@@ -9354,6 +9417,160 @@ mod tests {
             crate::activity::ACTIVITY_CONFIG_VERSION
         );
         stored.activity_configs[0].validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarted_activity_keeps_new_frame_when_old_capture_finishes_last() {
+        let directory = tempfile::tempdir().unwrap();
+        let fresh = gray_png(160);
+        let (manager, runner) = navigation_session(
+            &directory,
+            navigation_config(&[], vec![]),
+            vec![frame(gray_png(120)), frame(fresh.clone())],
+            None,
+        )
+        .await;
+        let (release, reply) = tokio::sync::oneshot::channel();
+        *runner.capture_reply.lock().await = Some(reply);
+        let (advanced, ()) = tokio::join!(biased;
+            manager.advance_activity(),
+            async {
+                manager.stop_activity().await;
+                manager.start_activity("config".into(), 2).await.unwrap();
+                assert_eq!(manager.capture_screen().await.unwrap(), fresh);
+                release.send(()).unwrap();
+            },
+        );
+        assert_eq!(advanced.unwrap().retry_count, 0);
+        assert_eq!(
+            manager.state.read().await.last_frame_bytes.as_ref(),
+            Some(&fresh)
+        );
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_ignores_a_late_third_capture_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, runner) = navigation_session(
+            &directory,
+            navigation_config(&[], vec![]),
+            (0..3).map(|_| frame(gray_png(0))).collect(),
+            Some(Arc::new(FakeActivityRuntime::new(42))),
+        )
+        .await;
+        for retry in 1..=2 {
+            assert_eq!(manager.advance_activity().await.unwrap().retry_count, retry);
+        }
+        let reply = runner.outputs.lock().await;
+        let (advanced, shutdown) = tokio::join!(biased;
+            manager.advance_activity(),
+            async {
+                let result = manager.shutdown().await;
+                drop(reply);
+                result
+            },
+        );
+        shutdown.unwrap();
+        assert_eq!(advanced.unwrap().status, TaskStatus::Idle);
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_popup_delay_keeps_the_session_idle() {
+        let popup = gray_png(120);
+        let mut fixture =
+            stable_wait_manager(vec![frame(popup.clone()), frame(popup.clone()), tap()]);
+        fixture.manager.activity_runtime = Arc::new(super::SystemActivityRuntime);
+        let manager = &fixture.manager;
+        start_stable_wait_session(&fixture.directory, manager, &fixture.pages, Some(&popup)).await;
+        manager.advance_activity().await.unwrap();
+        let (advanced, shutdown) = tokio::join!(biased;
+            manager.advance_activity(),
+            manager.shutdown(),
+        );
+        shutdown.unwrap();
+        assert_eq!(advanced.unwrap().status, TaskStatus::Idle);
+        assert_eq!(swipe_count(&fixture.runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_for_dispatched_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, runner) = navigation_session(
+            &directory,
+            navigation_config(&[], vec![]),
+            vec![
+                frame(page_png(PageState::ActivityEntry)),
+                tap(),
+                frame(page_png(PageState::StageEntry)),
+                tap(),
+                frame(page_png(PageState::Challenge)),
+                tap(),
+            ],
+            Some(Arc::new(FakeActivityRuntime::new(42))),
+        )
+        .await;
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 2);
+        // Poll the action until the swipe is dispatched, then hold its reply across shutdown.
+        let reply = runner.swipe_reply.lock().await;
+        let click = manager.advance_activity();
+        let shutdown = manager.shutdown();
+        tokio::pin!(click, shutdown);
+        tokio::select! {
+            biased;
+            _ = &mut click => panic!("input finished without its reply"),
+            _ = &mut shutdown => panic!("shutdown returned before input completed"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(swipe_count(&runner).await, 3);
+        drop(reply);
+        assert_eq!(click.await.unwrap().status, TaskStatus::Idle);
+        shutdown.await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 3);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_pending_navigation_click() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut jump = navigation_jump(custom("town"), entry());
+        jump.click_delay = Some(TimingRange {
+            minimum_ms: 300,
+            maximum_ms: 300,
+        });
+        let config = navigation_config(&[("town", 120)], vec![jump]);
+        let (manager, runner) =
+            navigation_session(&directory, config, vec![frame(gray_png(120)), tap()], None).await;
+        let (advanced, shutdown) = tokio::join!(biased;
+            manager.advance_activity(),
+            manager.shutdown(),
+        );
+        shutdown.unwrap();
+        assert_eq!(swipe_count(&runner).await, 0);
+        assert_eq!(advanced.unwrap().status, TaskStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_new_manual_clicks_even_with_a_valid_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        let (manager, runner) = navigation_session(
+            &directory,
+            config,
+            vec![frame(gray_png(120)), tap()],
+            Some(Arc::new(FakeActivityRuntime::new(42))),
+        )
+        .await;
+        manager.capture_screen().await.unwrap();
+        manager.shutdown().await.unwrap();
+        let error = manager.tap_screen(Point { x: 1, y: 1 }).await.unwrap_err();
+        assert_eq!(error.code, "CLICK_CANCELLED");
+        assert_eq!(swipe_count(&runner).await, 0);
     }
 
     #[tokio::test]
