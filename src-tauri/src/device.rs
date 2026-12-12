@@ -20,12 +20,12 @@ use tokio::{
 
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, FarmingLoop, LoopPhase,
-    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, PopupMatch,
-    RecognitionResult, Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent,
-    TaskStatus, TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict, VisualFeature,
-    confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge, extract_feature,
-    features_match, next_navigation_step, recognize, recognize_popup, regions_stable,
-    sample_regions, session_targets, transition_allowed, validate_farming_loop,
+    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, PopupContext,
+    PopupMatch, RecognitionResult, Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction,
+    TaskEvent, TaskStatus, TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict,
+    VisualFeature, confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge,
+    extract_feature, features_match, next_navigation_step, recognize, recognize_popup,
+    regions_stable, sample_regions, session_targets, transition_allowed, validate_farming_loop,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -1505,7 +1505,9 @@ impl DeviceManager {
         let bytes = state.last_frame_bytes.as_deref().ok_or_else(|| {
             AppError::new("FRAME_REQUIRED", "识别前需要当前设备截图", "请刷新截图")
         })?;
-        config.preview_recognition(bytes)
+        let session = &state.activity_session;
+        let paused = session.status == TaskStatus::Paused && session.config_id == config_id;
+        config.preview_recognition(bytes, paused.then_some(session))
     }
 
     /// Judges the current frame's ticket counter. A definite verdict needs this frame and the
@@ -1796,8 +1798,8 @@ impl DeviceManager {
         let config_id = config.id.as_str();
         let (bytes, generation) = self.capture_frame(Some(generation)).await?;
         let result = recognize(&bytes, &config)?;
-        let popup_pages = resumed.popup_pages(result.matched_page.as_ref());
-        if let Some(reason) = recognize_popup(&bytes, &config, &popup_pages)?.block_reason() {
+        let context = PopupContext::new(result.matched_page.as_ref(), Some(&resumed));
+        if let Some(reason) = recognize_popup(&bytes, &config, &context)?.block_reason() {
             return Err(AppError::new(
                 "ACTIVITY_RESUME_INVALID",
                 reason,
@@ -1993,7 +1995,7 @@ impl DeviceManager {
         };
         drop(state);
         let recognition = recognize(&bytes, &config)?;
-        let (popup_pages, within_battle_grace, wait_for_battle) = {
+        let (context, within_battle_grace, wait_for_battle) = {
             let state = self.state.read().await;
             let session = &state.activity_session;
             // A battle effect can match both a different page and its popup. Only a
@@ -2010,9 +2012,13 @@ impl DeviceManager {
                 && !battle_ended;
             // Keep checking the battle's own rules and global conflicts while waiting.
             let detected = recognition.matched_page.as_ref().filter(|_| !wait);
-            (session.popup_pages(detected), within_grace, wait)
+            (
+                PopupContext::new(detected, Some(session)),
+                within_grace,
+                wait,
+            )
         };
-        let matched = recognize_popup(&bytes, &config, &popup_pages)?;
+        let matched = recognize_popup(&bytes, &config, &context)?;
         let popup = {
             let mut state = self.state.write().await;
             if !state.accepts_step_result(&config_id, generation) {
@@ -2027,10 +2033,17 @@ impl DeviceManager {
                 state.pause_and_cancel_input("页面跳转后到达非预期页面");
                 return Ok(state.activity_session.clone());
             }
+            if matched == PopupMatch::AwaitingRefreshDismissal {
+                state.activity_session.last_event = Some(TaskEvent {
+                    kind: "waitingForTransition".into(),
+                    detail: "等待刷新确认消失".into(),
+                });
+                return Ok(state.activity_session.clone());
+            }
             // Conflicting rules never fall through to the underlying page. A popup also
             // interrupts ticket evidence immediately, even during the loading window.
             if let Some(reason) = matched.block_reason()
-                && (matched == PopupMatch::Ambiguous || waiting_for_tickets)
+                && (!matches!(matched, PopupMatch::Unique(_)) || waiting_for_tickets)
             {
                 state.pause_and_cancel_input(reason);
                 return Ok(state.activity_session.clone());
@@ -2673,7 +2686,8 @@ impl DeviceManager {
             LoopPhase::RealmRaid => raid,
         };
         let recognized = recognize(bytes, &next_config)?.matched_page;
-        let popup = recognize_popup(bytes, &next_config, recognized.as_slice())?;
+        let context = PopupContext::new(recognized.as_ref(), None);
+        let popup = recognize_popup(bytes, &next_config, &context)?;
         let mut state = self.state.write().await;
         let current = &state.activity_session;
         // A stop, pause or config change while switching owns the session now.
@@ -3857,10 +3871,10 @@ mod tests {
     use crate::activity::{
         ActivityConfig, ActivityKind, ActivitySession, ClickRecord, ExplorationConfig,
         ExplorationTarget, FeatureAction, FrameSpec, KnownPopup, LoopPhase, NavigationEdge,
-        NavigationPage, Orientation, PageRef, PageState, RealmRaidConfig, RealmRaidOpponent,
-        RealmRaidPauseCondition, Rect, SafeAction, StateProfile, TargetMarker, TaskStatus,
-        TicketGaugeConfig, TicketGaugeSource, TicketUnknownReason, TicketVerdict, TimingRange,
-        extract_feature,
+        NavigationPage, Orientation, PageRef, PageState, PopupScope, RealmRaidConfig,
+        RealmRaidOpponent, RealmRaidPauseCondition, Rect, SafeAction, StateProfile, TargetMarker,
+        TaskStatus, TicketGaugeConfig, TicketGaugeSource, TicketUnknownReason, TicketVerdict,
+        TimingRange, extract_feature,
     };
     use crate::preview::{PreviewBackend, PreviewLaunch, PreviewSessionHandle, PreviewSinks};
     use crate::timeline::TimelineStep;
@@ -6826,7 +6840,7 @@ mod tests {
             },
             click_delay: None,
             press_duration: None,
-            page: Some(PageRef::State(PageState::ChapterMap)),
+            page: Some(PopupScope::Page(PageRef::State(PageState::ChapterMap))),
         });
         let script = vec![
             (page(PageState::ActivityEntry), true),
@@ -9256,7 +9270,7 @@ mod tests {
             close_action: loop_rect(0, 1, 4, 4),
             click_delay: None,
             press_duration: None,
-            page: Some(PageRef::State(PageState::StageEntry)),
+            page: Some(PopupScope::Page(PageRef::State(PageState::StageEntry))),
         });
         let outputs = vec![
             frame(gray_png(120)),
@@ -9387,7 +9401,7 @@ mod tests {
                 },
                 click_delay: None,
                 press_duration: None,
-                page: Some(scope),
+                page: Some(PopupScope::Page(scope)),
             });
             let mut outputs = vec![frame(gray_png(120)), tap(), frame(popup_png.clone())];
             outputs.push(frame(popup_png));
@@ -9720,7 +9734,7 @@ mod tests {
             },
             click_delay: None,
             press_duration: None,
-            page: Some(entry()),
+            page: Some(PopupScope::Page(entry())),
         });
         let outputs = vec![
             frame(gray_png(120)),
@@ -10186,7 +10200,7 @@ mod tests {
 
         config.known_popups.pop();
         for scope in [None, Some(PageRef::State(PageState::Battling))] {
-            config.known_popups[0].page = scope;
+            config.known_popups[0].page = scope.map(PopupScope::Page);
             let pending = run_loop_with_config(config.clone(), 2, 1, &script).await;
             assert_eq!(pending.status, TaskStatus::Battling);
             let mut confirmed = script.to_vec();
@@ -10207,7 +10221,7 @@ mod tests {
             close_action: loop_rect(0, 1, 4, 4),
             click_delay: None,
             press_duration: None,
-            page: Some(PageRef::State(PageState::StageEntry)),
+            page: Some(PopupScope::Page(PageRef::State(PageState::StageEntry))),
         });
         let script = vec![
             (below(), false),
@@ -10342,7 +10356,7 @@ mod tests {
                 close_action: loop_rect(left, 1, 4, 4),
                 click_delay: None,
                 press_duration: None,
-                page,
+                page: page.map(PopupScope::Page),
             });
         }
         let (manager, runner) = loop_manager(&[(full.clone(), false), (full, false)]).await;
@@ -10377,7 +10391,7 @@ mod tests {
             close_action: loop_rect(0, 1, 4, 4),
             click_delay: None,
             press_duration: None,
-            page: Some(PageRef::State(PageState::StageEntry)),
+            page: Some(PopupScope::Page(PageRef::State(PageState::StageEntry))),
         });
         let (manager, runner) = loop_manager(&[(full.clone(), false), (full, false)]).await;
         manager.stop_activity().await;
@@ -10810,6 +10824,157 @@ mod tests {
         assert_eq!(progress.phase, LoopPhase::RealmRaid);
         assert_eq!(progress.exploration_runs, 0);
         assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    fn grid_with_popup_patch(color: [u8; 3]) -> Vec<u8> {
+        let grid = raid_page(PageState::Challenge);
+        let mut image = image::load_from_memory(&grid).unwrap().to_rgb8();
+        for y in 12..16 {
+            for x in 0..4 {
+                image.put_pixel(x, y, Rgb(color));
+            }
+        }
+        encode_png(image)
+    }
+
+    #[tokio::test]
+    async fn raid_return_never_closes_a_popup_on_top_of_an_opponent() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let grid = raid_page(PageState::Challenge);
+        // A patch of the settled grid now looks like the sole global popup rule.
+        let changed = grid_with_popup_patch([255; 3]);
+        let mut raid = loop_raid_config();
+        raid.known_popups.push(KnownPopup {
+            name: "overlay".into(),
+            features: vec![extract_feature(&changed, loop_rect(0, 12, 4, 4)).unwrap()],
+            close_action: raid.realm_raid.as_ref().unwrap().opponents[7].action,
+            click_delay: None,
+            press_duration: None,
+            page: None,
+        });
+        let frames = [
+            (full(), false),
+            (full(), false),
+            (full(), true),
+            (grid.clone(), true),
+            (raid_page(PageState::Opponent), true),
+            (raid_page(PageState::BattleReady), true),
+            (raid_page(PageState::Battling), false),
+            (raid_page(PageState::Reward), true),
+            (grid, false),
+            (changed.clone(), false),
+            (changed.clone(), false),
+            (changed.clone(), false), // resume after calibration
+            (changed, true),          // the return jump
+            (explore_map(TICKETS_ONE_BELOW), false),
+        ];
+        let (manager, runner) = loop_manager(&frames).await;
+        manager.stop_activity().await;
+        manager.save_activity_config(raid.clone()).await.unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+        for _ in 0..9 {
+            manager.advance_activity().await.unwrap();
+        }
+        let settled = manager.snapshot().await.activity_session;
+        assert_eq!(settled.completed_runs, 1);
+        assert_eq!(settled.return_to, Some(PageState::StageEntry));
+        assert_eq!(swipe_count(&runner).await, 5);
+        let paused = manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 5, "no tap on the eighth card");
+        assert_eq!(paused.status, TaskStatus::Paused);
+        let reason = paused.pause_reason.unwrap().message;
+        assert!(reason.contains("对手"));
+        let preview = manager.preview_activity_recognition("raid").await.unwrap();
+        assert_eq!(preview.matched_page, None);
+        assert_eq!(preview.reason.as_ref(), Some(&reason));
+        assert_eq!(manager.resume_activity().await.unwrap_err().message, reason);
+        assert_eq!(swipe_count(&runner).await, 5);
+
+        // Narrowing just this rule makes the same normal grid safe for the pending jump.
+        raid.known_popups[0].page = Some(PopupScope::AfterRaidRefresh);
+        manager.save_activity_config(raid).await.unwrap();
+        let preview = manager.preview_activity_recognition("raid").await.unwrap();
+        assert_eq!(preview.matched_state, Some(PageState::Challenge));
+        let resumed = manager.resume_activity().await.unwrap();
+        assert_eq!(resumed.completed_runs, 1);
+        assert_eq!(resumed.return_to, Some(PageState::StageEntry));
+        manager.advance_activity().await.unwrap();
+        let returned = manager.advance_activity().await.unwrap();
+        let progress = returned.farming_loop.unwrap();
+        assert_eq!(progress.phase, LoopPhase::Exploration);
+        assert_eq!((progress.raid_rounds, progress.raid_runs), (1, 1));
+        let taps = swipes(&runner.calls().await);
+        assert_eq!(taps.len(), 6);
+        let (x, y) = tap_point(&taps[5]);
+        assert!(x >= 14 && y < 2, "only the return button may be tapped");
+    }
+
+    #[tokio::test]
+    async fn raid_refresh_confirmation_requires_a_refresh_and_two_fresh_matches() {
+        let grid = raid_page(PageState::Challenge);
+        let modal = solid_png([120; 3]);
+        let fading = grid_with_popup_patch([120; 3]);
+        let feature = extract_feature(&modal, loop_rect(0, 12, 4, 4)).unwrap();
+        let mut config = loop_raid_config();
+        let raid = config.realm_raid.as_mut().unwrap();
+        raid.refresh.features = raid.opponents[0].available_features.clone();
+        for opponent in &mut raid.opponents {
+            opponent.available_features = raid.progress_rewards[0].features.clone();
+        }
+        // The fading prompt can also look like a newly available opponent.
+        raid.opponents[0].available_features = vec![feature.clone()];
+        config.known_popups.push(KnownPopup {
+            name: "confirmation".into(),
+            features: vec![feature],
+            close_action: raid.opponents[7].action,
+            click_delay: None,
+            press_duration: None,
+            page: Some(PopupScope::AfterRaidRefresh),
+        });
+        let frames = [
+            (raid_page(PageState::ActivityEntry), true),
+            (explore_map(TICKETS_ONE_BELOW), true),
+            (grid, true),
+            (modal.clone(), false),
+            (modal.clone(), true),
+            (modal.clone(), false),
+            (modal, false),
+            (fading.clone(), false),
+            (fading, false),
+        ];
+        let (manager, runner) = loop_manager(&frames).await;
+        manager.stop_activity().await;
+        manager.save_activity_config(config).await.unwrap();
+        manager.start_activity("raid".into(), 1).await.unwrap();
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let refreshed = manager.advance_activity().await.unwrap();
+        assert_eq!(
+            refreshed.last_safe_action,
+            Some(SafeAction::RealmRaidRefresh)
+        );
+        for expected in [3, 4, 4, 4] {
+            manager.advance_activity().await.unwrap();
+            assert_eq!(swipe_count(&runner).await, expected);
+        }
+        let paused = manager.advance_activity().await.unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert!(paused.pause_reason.unwrap().message.contains("对手"));
+        assert!(
+            manager
+                .resume_activity()
+                .await
+                .unwrap_err()
+                .message
+                .contains("对手")
+        );
+        let taps = swipes(&runner.calls().await);
+        assert_eq!(taps.len(), 4);
+        assert_eq!(tap_point(&taps[2]), (12, 12));
+        assert_eq!(tap_point(&taps[3]), (8, 2));
     }
 
     #[tokio::test]

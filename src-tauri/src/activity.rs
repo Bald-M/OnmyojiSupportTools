@@ -142,6 +142,16 @@ pub struct TimingRange {
     pub maximum_ms: u64,
 }
 
+/// Keep the existing `page` wire format for global (null) and page-scoped rules.
+/// The refresh trigger cannot be used as a navigation page.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PopupScope {
+    AfterRaidRefresh,
+    #[serde(untagged)]
+    Page(PageRef),
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KnownPopup {
@@ -152,9 +162,8 @@ pub struct KnownPopup {
     pub click_delay: Option<TimingRange>,
     #[serde(default)]
     pub press_duration: Option<TimingRange>,
-    /// The page this popup belongs to. `None` keeps the popup global.
     #[serde(default)]
-    pub page: Option<PageRef>,
+    pub page: Option<PopupScope>,
 }
 
 /// A user-calibrated page that only takes part in navigation.
@@ -700,12 +709,15 @@ impl ActivityConfig {
             .known_popups
             .iter()
             .filter_map(|popup| popup.page.as_ref())
-            .any(|page| !self.has_page(page))
+            .any(|scope| match scope {
+                PopupScope::Page(page) => !self.has_page(page),
+                PopupScope::AfterRaidRefresh => self.kind != ActivityKind::RealmRaid,
+            })
         {
             return Err(AppError::new(
                 "ACTIVITY_NAVIGATION_INVALID",
-                "已知弹窗所属页面不存在",
-                "请重新选择弹窗所属页面或设为全局",
+                "已知弹窗的适用范围无效",
+                "请检查弹窗所属页面，只有结界突破可以使用刷新后确认",
             ));
         }
         match (&self.kind, &self.realm_raid, &self.exploration) {
@@ -1488,11 +1500,14 @@ impl ActivityConfig {
             .ok_or_else(|| unsafe_action("章节内地图上没有可信目标或章节结束宝箱"))
     }
 
-    pub fn preview_recognition(&self, png: &[u8]) -> Result<RecognitionResult, AppError> {
+    pub fn preview_recognition(
+        &self,
+        png: &[u8],
+        session: Option<&ActivitySession>,
+    ) -> Result<RecognitionResult, AppError> {
         let mut result = recognize(png, self)?;
-        if let Some(reason) =
-            recognize_popup(png, self, result.matched_page.as_slice())?.block_reason()
-        {
+        let context = PopupContext::new(result.matched_page.as_ref(), session);
+        if let Some(reason) = recognize_popup(png, self, &context)?.block_reason() {
             result.matched_page = None;
             result.matched_state = None;
             result.reason = Some(reason.into());
@@ -1537,6 +1552,8 @@ pub enum PopupMatch {
     Clear,
     Unique(usize),
     Ambiguous,
+    OpponentConflict,
+    AwaitingRefreshDismissal,
 }
 
 impl PopupMatch {
@@ -1545,30 +1562,88 @@ impl PopupMatch {
             Self::Clear => None,
             Self::Unique(_) => Some("检测到已知弹窗"),
             Self::Ambiguous => Some("多个已知弹窗同时匹配，无法安全选择"),
+            Self::OpponentConflict => {
+                Some("九宫格上的弹窗关闭区域与对手重叠，请检查弹窗范围和识别区域")
+            }
+            Self::AwaitingRefreshDismissal => Some("仍检测到刷新确认，请先处理弹窗"),
         }
     }
 }
 
-/// Only a unique match identifies a close action. Global popups always apply; a page-scoped
-/// popup applies only when its page is in scope for this capture.
+/// An overlay may obscure the last page or appear at a jump destination. Only the
+/// current capture can establish that a card is visible under the close action.
+pub struct PopupContext {
+    scopes: Vec<PopupScope>,
+    grid_visible: bool,
+    can_confirm_refresh: bool,
+}
+
+impl PopupContext {
+    pub fn new(detected: Option<&PageRef>, session: Option<&ActivitySession>) -> Self {
+        let mut scopes: Vec<_> = detected
+            .into_iter()
+            .chain(session.and_then(|s| s.current_page.as_ref()))
+            .chain(
+                session
+                    .and_then(|s| s.navigation.as_ref())
+                    .map(|n| &n.expected),
+            )
+            .cloned()
+            .map(PopupScope::Page)
+            .collect();
+        // Closing or pausing consumes permission to click, but the overlay can still
+        // obscure the grid. Keep checking it until the next safe page action.
+        let mut can_confirm_refresh = false;
+        if let Some(session) = session
+            && session.current_state == Some(PageState::Challenge)
+            && session.last_safe_action == Some(SafeAction::RealmRaidRefresh)
+        {
+            scopes.push(PopupScope::AfterRaidRefresh);
+            can_confirm_refresh = session.recent_clicks.back()
+                == Some(&ClickRecord::Safe(SafeAction::RealmRaidRefresh));
+        }
+        Self {
+            scopes,
+            grid_visible: detected == Some(&PageRef::State(PageState::Challenge)),
+            can_confirm_refresh,
+        }
+    }
+}
+
 pub fn recognize_popup(
     png: &[u8],
     config: &ActivityConfig,
-    pages: &[PageRef],
+    context: &PopupContext,
 ) -> Result<PopupMatch, AppError> {
     let mut matched = PopupMatch::Clear;
-    for (index, popup) in config
-        .known_popups
-        .iter()
-        .enumerate()
-        .filter(|(_, popup)| popup.page.as_ref().is_none_or(|page| pages.contains(page)))
-    {
+    for (index, popup) in config.known_popups.iter().enumerate().filter(|(_, popup)| {
+        popup
+            .page
+            .as_ref()
+            .is_none_or(|scope| context.scopes.contains(scope))
+    }) {
         if score_features(png, &popup.features)? >= config.matching.threshold {
             if matched != PopupMatch::Clear {
                 return Ok(PopupMatch::Ambiguous);
             }
             matched = PopupMatch::Unique(index);
         }
+    }
+    let PopupMatch::Unique(index) = matched else {
+        return Ok(matched);
+    };
+    let popup = &config.known_popups[index];
+    if context.grid_visible
+        && let Some(raid) = &config.realm_raid
+        && raid
+            .opponents
+            .iter()
+            .any(|opponent| opponent.action.overlaps(popup.close_action))
+    {
+        return Ok(PopupMatch::OpponentConflict);
+    }
+    if popup.page == Some(PopupScope::AfterRaidRefresh) && !context.can_confirm_refresh {
+        return Ok(PopupMatch::AwaitingRefreshDismissal);
     }
     Ok(matched)
 }
@@ -2377,16 +2452,6 @@ impl ActivitySession {
             return Some(format!("重复点击：{}/{}", click.label(), other.label()));
         }
         None
-    }
-
-    /// An overlay can hide the previous page or appear as the next one first becomes visible.
-    pub fn popup_pages(&self, detected: Option<&PageRef>) -> Vec<PageRef> {
-        self.current_page
-            .iter()
-            .chain(detected)
-            .chain(self.navigation.as_ref().map(|progress| &progress.expected))
-            .cloned()
-            .collect()
     }
 
     /// Whether the session runs on `config_id`, including the other phase of a farming loop.
@@ -3551,14 +3616,19 @@ mod tests {
             close_action: config.states[0].features[0].region,
             click_delay: None,
             press_duration: None,
-            page: Some(custom("missing")),
+            page: Some(PopupScope::Page(custom("missing"))),
         });
         assert_eq!(
             config.validate().unwrap_err().code,
             "ACTIVITY_NAVIGATION_INVALID"
         );
-        config.known_popups[0].page = Some(custom("map"));
+        config.known_popups[0].page = Some(PopupScope::Page(custom("map")));
         config.validate().unwrap();
+        config.known_popups[0].page = Some(PopupScope::AfterRaidRefresh);
+        assert_eq!(
+            config.validate().unwrap_err().code,
+            "ACTIVITY_NAVIGATION_INVALID"
+        );
     }
 
     #[test]
@@ -3578,6 +3648,22 @@ mod tests {
         assert_eq!(
             future.migrate().validate().unwrap_err().code,
             "ACTIVITY_CONFIG_VERSION"
+        );
+    }
+
+    #[test]
+    fn popup_scopes_preserve_saved_pages_and_reject_unknown_triggers() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!({"kind":"state", "value":"challenge"}),
+            serde_json::json!({"kind":"custom", "value":"map"}),
+            serde_json::json!({"kind":"afterRaidRefresh"}),
+        ] {
+            let scope: Option<PopupScope> = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(scope).unwrap(), value);
+        }
+        assert!(
+            serde_json::from_value::<PopupScope>(serde_json::json!({"kind":"unknown"})).is_err()
         );
     }
 
@@ -3602,25 +3688,25 @@ mod tests {
             close_action: region,
             click_delay: None,
             press_duration: None,
-            page: Some(PageRef::State(PageState::Challenge)),
+            page: Some(PopupScope::Page(PageRef::State(PageState::Challenge))),
         });
         let challenge = PageRef::State(PageState::Challenge);
         let stage = PageRef::State(PageState::StageEntry);
         assert_eq!(
-            recognize_popup(&gray, &config, &[]).unwrap(),
+            recognize_popup(&gray, &config, &PopupContext::new(None, None)).unwrap(),
             PopupMatch::Clear
         );
         assert_eq!(
-            recognize_popup(&gray, &config, std::slice::from_ref(&stage)).unwrap(),
+            recognize_popup(&gray, &config, &PopupContext::new(Some(&stage), None)).unwrap(),
             PopupMatch::Clear
         );
         assert_eq!(
-            recognize_popup(&gray, &config, &[stage.clone(), challenge]).unwrap(),
+            recognize_popup(&gray, &config, &PopupContext::new(Some(&challenge), None)).unwrap(),
             PopupMatch::Unique(0)
         );
         config.known_popups[0].page = None;
         assert_eq!(
-            recognize_popup(&gray, &config, std::slice::from_ref(&stage)).unwrap(),
+            recognize_popup(&gray, &config, &PopupContext::new(Some(&stage), None)).unwrap(),
             PopupMatch::Unique(0)
         );
     }

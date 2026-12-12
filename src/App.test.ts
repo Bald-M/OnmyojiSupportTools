@@ -561,6 +561,30 @@ describe('desktop device workflow', () => {
     expect(device.resumeActivity).toHaveBeenCalledOnce()
   })
 
+  it('shows why a paused task cannot resume without offering confirmation', async () => {
+    device.getAppAppState.mockResolvedValueOnce({
+      ...readyState, activityConfigs: [activityConfig],
+      activitySession: { ...readyState.activitySession, configId: activityConfig.id, status: 'paused' },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+    for (const [reason, label] of [
+      ['检测到已知弹窗', '检测到已知弹窗'],
+      ['多个已知弹窗同时匹配，无法安全选择', '多个已知弹窗同时匹配'],
+      ['九宫格上的弹窗关闭区域与对手重叠', '关闭区域与对手重叠'],
+      ['lowConfidence', '页面识别置信度不足'],
+      ['ambiguous', '多个页面得分接近'],
+    ] as const) {
+      device.previewActivityRecognition.mockResolvedValueOnce({ matchedPage: null, matchedState: null, scores: [], reason })
+      await wrapper.findAll('button').find((item) => item.text() === '重新识别')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain(label)
+      expect(wrapper.text()).not.toContain('确认恢复')
+    }
+    expect(device.resumeActivity).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('discards resume confirmation when recognition fails, the frame or device changes, or the task stops', async () => {
     const other = { ...readyState.devices[0]!, serial: 'second-device' }
     const state = {
@@ -890,6 +914,40 @@ describe('desktop device workflow', () => {
     expect(saved.navigation.edges).toEqual([{ from: { kind: 'custom', value: town.id }, to: { kind: 'state', value: 'activityEntry' }, action: { left: 100, top: 50, width: 200, height: 100 }, clickDelay: null, pressDuration: null }])
     expect(saved.knownPopups[0]?.page).toEqual({ kind: 'custom', value: town.id })
     expect(device.tapScreen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('limits an existing refresh confirmation to a raid refresh without redrawing its regions', async () => {
+    const popup = { name: '刷新确认', features: [], closeAction: { left: 1, top: 1, width: 4, height: 4 }, clickDelay: null, pressDuration: null, page: null }
+    const raid: ActivityConfig = { ...activityConfig, kind: 'realmRaid', knownPopups: [popup] }
+    const paused = {
+      ...readyState, activityConfigs: [raid],
+      activitySession: { ...readyState.activitySession, status: 'paused' as const, configId: raid.id },
+    }
+    device.getAppAppState.mockResolvedValue(paused)
+    const wrapper = mount(App)
+    await flushPromises()
+    const recognize = wrapper.findAll('button').find((item) => item.text() === '重新识别')!
+    await recognize.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('确认恢复')
+    expect(wrapper.get('#activity-config').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#activity-config').setValue(raid.id)
+    expect(wrapper.text()).not.toContain('确认恢复')
+    await wrapper.get('#popup-name').setValue(popup.name)
+    expect((wrapper.get('#popup-scope').element as HTMLSelectElement).value).toBe('')
+    await wrapper.get('#popup-scope').setValue('afterRaidRefresh')
+    await wrapper.get('#popup-name').setValue('公告')
+    await wrapper.get('#popup-name').setValue(popup.name)
+    expect((wrapper.get('#popup-scope').element as HTMLSelectElement).value).toBe('afterRaidRefresh')
+    expect(wrapper.get('.calibration-summary').text()).toContain('仅点击结界刷新后')
+    await wrapper.findAll('button').find((item) => item.text() === '保存配置')!.trigger('click')
+    await flushPromises()
+    const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(saved.knownPopups).toEqual([{ ...popup, page: { kind: 'afterRaidRefresh' } }])
+    expect(popup.page).toBeNull()
+    expect(device.tapScreen).not.toHaveBeenCalled()
+    expect(device.resumeActivity).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
