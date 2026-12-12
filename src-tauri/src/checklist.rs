@@ -360,11 +360,8 @@ impl ActivityConfig {
                 )
                 .on(PageState::Defeat)
                 .note("未校准时战斗失败会暂停任务；校准后按连续失败上限重试")
-                .unless_untouched(
-                    defeat.is_none_or(|profile| {
-                        profile.features.is_empty() && profile.action.is_none()
-                    }),
-                ),
+                // Matches the UI, which drops a defeat page without features before saving.
+                .unless_untouched(defeat.is_none_or(|profile| profile.features.is_empty())),
             );
             let chapter_end = self
                 .exploration
@@ -692,7 +689,17 @@ mod tests {
                 "{title}"
             );
         }
-        // The draft keeps an empty optional defeat page that the UI drops before saving.
+        // A defeat page without features counts as not set, as the UI drops it before saving.
+        let defeat = config
+            .states
+            .iter_mut()
+            .find(|profile| profile.state == PageState::Defeat)
+            .unwrap();
+        defeat.action = Some(feature(0).region);
+        assert_eq!(
+            item(&config.calibration_checklist(), "失败结算").status,
+            ChecklistStatus::NotSet
+        );
         config
             .states
             .retain(|profile| profile.state != PageState::Defeat);

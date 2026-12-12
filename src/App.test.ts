@@ -886,11 +886,12 @@ describe('desktop device workflow', () => {
     const item = (overrides: Partial<ChecklistItem>): ChecklistItem => ({ group: 'required', status: 'done', title: '', page: null, opponent: null, missing: [], note: null, ...overrides })
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [raid] })
     device.activityCalibrationChecklist.mockResolvedValue([
+      item({ group: 'optional', title: '挑战券门禁', status: 'missing', missing: ['“探索地图”的页面特征'] }),
       item({ title: '庭院探索入口', page: 'activityEntry' }),
       item({ title: '结界突破九宫格', page: 'challenge', status: 'missing', missing: ['对手 4–9 的可挑战特征', '刷新区域'] }),
       item({ title: '对手 2 详情', page: 'opponent', opponent: 1, status: 'missing', missing: ['进攻区域'] }),
       item({ title: '对手 5 详情', page: 'opponent', opponent: 4, status: 'missing', missing: ['先在九宫格添加该对手区域'] }),
-      item({ group: 'optional', title: '挑战券门禁', status: 'notSet', note: '只读判断挑战券是否已满' }),
+      item({ group: 'optional', title: '导航页面与跳转', status: 'notSet', note: '只读判断挑战券是否已满' }),
       item({ group: 'farmingLoop', title: '返回探索地图', page: 'challenge', status: 'missing', missing: ['跳转：结界突破九宫格 → 探索地图'] }),
     ])
     const wrapper = mount(App)
@@ -904,7 +905,7 @@ describe('desktop device workflow', () => {
     const checklist = wrapper.get('.calibration-checklist')
     expect(checklist.text()).toContain('1 / 4 项必需已完成')
     expect(checklist.text()).toContain('结界突破九宫格缺 对手 4–9 的可挑战特征、刷新区域')
-    expect(checklist.text()).toContain('挑战券门禁可选 · 只读判断挑战券是否已满')
+    expect(checklist.text()).toContain('导航页面与跳转可选 · 只读判断挑战券是否已满')
     expect(checklist.text()).toContain('绘卷循环需要（不影响保存）')
     const row = (title: string) => checklist.findAll('.checklist-item').find((button) => button.text().startsWith(title))!
     expect(row('挑战券门禁').attributes('disabled')).toBeDefined()

@@ -147,8 +147,11 @@ const checklistProgress = computed(() => {
   return `${required.filter((item) => item.status === 'done').length} / ${required.length} 项必需已完成`
 })
 // Required and started optional items block saving, so they come before farming-loop items.
-const nextChecklistItem = computed(() => checklist.value.find((item) => item.status === 'missing' && item.group !== 'farmingLoop')
-  ?? checklist.value.find((item) => item.status === 'missing') ?? null)
+// Items without a page (the ticket gauge) are calibrated in their own card and cannot be jumped to.
+const nextChecklistItem = computed(() => {
+  const missing = checklist.value.filter((item) => item.status === 'missing' && item.page)
+  return missing.find((item) => item.group !== 'farmingLoop') ?? missing[0] ?? null
+})
 function checklistStatusText(item: ChecklistItem): string {
   if (item.status === 'missing') return `缺 ${item.missing.join('、')}`
   if (item.status === 'notSet') return `可选 · ${item.note ?? ''}`
