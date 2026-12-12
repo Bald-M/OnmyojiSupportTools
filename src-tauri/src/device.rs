@@ -393,6 +393,13 @@ enum BundledAdbIntegrity {
     Skip,
 }
 
+/// A replacement frame invalidates planned input, but cannot undo an acknowledged swipe.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputGeneration {
+    click: u64,
+    frame: u64,
+}
+
 #[derive(Default)]
 struct RuntimeState {
     initialized: bool,
@@ -574,9 +581,20 @@ impl RuntimeState {
         self.chapter_map_retried = false;
     }
 
-    // A capture or click may finish after stop and restart with the same config.
-    fn accepts_step_result(&self, config_id: &str, generation: u64) -> bool {
-        self.click_generation == generation
+    fn input_generation(&self) -> InputGeneration {
+        InputGeneration {
+            click: self.click_generation,
+            frame: self.frame_generation,
+        }
+    }
+
+    fn accepts_step_result(&self, config_id: &str, generation: InputGeneration) -> bool {
+        self.frame_generation == generation.frame && self.accepts_tap_result(config_id, generation)
+    }
+
+    // Once sent, input belongs to the session even if a new frame arrives before ADB replies.
+    fn accepts_tap_result(&self, config_id: &str, generation: InputGeneration) -> bool {
+        self.click_generation == generation.click
             && self.activity_session.config_id == config_id
             && !matches!(
                 self.activity_session.status,
@@ -1184,8 +1202,8 @@ impl DeviceManager {
 
     async fn capture_frame(
         &self,
-        activity_generation: Option<u64>,
-    ) -> Result<(Vec<u8>, u64), AppError> {
+        activity_generation: Option<InputGeneration>,
+    ) -> Result<(Vec<u8>, InputGeneration), AppError> {
         let (adb, serial) =
             diagnostics::step("active_device", self.active_command_context()).await?;
         self.ensure_bundled_server(&adb).await?;
@@ -1211,7 +1229,7 @@ impl DeviceManager {
                 "请重新获取当前设备截图",
             ));
         }
-        if activity_generation.is_some_and(|generation| generation != state.click_generation) {
+        if activity_generation.is_some_and(|generation| generation != state.input_generation()) {
             return Err(AppError::new(
                 "CAPTURE_CANCELLED",
                 "截图期间活动任务已变更",
@@ -1227,10 +1245,7 @@ impl DeviceManager {
         state.last_frame_bytes = Some(output.stdout.clone());
         state.frame_generation = state.frame_generation.wrapping_add(1);
         state.frame_instant = Some(self.activity_runtime.now());
-        // Bind the entire recognition step to this frame. A replacement capture invalidates
-        // its actions even before the tap delay starts or if both timestamps are identical.
-        state.click_generation = state.click_generation.wrapping_add(1);
-        Ok((output.stdout, state.click_generation))
+        Ok((output.stdout, state.input_generation()))
     }
 
     pub async fn tap_screen<T: Into<ClickTarget>>(
@@ -1243,7 +1258,7 @@ impl DeviceManager {
     async fn tap_activity_rect(
         &self,
         rect: ActivityRect,
-        generation: u64,
+        generation: InputGeneration,
     ) -> Result<TapReceipt, AppError> {
         self.tap_target(
             ClickTarget::Rect {
@@ -1260,7 +1275,7 @@ impl DeviceManager {
     async fn tap_target(
         &self,
         target: ClickTarget,
-        activity_generation: Option<u64>,
+        activity_generation: Option<InputGeneration>,
     ) -> Result<TapReceipt, AppError> {
         let (adb, serial, frame, settings, generation, previous) =
             diagnostics::step("frame_validation", async {
@@ -1294,7 +1309,7 @@ impl DeviceManager {
                     serial,
                     frame,
                     state.config.click_settings,
-                    activity_generation.unwrap_or(state.click_generation),
+                    activity_generation.unwrap_or_else(|| state.input_generation()),
                     previous,
                 ))
             })
@@ -1328,7 +1343,7 @@ impl DeviceManager {
         }
         let validate = || async {
             let mut state = self.state.write().await;
-            let valid = state.click_generation == generation
+            let valid = state.input_generation() == generation
                 && state.active_device_serial.as_deref() == Some(&serial)
                 && state.last_frame.as_ref().is_some_and(|current| {
                     current.device_serial == serial && current.captured_at == frame.captured_at
@@ -1709,7 +1724,7 @@ impl DeviceManager {
             (
                 state.activity_session.config_id.clone(),
                 state.activity_session.clone(),
-                state.click_generation,
+                state.input_generation(),
             )
         };
         let loop_expired = {
@@ -1814,7 +1829,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         if state.activity_session.status != TaskStatus::Paused
             || state.activity_session.config_id != config_id
-            || state.click_generation != generation
+            || state.input_generation() != generation
         {
             return Err(AppError::new(
                 "ACTIVITY_RESUME_STALE",
@@ -1877,7 +1892,7 @@ impl DeviceManager {
             (
                 state.activity_session.config_id.clone(),
                 state.ticket_waits > 0,
-                state.click_generation,
+                state.input_generation(),
                 state.stable_wait.take(),
                 state.pending_popup.take(),
             )
@@ -2007,7 +2022,7 @@ impl DeviceManager {
             }
             let tapped = self.tap_activity_rect(close, generation).await;
             let mut state = self.state.write().await;
-            if !state.accepts_step_result(&config_id, generation) {
+            if !state.accepts_tap_result(&config_id, generation) {
                 return Ok(state.activity_session.clone());
             }
             if let Err(error) = tapped {
@@ -2337,7 +2352,7 @@ impl DeviceManager {
             }
             let tapped = self.tap_activity_rect(rect, generation).await;
             let mut state = self.state.write().await;
-            if !state.accepts_step_result(&config_id, generation) {
+            if !state.accepts_tap_result(&config_id, generation) {
                 return Ok(state.activity_session.clone());
             }
             if let Err(error) = tapped {
@@ -2448,11 +2463,11 @@ impl DeviceManager {
     async fn farming_loop_checkpoint(
         &self,
         bytes: &[u8],
-        generation: u64,
+        generation: InputGeneration,
     ) -> Result<ActivitySession, AppError> {
         let farming_loop = {
             let mut state = self.state.write().await;
-            if state.click_generation != generation {
+            if state.input_generation() != generation {
                 return Ok(state.activity_session.clone());
             }
             // A preview or a previous loop must not supply the first of the two readings.
@@ -2475,7 +2490,7 @@ impl DeviceManager {
             .await;
         let mut state = self.state.write().await;
         // A pause, stop or resume while the gauge was read owns the session now.
-        if state.click_generation != generation {
+        if state.input_generation() != generation {
             return Ok(state.activity_session.clone());
         }
         let session = &mut state.activity_session;
@@ -2553,7 +2568,7 @@ impl DeviceManager {
         &self,
         next: LoopPhase,
         bytes: &[u8],
-        generation: u64,
+        generation: InputGeneration,
     ) -> Result<ActivitySession, AppError> {
         let (farming_loop, exploration, raid) = {
             let state = self.state.read().await;
@@ -2593,7 +2608,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         let current = &state.activity_session;
         // A stop, pause or config change while switching owns the session now.
-        if state.click_generation != generation
+        if state.input_generation() != generation
             || current.status != TaskStatus::Navigating
             || current.farming_loop.as_ref().map(|item| item.phase) != Some(farming_loop.phase)
         {
@@ -2658,7 +2673,7 @@ impl DeviceManager {
         bytes: &[u8],
         recognized: PageRef,
         previous_wait: &mut Option<StableWait>,
-        generation: u64,
+        generation: InputGeneration,
     ) -> Result<NavigationOutcome, AppError> {
         let config_id = config.id.clone();
         let edge = {
@@ -2816,7 +2831,7 @@ impl DeviceManager {
         }
         let tapped = self.tap_activity_rect(edge.action, generation).await;
         let mut state = self.state.write().await;
-        if !state.accepts_step_result(&config_id, generation) {
+        if !state.accepts_tap_result(&config_id, generation) {
             return Ok(NavigationOutcome::Done(Box::new(
                 state.activity_session.clone(),
             )));
@@ -2880,7 +2895,7 @@ impl DeviceManager {
             self.ensure_bundled_server(&adb).await?;
             {
                 let mut state = self.state.write().await;
-                state.click_generation = state.click_generation.wrapping_add(1);
+                state.frame_generation = state.frame_generation.wrapping_add(1);
                 state.last_frame = None;
                 state.last_frame_bytes = None;
                 state.ticket_gauge = None;
@@ -2898,7 +2913,7 @@ impl DeviceManager {
                         return;
                     }
                     // A new capture surface invalidates pending clicks on the old one.
-                    guard.click_generation = guard.click_generation.wrapping_add(1);
+                    guard.frame_generation = guard.frame_generation.wrapping_add(1);
                     let summary = FrameSummary {
                         width,
                         height,
@@ -2941,7 +2956,7 @@ impl DeviceManager {
         })
         .await?;
         let mut state = self.state.write().await;
-        state.click_generation = state.click_generation.wrapping_add(1);
+        state.frame_generation = state.frame_generation.wrapping_add(1);
         state.last_frame = None;
         state.last_frame_bytes = None;
         state.ticket_gauge = None;
@@ -9481,6 +9496,41 @@ mod tests {
         assert_eq!(click.await.unwrap().status, TaskStatus::Idle);
         shutdown.await.unwrap();
         assert_eq!(swipe_count(&runner).await, 3);
+    }
+
+    #[tokio::test]
+    async fn refreshing_after_dispatch_keeps_the_acknowledged_navigation() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        // The fake runner consumes the swipe output only after its reply lock is released.
+        let outputs = vec![frame(gray_png(120)), frame(gray_png(120)), tap()];
+        let (manager, runner) = navigation_session(
+            &directory,
+            config,
+            outputs,
+            Some(Arc::new(FakeActivityRuntime::new(42))),
+        )
+        .await;
+        let reply = runner.swipe_reply.lock().await;
+        let click = manager.advance_activity();
+        tokio::pin!(click);
+        tokio::select! {
+            biased;
+            _ = &mut click => panic!("input finished without its reply"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(swipe_count(&runner).await, 1);
+        manager.capture_screen().await.unwrap();
+        drop(reply);
+        let session = click.await.unwrap();
+        assert_eq!(
+            session.navigation.map(|progress| progress.expected),
+            Some(entry())
+        );
+        assert_eq!(swipe_count(&runner).await, 1);
     }
 
     #[tokio::test]
