@@ -17,7 +17,7 @@ const device = vi.hoisted(() => ({
   startPreview: vi.fn(),
   stopPreview: vi.fn(),
   diagnosticsStatus: vi.fn(), openDiagnosticsDirectory: vi.fn(), exportDiagnostics: vi.fn(), reportPreviewError: vi.fn(),
-  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
+  setClickSettings: vi.fn(), setNotificationSettings: vi.fn(), sendTestNotification: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
 }))
 
 vi.mock('./lib/device', () => device)
@@ -43,6 +43,11 @@ const readyState: AppState = {
   activityConfigs: [],
   activitySession: { configId: '', status: 'idle', currentState: null, currentPage: null, navigation: null, targetRuns: 0, completedRuns: 0, nextOpponentIndex: 0, attemptedOpponents: [], failedOpponents: [], consecutiveFailures: 0, retryCount: 0, pauseReason: null, lastSafeAction: null, lastEvent: null },
   deviceDiscoveryWarnings: [],
+  notification: {
+    settings: { enabled: false, smtpHost: '', smtpPort: 465, security: 'tls', username: '', recipient: '', delayMinutes: 3 },
+    hasPassword: false,
+    lastResult: null,
+  },
 }
 
 async function pointer(element: Element, type: string, x: number, y: number) {
@@ -1417,5 +1422,53 @@ describe('desktop device workflow', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('saves pause notification settings without echoing a stored authorization code', async () => {
+    const saved: AppState = {
+      ...readyState,
+      notification: {
+        settings: { enabled: true, smtpHost: 'smtp.example.com', smtpPort: 587, security: 'startTls', username: 'sender@example.com', recipient: 'me@example.com', delayMinutes: 5 },
+        hasPassword: true,
+        lastResult: null,
+      },
+    }
+    device.setNotificationSettings.mockResolvedValue(saved)
+    device.sendTestNotification.mockResolvedValue({ ...saved, notification: { ...saved.notification, lastResult: { success: true, message: '测试邮件已发送', atMs: 1 } } })
+    const wrapper = mount(App)
+    await flushPromises()
+    const card = wrapper.get('[data-testid="notification-settings"]')
+    expect(card.get('[data-testid="notification-test"]').attributes('disabled')).toBeDefined()
+
+    await card.get('input[type="checkbox"]').setValue(true)
+    await card.get('select').setValue('startTls')
+    const inputs = card.findAll('input:not([type="checkbox"]):not([type="password"])')
+    const field = (index: number) => inputs[index]!
+    expect((field(1).element as HTMLInputElement).value).toBe('587')
+    await field(0).setValue('smtp.example.com')
+    await field(2).setValue(5)
+    await field(3).setValue('sender@example.com')
+    await field(4).setValue('me@example.com')
+    await field(1).setValue('')
+    await card.get('[data-testid="notification-save"]').trigger('click')
+    expect(card.get('[role="alert"]').text()).toContain('SMTP 端口')
+    expect(device.setNotificationSettings).not.toHaveBeenCalled()
+    await field(1).setValue(587)
+    await card.get('[data-testid="notification-password"]').setValue('auth-code')
+    await card.get('[data-testid="notification-save"]').trigger('click')
+    await flushPromises()
+
+    expect(device.setNotificationSettings).toHaveBeenCalledWith(saved.notification.settings, 'auth-code')
+    expect((card.get('[data-testid="notification-password"]').element as HTMLInputElement).value).toBe('')
+    expect(card.get('[data-testid="notification-password"]').attributes('placeholder')).toContain('已保存')
+
+    await card.get('[data-testid="notification-save"]').trigger('click')
+    await flushPromises()
+    expect(device.setNotificationSettings).toHaveBeenLastCalledWith(saved.notification.settings, null)
+
+    await card.get('[data-testid="notification-test"]').trigger('click')
+    await flushPromises()
+    expect(device.sendTestNotification).toHaveBeenCalledOnce()
+    expect(card.text()).toContain('测试邮件已发送')
   })
 })

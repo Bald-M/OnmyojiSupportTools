@@ -40,6 +40,8 @@ import {
   startFarmingLoop,
   stopActivity,
   setClickSettings,
+  setNotificationSettings,
+  sendTestNotification,
   deleteActivityConfig,
   diagnosticsStatus,
   openDiagnosticsDirectory,
@@ -48,7 +50,8 @@ import {
   type PreviewEnd,
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
-import type { ActivityConfig, ActivityKind, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TaskStatus, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
+import NotificationSettingsCard from './components/NotificationSettings.vue'
+import type { ActivityConfig, ActivityKind, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, NotificationSettings, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TaskStatus, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -65,6 +68,11 @@ const emptyState: AppState = {
   activityConfigs: [],
   activitySession: { configId: '', status: 'idle', currentState: null, currentPage: null, navigation: null, targetRuns: 0, completedRuns: 0, nextOpponentIndex: 0, attemptedOpponents: [], failedOpponents: [], consecutiveFailures: 0, retryCount: 0, pauseReason: null, lastSafeAction: null, lastEvent: null },
   deviceDiscoveryWarnings: [],
+  notification: {
+    settings: { enabled: false, smtpHost: '', smtpPort: 465, security: 'tls', username: '', recipient: '', delayMinutes: 3 },
+    hasPassword: false,
+    lastResult: null,
+  },
 }
 
 const appState = ref<AppState>(emptyState)
@@ -1294,6 +1302,18 @@ function saveClickConfiguration() {
   })
 }
 
+function saveNotificationSettings(settings: NotificationSettings, password: string | null) {
+  void runOperation('activity', () => setNotificationSettings(settings, password), (state) => {
+    applyState(state); setStatus('success', '暂停通知设置已保存。')
+  })
+}
+
+function handleTestNotification() {
+  void runOperation('activity', () => sendTestNotification(), (state) => {
+    applyState(state); setStatus('success', '测试邮件已发送，请到收件邮箱查收。')
+  })
+}
+
 function handleCancelTap() {
   void cancelPendingClick()
   setStatus('neutral', '已请求取消待执行点击。')
@@ -1781,6 +1801,12 @@ onBeforeUnmount(() => {
             <div v-if="ticketReading.fullDistance != null"><dt>距满额 / 距 29 / 参考间距</dt><dd>{{ (ticketReading.fullDistance * 100).toFixed(1) }}% / {{ (ticketReading.oneBelowDistance! * 100).toFixed(1) }}% / {{ (ticketReading.referenceGap! * 100).toFixed(1) }}%</dd></div>
           </dl>
         </div>
+        <NotificationSettingsCard
+          :notification="appState.notification"
+          :disabled="Boolean(busy)"
+          @save="saveNotificationSettings"
+          @test="handleTestNotification"
+        />
       </div>
     </section>
 
