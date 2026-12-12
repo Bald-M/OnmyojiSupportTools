@@ -1707,11 +1707,12 @@ impl DeviceManager {
     }
 
     async fn advance_activity_step(&self) -> Result<ActivitySession, AppError> {
-        let (config_id, status) = {
+        let (config_id, status, waiting_for_tickets) = {
             let state = self.state.read().await;
             (
                 state.activity_session.config_id.clone(),
                 state.activity_session.status,
+                state.ticket_waits > 0,
             )
         };
         if matches!(
@@ -1815,6 +1816,9 @@ impl DeviceManager {
                 .collect()
         };
         if let Some(popup) = recognize_popup(&bytes, &config, &popup_pages)? {
+            if waiting_for_tickets {
+                return Ok(self.pause_activity("重读挑战券时检测到弹窗").await);
+            }
             let (allowed, close) = {
                 let mut state = self.state.write().await;
                 state.handled_popups += 1;
@@ -1880,6 +1884,13 @@ impl DeviceManager {
                 recognition.matched_state,
                 &recognition.scores,
             );
+        }
+        // A pending ticket check must not navigate back or act on another page.
+        if waiting_for_tickets
+            && recognition.matched_page
+                != Some(PageRef::State(crate::activity::PageState::StageEntry))
+        {
+            return Ok(self.pause_activity("重读挑战券时无法确认探索地图").await);
         }
         let Some(recognized) = recognition.matched_page else {
             let mut state = self.state.write().await;
@@ -2479,7 +2490,11 @@ impl DeviceManager {
         }
         let waiting = matches!(
             evaluation.reason,
-            Some(TicketUnknownReason::AwaitingConfirmation | TicketUnknownReason::Unstable)
+            Some(
+                TicketUnknownReason::AwaitingConfirmation
+                    | TicketUnknownReason::Unstable
+                    | TicketUnknownReason::LowConfidence
+            )
         );
         if waiting && state.ticket_waits < LOOP_TICKET_WAIT_LIMIT {
             state.ticket_waits += 1;
@@ -9407,6 +9422,21 @@ mod tests {
         raid_runs_per_round: u32,
         script: &[(Vec<u8>, bool)],
     ) -> ActivitySession {
+        run_loop_with_config(
+            loop_exploration_config(),
+            exploration_runs,
+            raid_runs_per_round,
+            script,
+        )
+        .await
+    }
+
+    async fn run_loop_with_config(
+        exploration: ActivityConfig,
+        exploration_runs: u32,
+        raid_runs_per_round: u32,
+        script: &[(Vec<u8>, bool)],
+    ) -> ActivitySession {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
@@ -9426,10 +9456,7 @@ mod tests {
         let manager =
             DeviceManager::with_runner(directory.path().join("loop.json"), runner.clone());
         manager.set_adb_path(adb_path).await.unwrap();
-        manager
-            .save_activity_config(loop_exploration_config())
-            .await
-            .unwrap();
+        manager.save_activity_config(exploration).await.unwrap();
         manager
             .save_activity_config(loop_raid_config())
             .await
@@ -9600,6 +9627,62 @@ mod tests {
             "a lasting explore map is a return to it"
         );
         assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_low_confidence_breaks_the_full_streak_before_switching() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let script = [
+            (full(), false),
+            (explore_map([150; 3]), false),
+            (full(), false),
+        ];
+        let pending = run_loop_script(2, 1, &script).await;
+        assert_eq!(pending.status, TaskStatus::Navigating);
+        let pending_loop = pending.farming_loop.unwrap();
+        assert_eq!(pending_loop.phase, LoopPhase::Exploration);
+        assert_eq!(pending_loop.ticket_verdict, Some(TicketVerdict::Unknown));
+
+        let mut recovered = script.to_vec();
+        recovered.push((full(), false));
+        let session = run_loop_script(2, 1, &recovered).await;
+        assert_eq!(session.farming_loop.unwrap().phase, LoopPhase::RealmRaid);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_low_confidence_pauses_without_input_after_bounded_retries() {
+        let script = vec![(explore_map([150; 3]), false); 5];
+        let session = run_loop_script(2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("读数置信度不足")
+        );
+    }
+
+    #[tokio::test]
+    async fn farming_loop_ticket_retry_never_navigates_or_closes_a_popup() {
+        let chapter = exploration_page(PageState::ChapterEntry);
+        let script = [(explore_map([150; 3]), false), (chapter.clone(), false)];
+        let session = run_loop_script(2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("探索地图"));
+
+        let mut config = loop_exploration_config();
+        config.known_popups.push(KnownPopup {
+            name: "popup".into(),
+            features: vec![extract_feature(&chapter, loop_rect(0, 0, 16, 16)).unwrap()],
+            close_action: loop_rect(1, 1, 4, 4),
+            click_delay: None,
+            press_duration: None,
+            page: None,
+        });
+        let session = run_loop_with_config(config, 2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("弹窗"));
     }
 
     #[tokio::test]
