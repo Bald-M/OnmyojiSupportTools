@@ -40,6 +40,9 @@ import {
   stopActivity,
   setClickSettings,
   deleteActivityConfig,
+  duplicateActivityConfig,
+  exportActivityConfig,
+  importActivityConfig,
   diagnosticsStatus,
   openDiagnosticsDirectory,
   exportDiagnostics,
@@ -800,6 +803,54 @@ function deleteCalibration() {
     ticketReading.value = null
     setStatus('success', '活动配置已删除。')
   })
+}
+
+// Import and copy never replace a saved configuration, so a running session is unaffected.
+// The selection and any unsaved draft stay as they are; the user picks the new entry.
+function addActivityConfigs(configs: ActivityConfig[], message: string) {
+  const known = new Set(appState.value.activityConfigs.map((item) => item.id))
+  appState.value = { ...appState.value, activityConfigs: configs }
+  const added = configs.find((item) => !known.has(item.id))
+  setStatus('success', added ? `${message}“${added.name}”，可在活动配置中选择。` : message)
+}
+
+function duplicateCalibration() {
+  const id = selectedConfigId.value
+  if (!id) return
+  void runOperation('activity', () => duplicateActivityConfig(id), (configs) => addActivityConfigs(configs, '已复制活动配置'))
+}
+
+async function exportCalibration() {
+  const config = selectedConfig.value
+  if (!config) return
+  let path: string | null
+  try {
+    // Config names are free text; keep characters Windows rejects in file names out of the default.
+    path = await save({ defaultPath: `${config.name.replace(/[\\/:*?"<>|]/g, '_')}.json`, filters: [{ name: '活动配置', extensions: ['json'] }] })
+  } catch (error) {
+    const appError = normalizeError(error)
+    setStatus('error', appError.message, appError.recovery ?? null)
+    return
+  }
+  if (!path) return
+  const target = path
+  await runOperation('activity', () => exportActivityConfig(config.id, target), () => {
+    setStatus('success', '已导出已保存的活动配置（不含未保存的修改）；文件不含 ADB、设备或截图。')
+  })
+}
+
+async function importCalibration() {
+  let result: string | string[] | null
+  try {
+    result = await open({ multiple: false, directory: false, filters: [{ name: '活动配置', extensions: ['json'] }] })
+  } catch (error) {
+    const appError = normalizeError(error)
+    setStatus('error', appError.message, appError.recovery ?? null)
+    return
+  }
+  if (typeof result !== 'string') return
+  const path = result
+  await runOperation('activity', () => importActivityConfig(path), (configs) => addActivityConfigs(configs, '已导入活动配置'))
 }
 
 function previewCalibration() {
@@ -1672,6 +1723,9 @@ onBeforeUnmount(() => {
           <div class="activity-actions">
             <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="previewCalibration">预览识别评分</button>
             <button class="button secondary" type="button" :disabled="!selectedConfigId || appState.activitySession.status !== 'idle' || Boolean(busy)" @click="deleteCalibration">删除配置</button>
+            <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="duplicateCalibration">复制配置</button>
+            <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="exportCalibration">导出配置</button>
+            <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="importCalibration">导入配置</button>
           </div>
           <ul v-if="recognitionPreview" class="calibration-summary">
             <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page, selectedConfig) }}：{{ (score.score * 100).toFixed(1) }}%</li>

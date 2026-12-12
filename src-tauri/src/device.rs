@@ -1501,6 +1501,70 @@ impl DeviceManager {
         Ok(state.config.activity_configs.clone())
     }
 
+    /// Writes one activity configuration to a user-chosen file. The file holds only the
+    /// configuration itself; app-level settings such as ADB paths or devices stay local.
+    pub async fn export_activity_config(&self, id: &str, path: &Path) -> Result<(), AppError> {
+        let state = self.state.read().await;
+        let config = find_activity_config(&state.config.activity_configs, id)?;
+        let bytes = serde_json::to_vec_pretty(config).map_err(activity_export_error)?;
+        drop(state);
+        fs::write(path, bytes).map_err(activity_export_error)
+    }
+
+    /// Adds a configuration read from an exported file. It never replaces an existing one, so
+    /// a running session keeps its configuration untouched.
+    pub async fn import_activity_config(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<ActivityConfig>, AppError> {
+        let bytes = fs::read(path).map_err(|error| {
+            AppError::new(
+                "ACTIVITY_IMPORT_FAILED",
+                format!("无法读取配置文件：{error}"),
+                "请确认文件存在且可以读取",
+            )
+        })?;
+        let mut config = ActivityConfig::from_export(&bytes)?;
+        let mut state = self.state.write().await;
+        let existing = &state.config.activity_configs;
+        if existing
+            .iter()
+            .any(|item| item.id == config.id || item.name == config.name)
+        {
+            config.id = new_activity_config_id(existing);
+            config.name = unique_activity_config_name(existing, &config.name, "（导入）");
+        }
+        self.add_activity_config(&mut state, config)
+    }
+
+    /// Adds a copy of a saved configuration under a new id and a "副本" name.
+    pub async fn duplicate_activity_config(
+        &self,
+        id: &str,
+    ) -> Result<Vec<ActivityConfig>, AppError> {
+        let mut state = self.state.write().await;
+        let existing = &state.config.activity_configs;
+        let mut config = find_activity_config(existing, id)?.clone();
+        config.id = new_activity_config_id(existing);
+        config.name = unique_activity_config_name(existing, &config.name, " 副本");
+        self.add_activity_config(&mut state, config)
+    }
+
+    /// Appends a configuration with a fresh id. The active session is left alone: its
+    /// configuration and recognition revision do not change.
+    fn add_activity_config(
+        &self,
+        state: &mut RuntimeState,
+        config: ActivityConfig,
+    ) -> Result<Vec<ActivityConfig>, AppError> {
+        let mut stored = state.config.clone();
+        stored.activity_configs.push(config);
+        // Keep the in-memory list unchanged unless the file write succeeds.
+        self.save_config(&stored)?;
+        state.config = stored;
+        Ok(state.config.activity_configs.clone())
+    }
+
     pub async fn calibrate_activity_feature(
         &self,
         region: ActivityRect,
@@ -3503,6 +3567,58 @@ fn snapshot_from(state: &RuntimeState) -> AppState {
         activity_session: state.activity_session.clone(),
         device_discovery_warnings: state.device_discovery_warnings.clone(),
     }
+}
+
+fn find_activity_config<'a>(
+    configs: &'a [ActivityConfig],
+    id: &str,
+) -> Result<&'a ActivityConfig, AppError> {
+    configs.iter().find(|item| item.id == id).ok_or_else(|| {
+        AppError::new(
+            "ACTIVITY_CONFIG_NOT_FOUND",
+            "找不到该活动配置",
+            "请重新选择活动配置",
+        )
+    })
+}
+
+fn new_activity_config_id(configs: &[ActivityConfig]) -> String {
+    loop {
+        let value = rand::random::<u128>();
+        let hex = format!("{value:032x}");
+        let id = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
+        if configs.iter().all(|item| item.id != id) {
+            return id;
+        }
+    }
+}
+
+/// Appends `suffix` to `name`, then a counter when that name is also taken.
+fn unique_activity_config_name(configs: &[ActivityConfig], name: &str, suffix: &str) -> String {
+    let taken = |candidate: &str| configs.iter().any(|item| item.name == candidate);
+    let base = format!("{name}{suffix}");
+    if !taken(&base) {
+        return base;
+    }
+    (2..)
+        .map(|index| format!("{base} {index}"))
+        .find(|candidate| !taken(candidate))
+        .expect("an unused name exists")
+}
+
+fn activity_export_error(error: impl std::fmt::Display) -> AppError {
+    AppError::new(
+        "ACTIVITY_EXPORT_FAILED",
+        format!("无法导出活动配置：{error}"),
+        "请选择可写入的位置后重试",
+    )
 }
 
 fn config_write_error(error: impl std::fmt::Display) -> AppError {
@@ -11628,5 +11744,227 @@ mod tests {
             session.farming_loop.unwrap().ticket_verdict,
             Some(TicketVerdict::NotFull)
         );
+    }
+
+    fn config_manager(directory: &tempfile::TempDir) -> DeviceManager {
+        DeviceManager::with_runner(
+            directory.path().join("config.json"),
+            Arc::new(FakeRunner::with_outputs(Vec::new())),
+        )
+    }
+
+    #[tokio::test]
+    async fn exported_activity_config_holds_only_the_config_and_imports_unchanged() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = config_manager(&source_dir);
+        let original = ActivityConfig::example_for_test();
+        source.save_activity_config(original.clone()).await.unwrap();
+        let file = source_dir.path().join("export.json");
+        source
+            .export_activity_config("config", &file)
+            .await
+            .unwrap();
+
+        let exported: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let mut keys: Vec<_> = exported.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "clickDelay",
+                "exploration",
+                "frame",
+                "id",
+                "kind",
+                "knownPopups",
+                "matching",
+                "name",
+                "navigation",
+                "pressDuration",
+                "realmRaid",
+                "states",
+                "ticketGauge",
+                "version",
+            ]
+        );
+        let text = exported.to_string().to_lowercase();
+        for private in ["adb", "serial", "endpoint", "127.0.0.1", "png"] {
+            assert!(!text.contains(private), "export contains {private}");
+        }
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = config_manager(&target_dir);
+        let configs = target.import_activity_config(&file).await.unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&configs[0]).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        let stored = config_manager(&target_dir).load_config().unwrap();
+        assert_eq!(stored.activity_configs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn imports_and_copies_get_new_ids_and_never_replace_saved_configs() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        manager
+            .save_activity_config(ActivityConfig::example_for_test())
+            .await
+            .unwrap();
+        let file = directory.path().join("export.json");
+        manager
+            .export_activity_config("config", &file)
+            .await
+            .unwrap();
+
+        manager.import_activity_config(&file).await.unwrap();
+        manager.import_activity_config(&file).await.unwrap();
+        manager.duplicate_activity_config("config").await.unwrap();
+        let configs = manager.duplicate_activity_config("config").await.unwrap();
+
+        let names: Vec<_> = configs.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "test",
+                "test（导入）",
+                "test（导入） 2",
+                "test 副本",
+                "test 副本 2"
+            ]
+        );
+        let ids: std::collections::HashSet<_> =
+            configs.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(configs[0].id, "config");
+
+        // Either an id or a name clash alone is enough to get a new id and a suffix.
+        let exported: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for (name, id, field, value) in [
+            ("same-id", "config", "name", "另一个名称"),
+            ("same-name", "other-id", "id", "other-id"),
+        ] {
+            let mut variant = exported.clone();
+            variant[field] = value.into();
+            let path = directory.path().join(format!("{name}.json"));
+            std::fs::write(&path, variant.to_string()).unwrap();
+            let configs = manager.import_activity_config(&path).await.unwrap();
+            let added = configs.last().unwrap();
+            assert_ne!(added.id, id, "{name}");
+            assert!(added.name.contains("（导入）"), "{name}: {}", added.name);
+        }
+        assert!(
+            manager
+                .duplicate_activity_config("missing")
+                .await
+                .is_err_and(|error| error.code == "ACTIVITY_CONFIG_NOT_FOUND")
+        );
+    }
+
+    #[tokio::test]
+    async fn importing_during_a_running_session_leaves_the_session_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        manager
+            .save_activity_config(ActivityConfig::example_for_test())
+            .await
+            .unwrap();
+        let file = directory.path().join("export.json");
+        manager
+            .export_activity_config("config", &file)
+            .await
+            .unwrap();
+        let session = ActivitySession::start("config".into(), 1).unwrap();
+        let revision = {
+            let mut state = manager.state.write().await;
+            state.activity_session = session.clone();
+            state.config_revision
+        };
+
+        manager.import_activity_config(&file).await.unwrap();
+        manager.duplicate_activity_config("config").await.unwrap();
+
+        let state = manager.state.read().await;
+        assert_eq!(state.activity_session.status, session.status);
+        assert_eq!(state.activity_session.config_id, "config");
+        assert_eq!(state.config_revision, revision);
+    }
+
+    #[tokio::test]
+    async fn rejected_imports_explain_why_and_keep_saved_configs() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        manager
+            .save_activity_config(ActivityConfig::example_for_test())
+            .await
+            .unwrap();
+        let saved = std::fs::read(directory.path().join("config.json")).unwrap();
+        let valid = serde_json::to_value(ActivityConfig::example_for_test()).unwrap();
+        let mut unknown_version = valid.clone();
+        unknown_version["version"] = (crate::activity::ACTIVITY_CONFIG_VERSION + 1).into();
+        let mut missing_version = valid.clone();
+        missing_version.as_object_mut().unwrap().remove("version");
+        let mut missing_field = valid.clone();
+        missing_field.as_object_mut().unwrap().remove("states");
+        let mut out_of_bounds = valid.clone();
+        out_of_bounds["states"][0]["features"][0]["region"]["left"] = 5000.into();
+
+        let cases: [(&str, Vec<u8>, &str); 5] = [
+            ("broken", b"{not json".to_vec(), "ACTIVITY_IMPORT_INVALID"),
+            (
+                "unknown",
+                unknown_version.to_string().into_bytes(),
+                "ACTIVITY_CONFIG_VERSION",
+            ),
+            (
+                "no-version",
+                missing_version.to_string().into_bytes(),
+                "ACTIVITY_IMPORT_INVALID",
+            ),
+            (
+                "no-states",
+                missing_field.to_string().into_bytes(),
+                "ACTIVITY_IMPORT_INVALID",
+            ),
+            (
+                "bounds",
+                out_of_bounds.to_string().into_bytes(),
+                "ACTIVITY_REGION_INVALID",
+            ),
+        ];
+        for (name, bytes, code) in cases {
+            let file = directory.path().join(format!("{name}.json"));
+            std::fs::write(&file, bytes).unwrap();
+            let error = manager.import_activity_config(&file).await.unwrap_err();
+            assert_eq!(error.code, code, "{name}: {}", error.message);
+            assert!(!error.message.is_empty());
+        }
+        let missing = manager
+            .import_activity_config(&directory.path().join("absent.json"))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "ACTIVITY_IMPORT_FAILED");
+        assert_eq!(manager.state.read().await.config.activity_configs.len(), 1);
+        assert_eq!(
+            std::fs::read(directory.path().join("config.json")).unwrap(),
+            saved
+        );
+    }
+
+    #[tokio::test]
+    async fn version_one_files_are_upgraded_on_import() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        let mut legacy = serde_json::to_value(ActivityConfig::example_for_test()).unwrap();
+        legacy["version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("navigation");
+        let file = directory.path().join("legacy.json");
+        std::fs::write(&file, legacy.to_string()).unwrap();
+
+        let configs = manager.import_activity_config(&file).await.unwrap();
+        assert_eq!(configs[0].version, crate::activity::ACTIVITY_CONFIG_VERSION);
     }
 }
