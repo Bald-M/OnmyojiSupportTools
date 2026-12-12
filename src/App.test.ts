@@ -561,6 +561,30 @@ describe('desktop device workflow', () => {
     expect(device.resumeActivity).toHaveBeenCalledOnce()
   })
 
+  it('shows why a paused task cannot resume without offering confirmation', async () => {
+    device.getAppAppState.mockResolvedValueOnce({
+      ...readyState, activityConfigs: [activityConfig],
+      activitySession: { ...readyState.activitySession, configId: activityConfig.id, status: 'paused' },
+    })
+    const wrapper = mount(App)
+    await flushPromises()
+    for (const [reason, label] of [
+      ['检测到已知弹窗', '检测到已知弹窗'],
+      ['多个已知弹窗同时匹配，无法安全选择', '多个已知弹窗同时匹配'],
+      ['九宫格上的弹窗关闭区域与对手重叠', '关闭区域与对手重叠'],
+      ['lowConfidence', '页面识别置信度不足'],
+      ['ambiguous', '多个页面得分接近'],
+    ] as const) {
+      device.previewActivityRecognition.mockResolvedValueOnce({ matchedPage: null, matchedState: null, scores: [], reason })
+      await wrapper.findAll('button').find((item) => item.text() === '重新识别')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain(label)
+      expect(wrapper.text()).not.toContain('确认恢复')
+    }
+    expect(device.resumeActivity).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('discards resume confirmation when recognition fails, the frame or device changes, or the task stops', async () => {
     const other = { ...readyState.devices[0]!, serial: 'second-device' }
     const state = {
@@ -876,7 +900,13 @@ describe('desktop device workflow', () => {
     await wrapper.get('#jump-to').setValue('state:activityEntry')
     await button('设为跳转动作区域').trigger('click')
     await wrapper.get('#popup-scope').setValue(townKey)
+    let finishCalibration!: () => void
+    device.calibrateActivityFeature.mockImplementationOnce(() => new Promise((resolve) => {
+      finishCalibration = () => resolve({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(12) })
+    }))
     await button('添加弹窗识别区域').trigger('click')
+    await wrapper.get('#popup-name').setValue('另一条规则')
+    finishCalibration()
     await flushPromises()
     expect(wrapper.get('.calibration-summary').text()).toContain('跳转：町中 → 庭院探索入口')
     await button('保存配置').trigger('click')
@@ -890,6 +920,66 @@ describe('desktop device workflow', () => {
     expect(saved.navigation.edges).toEqual([{ from: { kind: 'custom', value: town.id }, to: { kind: 'state', value: 'activityEntry' }, action: { left: 100, top: 50, width: 200, height: 100 }, clickDelay: null, pressDuration: null }])
     expect(saved.knownPopups[0]?.page).toEqual({ kind: 'custom', value: town.id })
     expect(device.tapScreen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('uses the selected config for calibration previews and the paused config for resume', async () => {
+    const exploration: ActivityConfig = { ...activityConfig, id: 'exploration', kind: 'hardExploration' }
+    const raid: ActivityConfig = { ...activityConfig, id: 'raid', kind: 'realmRaid' }
+    device.getAppAppState.mockResolvedValueOnce({
+      ...readyState, activityConfigs: [exploration, raid],
+      activitySession: { ...readyState.activitySession, status: 'paused', configId: exploration.id },
+    })
+    const page = { kind: 'state', value: 'stageEntry' }
+    device.previewActivityRecognition.mockResolvedValue({ matchedPage: page, matchedState: page.value, scores: [{ page, score: 1 }], reason: null })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue(raid.id)
+    const click = async (name: string) => {
+      await wrapper.findAll('button').find((item) => item.text() === name)!.trigger('click')
+      await flushPromises()
+    }
+    await click('预览识别评分')
+    expect(device.previewActivityRecognition).toHaveBeenLastCalledWith(raid.id)
+    expect(wrapper.get('.status-bar').text()).toContain('探索地图结界突破入口')
+    expect(wrapper.text()).toContain('结果：探索地图结界突破入口')
+    await click('重新识别')
+    expect(device.previewActivityRecognition).toHaveBeenLastCalledWith(exploration.id)
+    expect(wrapper.get('.status-bar').text()).toContain('探索地图第 28 章入口')
+    wrapper.unmount()
+  })
+
+  it('limits an existing refresh confirmation to a raid refresh without redrawing its regions', async () => {
+    const popup = { name: '刷新确认', features: [], closeAction: { left: 1, top: 1, width: 4, height: 4 }, clickDelay: null, pressDuration: null, page: null }
+    const raid: ActivityConfig = { ...activityConfig, kind: 'realmRaid', knownPopups: [popup] }
+    const paused = {
+      ...readyState, activityConfigs: [raid],
+      activitySession: { ...readyState.activitySession, status: 'paused' as const, configId: raid.id },
+    }
+    device.getAppAppState.mockResolvedValue(paused)
+    const wrapper = mount(App)
+    await flushPromises()
+    const recognize = wrapper.findAll('button').find((item) => item.text() === '重新识别')!
+    await recognize.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('确认恢复')
+    expect(wrapper.get('#activity-config').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#activity-config').setValue(raid.id)
+    expect(wrapper.text()).not.toContain('确认恢复')
+    await wrapper.get('#popup-name').setValue(popup.name)
+    expect((wrapper.get('#popup-scope').element as HTMLSelectElement).value).toBe('')
+    await wrapper.get('#popup-scope').setValue('afterRaidRefresh')
+    await wrapper.get('#popup-name').setValue('公告')
+    await wrapper.get('#popup-name').setValue(popup.name)
+    expect((wrapper.get('#popup-scope').element as HTMLSelectElement).value).toBe('afterRaidRefresh')
+    expect(wrapper.get('.calibration-summary').text()).toContain('仅点击结界刷新后')
+    await wrapper.findAll('button').find((item) => item.text() === '保存配置')!.trigger('click')
+    await flushPromises()
+    const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(saved.knownPopups).toEqual([{ ...popup, page: { kind: 'afterRaidRefresh' } }])
+    expect(popup.page).toBeNull()
+    expect(device.tapScreen).not.toHaveBeenCalled()
+    expect(device.resumeActivity).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

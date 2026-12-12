@@ -47,7 +47,7 @@ import {
   type PreviewEnd,
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
-import type { ActivityConfig, ActivityKind, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageRef, PageState, PreviewFault, RecognitionResult, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
+import type { ActivityConfig, ActivityKind, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -107,7 +107,7 @@ const activityName = ref('结界突破')
 const newConfigKind = ref<'realmRaid' | 'hardExploration'>('realmRaid')
 const popupName = ref('悬赏邀请')
 const markerName = ref('普通目标')
-const popupScopeKey = ref('')
+const newPopupScopeKey = shallowRef('')
 const navigationPageName = ref('町中')
 const jumpFromKey = ref('')
 const jumpToKey = ref('')
@@ -183,6 +183,7 @@ const pageOptions = computed(() => {
   ]
   return pages.map((page) => ({ key: pageRefKey(page), page, label: pageRefLabel(page, draft) }))
 })
+const selectedConfig = computed(() => appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value) ?? null)
 const sessionConfig = computed(() => appState.value.activityConfigs.find((item) => item.id === (appState.value.activitySession.configId || selectedConfigId.value)) ?? null)
 function pageRefLabel(page: PageRef | null | undefined, config: ActivityConfig | null = sessionConfig.value): string {
   if (!page) return '—'
@@ -191,16 +192,34 @@ function pageRefLabel(page: PageRef | null | undefined, config: ActivityConfig |
 }
 // Jumps never start at or lead to battle and settlement pages.
 const jumpOptions = computed(() => pageOptions.value.filter((option) => option.page.kind === 'custom' || !['battling', 'reward', 'defeat'].includes(option.page.value)))
-// Show the saved scope of the popup being edited, so re-editing it keeps that scope.
-watch([popupName, draftConfig], () => {
-  const popup = draftConfig.value?.knownPopups.find((item) => item.name === popupName.value.trim())
-  popupScopeKey.value = popup?.page ? pageRefKey(popup.page) : ''
+// Existing rules edit the draft directly. A new rule has no owner until its first region is set.
+const editingPopup = computed(() => draftConfig.value?.knownPopups.find((item) => item.name === popupName.value.trim()))
+const refreshScopeLabel = '仅点击结界刷新后'
+watch([popupName, draftConfig], () => { newPopupScopeKey.value = '' })
+function popupScopeFromKey(key: string): PopupScope | null {
+  return key === 'afterRaidRefresh' ? { kind: 'afterRaidRefresh' } : pageFromKey(key)
+}
+function popupScopeLabel(scope: PopupScope | null, config: ActivityConfig): string {
+  if (!scope) return '全局'
+  return scope.kind === 'afterRaidRefresh' ? refreshScopeLabel : pageRefLabel(scope, config)
+}
+const popupScopeKey = computed({
+  get() {
+    const popup = editingPopup.value
+    if (!popup) return newPopupScopeKey.value
+    if (!popup.page) return ''
+    return popup.page.kind === 'afterRaidRefresh' ? popup.page.kind : pageRefKey(popup.page)
+  },
+  set(key: string) {
+    if (editingPopup.value) editingPopup.value.page = popupScopeFromKey(key)
+    else newPopupScopeKey.value = key
+  },
 })
 function pageFromKey(key: string): PageRef | null {
   return pageOptions.value.find((option) => option.key === key)?.page ?? null
 }
 // Hard exploration spends no raid tickets, so its run budget is larger than realm raid's 30.
-const maxTargetRuns = computed(() => appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value)?.kind === 'hardExploration' ? 200 : 30)
+const maxTargetRuns = computed(() => selectedConfig.value?.kind === 'hardExploration' ? 200 : 30)
 const loopExplorationConfigId = ref('')
 const loopRaidConfigId = ref('')
 const loopExplorationRuns = ref(30)
@@ -586,14 +605,22 @@ function addPauseCondition() {
   })
 }
 
+function ensurePopup(draft: ActivityConfig, name: string, rect: ActivityRect, page: PopupScope | null) {
+  const existing = draft.knownPopups.find((item) => item.name === name)
+  if (existing) return existing
+  const popup: ActivityConfig['knownPopups'][number] = {
+    name, features: [], closeAction: rect, clickDelay: null, pressDuration: null, page,
+  }
+  draft.knownPopups.push(popup)
+  return popup
+}
+
 function addPopupFeature() {
   const rect = selectedRect(); const draft = ensureDraft(); const name = popupName.value.trim()
   if (!rect || !draft || !name) { setStatus('error', '请输入弹窗名称并框选稳定识别区域。'); return }
+  const scope = popupScopeFromKey(popupScopeKey.value)
   void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
-    let popup = draft.knownPopups.find((item) => item.name === name)
-    if (!popup) { popup = { name, features: [], closeAction: rect, clickDelay: null, pressDuration: null, page: null }; draft.knownPopups.push(popup) }
-    popup.page = pageFromKey(popupScopeKey.value)
-    popup.features.push(feature)
+    ensurePopup(draft, name, rect, scope).features.push(feature)
     setStatus('success', `已为已知弹窗“${name}”添加识别区域。`)
   })
 }
@@ -601,10 +628,7 @@ function addPopupFeature() {
 function setPopupCloseAction() {
   const rect = selectedRect(); const draft = ensureDraft(); const name = popupName.value.trim()
   if (!rect || !draft || !name) { setStatus('error', '请输入弹窗名称并框选关闭区域。'); return }
-  let popup = draft.knownPopups.find((item) => item.name === name)
-  if (!popup) { popup = { name, features: [], closeAction: rect, clickDelay: null, pressDuration: null, page: null }; draft.knownPopups.push(popup) }
-  popup.page = pageFromKey(popupScopeKey.value)
-  popup.closeAction = rect
+  ensurePopup(draft, name, rect, popupScopeFromKey(popupScopeKey.value)).closeAction = rect
   setStatus('success', `已设置“${name}”的唯一关闭区域。`)
 }
 
@@ -685,7 +709,7 @@ function addNavigationPageFeature() {
 
 function removeNavigationPage(id: string) {
   const draft = draftConfig.value; if (!draft) return
-  const uses = (page: PageRef | null) => page?.kind === 'custom' && page.value === id
+  const uses = (page: PopupScope | null) => page?.kind === 'custom' && page.value === id
   draft.navigation.pages = draft.navigation.pages.filter((item) => item.id !== id)
   draft.navigation.edges = draft.navigation.edges.filter((edge) => !uses(edge.from) && !uses(edge.to))
   for (const popup of draft.knownPopups) if (uses(popup.page)) popup.page = null
@@ -739,8 +763,9 @@ function saveCalibration() {
 }
 
 function handleConfigSelection() {
-  const config = appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value)
+  const config = selectedConfig.value
   if (!config) return
+  resumePreview.value = null
   const draft = JSON.parse(JSON.stringify(config)) as ActivityConfig
   // Configs saved without the optional defeat page get an empty one so it can be calibrated.
   if (draft.kind === 'hardExploration' && !draft.states.some((item) => item.state === 'defeat')) draft.states.push({ state: 'defeat', features: [], action: null, clickDelay: null, pressDuration: null, requireStable: false })
@@ -784,7 +809,7 @@ function previewCalibration() {
   void runOperation('activity', () => previewActivityRecognition(configId), (result) => {
     if (configId !== selectedConfigId.value) return
     recognitionPreview.value = result
-    setStatus('neutral', result.matchedPage ? `唯一识别：${pageRefLabel(result.matchedPage)}` : `未产生动作建议：${result.reason}`)
+    setStatus('neutral', result.matchedPage ? `唯一识别：${pageRefLabel(result.matchedPage, selectedConfig.value)}` : `未产生动作建议：${result.reason}`)
   })
 }
 
@@ -877,7 +902,16 @@ function handleResumePreview() {
   void runOperation('activity', async () => {
     showScreenshot(await captureScreen())
     return previewActivityRecognition(appState.value.activitySession.configId)
-  }, (result) => { resumePreview.value = result; setStatus('neutral', result.matchedPage ? `当前识别：${pageRefLabel(result.matchedPage)}。请确认后恢复。` : '当前页面无法唯一识别，不能恢复。') })
+  }, (result) => {
+    resumePreview.value = result
+    if (result.matchedPage) {
+      setStatus('neutral', `当前识别：${pageRefLabel(result.matchedPage)}。请确认后恢复。`)
+      return
+    }
+    const reason = result.reason === 'lowConfidence' ? '页面识别置信度不足'
+      : result.reason === 'ambiguous' ? '多个页面得分接近' : result.reason || '当前页面无法唯一识别'
+    setStatus('neutral', `${reason}，不能恢复。`)
+  })
 }
 function handleResumeConfirm() {
   resumePreview.value = null
@@ -1581,9 +1615,10 @@ onBeforeUnmount(() => {
           <label v-if="draftConfig && selectedCalibrationState !== 'battling'" class="stable-toggle"><input type="checkbox" :checked="draftConfig.states.find((item) => item.state === selectedCalibrationState)?.requireStable ?? false" @change="setRequireStable" />动作前等待画面稳定（连续两帧识别区域不变，最多 10 秒）</label>
           <label for="popup-name">已知弹窗（可选）</label>
           <input id="popup-name" v-model="popupName" type="text" />
-          <label for="popup-scope">弹窗所属页面</label>
-          <select id="popup-scope" v-model="popupScopeKey">
+          <label for="popup-scope">弹窗适用范围</label>
+          <select id="popup-scope" v-model="popupScopeKey" :disabled="Boolean(busy)">
             <option value="">全局（任何页面）</option>
+            <option v-if="draftConfig?.kind === 'realmRaid'" value="afterRaidRefresh">{{ refreshScopeLabel }}</option>
             <option v-for="option in pageOptions" :key="option.key" :value="option.key">{{ option.label }}</option>
           </select>
           <div class="activity-actions">
@@ -1621,23 +1656,26 @@ onBeforeUnmount(() => {
             <li v-for="profile in draftConfig.states" :key="profile.state">{{ currentPageLabels[profile.state] }}：{{ profile.features.length }} 个识别区域<span v-if="profile.state === 'challenge' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.length || 0 }} / 9 个对手（{{ draftConfig.realmRaid?.opponents.filter(item => item.availableFeatures.length).length || 0 }} 个已设可挑战特征） · {{ draftConfig.realmRaid?.refresh.features.length ? '刷新门禁已设置' : '缺少刷新门禁' }} · {{ draftConfig.realmRaid?.progressRewards.length || 0 }} / 3 个奖励</span><span v-else-if="profile.state === 'opponent' && draftConfig.kind === 'realmRaid'"> · {{ draftConfig.realmRaid?.opponents.filter(item => item.detail?.action && item.detail.features.length >= 2).length || 0 }} / 9 个对手已校准进攻区域和 2+ 项门禁</span><span v-else-if="profile.state === 'chapterMap' && draftConfig.kind === 'hardExploration'"> · {{ draftConfig.exploration?.targets.length || 0 }} 个固定目标区域（{{ draftConfig.exploration?.targets.filter(item => item.features.length).length || 0 }} 个已设识别特征） · {{ draftConfig.exploration?.markers.length || 0 }} 个目标标志 · {{ draftConfig.exploration?.searchArea ? '搜索区域已设置' : '未设搜索区域' }} · {{ draftConfig.exploration?.chapterEnd?.action && draftConfig.exploration.chapterEnd.features.length ? '章节结束宝箱已设置' : '未设章节结束宝箱' }}</span><span v-else-if="profile.state === 'defeat' && draftConfig.kind === 'hardExploration'"> · 可选 · {{ profile.action ? '动作已设置' : '缺少动作' }}</span><span v-else-if="profile.state !== 'battling'"> · {{ profile.action ? '动作已设置' : '缺少动作' }}<template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'stageEntry'"> · {{ draftConfig.exploration?.chapterEntry.length ? '第 28 章入口门禁已设置' : '缺少第 28 章入口门禁' }}</template><template v-if="draftConfig.kind === 'hardExploration' && profile.state === 'chapterEntry'"> · {{ draftConfig.exploration?.chapterRequirements.length || 0 }} / 2+ 项章节门禁</template></span><span v-if="profile.requireStable"> · 等待稳定</span></li>
             <li v-for="page in draftConfig.navigation.pages" :key="page.id">导航页面“{{ page.name }}”：{{ page.features.length }} 个识别区域 <button class="button secondary" type="button" @click="removeNavigationPage(page.id)">删除</button></li>
             <li v-for="(edge, index) in draftConfig.navigation.edges" :key="`${pageRefKey(edge.from)}>${pageRefKey(edge.to)}`">跳转：{{ pageRefLabel(edge.from, draftConfig) }} → {{ pageRefLabel(edge.to, draftConfig) }} <button class="button secondary" type="button" @click="removeNavigationJump(index)">删除</button></li>
-            <li v-for="popup in draftConfig.knownPopups" :key="popup.name">弹窗“{{ popup.name }}”：{{ popup.page ? pageRefLabel(popup.page, draftConfig) : '全局' }}</li>
+            <li v-for="popup in draftConfig.knownPopups" :key="popup.name">弹窗“{{ popup.name }}”：{{ popupScopeLabel(popup.page, draftConfig) }}</li>
           </ul>
         </div>
         <div class="activity-card">
           <h3>任务控制</h3>
           <label for="activity-config">活动配置</label>
-          <select id="activity-config" v-model="selectedConfigId" :disabled="appState.activitySession.status !== 'idle'" @change="handleConfigSelection">
+          <select id="activity-config" v-model="selectedConfigId" :disabled="Boolean(busy) || !['idle', 'paused'].includes(appState.activitySession.status)" @change="handleConfigSelection">
             <option value="" disabled>选择已保存配置</option>
             <option v-for="config in appState.activityConfigs" :key="config.id" :value="config.id">{{ config.name }}</option>
           </select>
+          <p v-if="appState.activitySession.status === 'paused' && sessionConfig" class="safety-note">
+            暂停时选择配置只用于校准。重新识别和恢复仍使用“{{ sessionConfig.name }}”。
+          </p>
           <div class="activity-actions">
             <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="previewCalibration">预览识别评分</button>
             <button class="button secondary" type="button" :disabled="!selectedConfigId || appState.activitySession.status !== 'idle' || Boolean(busy)" @click="deleteCalibration">删除配置</button>
           </div>
           <ul v-if="recognitionPreview" class="calibration-summary">
-            <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page) }}：{{ (score.score * 100).toFixed(1) }}%</li>
-            <li>结果：{{ recognitionPreview.matchedPage ? pageRefLabel(recognitionPreview.matchedPage) : recognitionPreview.reason }}</li>
+            <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page, selectedConfig) }}：{{ (score.score * 100).toFixed(1) }}%</li>
+            <li>结果：{{ recognitionPreview.matchedPage ? pageRefLabel(recognitionPreview.matchedPage, selectedConfig) : recognitionPreview.reason }}</li>
             <li v-if="explorationPreview">
               单帧预览（不会点击） · {{ explorationPreview.label }}
               <span v-if="explorationPreview.region"> · 左上角 ({{ explorationPreview.region.left }}, {{ explorationPreview.region.top }})，尺寸 {{ explorationPreview.region.width }} × {{ explorationPreview.region.height }} 像素</span>

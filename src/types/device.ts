@@ -45,6 +45,7 @@ export interface VisualFeature { region: ActivityRect; signature: number[] }
 export interface FeatureAction { features: VisualFeature[]; action: ActivityRect | null }
 export interface RealmRaidOpponent { availableFeatures: VisualFeature[]; action: ActivityRect; detail?: FeatureAction | null }
 export type PageRef = { kind: 'state'; value: PageState } | { kind: 'custom'; value: string }
+export type PopupScope = PageRef | { kind: 'afterRaidRefresh' }
 export type TimingOverride = { minimumMs: number; maximumMs: number } | null
 export interface NavigationPage { id: string; name: string; features: VisualFeature[] }
 export interface NavigationEdge { from: PageRef; to: PageRef; action: ActivityRect; clickDelay: TimingOverride; pressDuration: TimingOverride }
@@ -56,7 +57,7 @@ export interface ActivityConfig {
   kind: ActivityKind
   frame: { width: number; height: number; orientation: 'landscape' | 'portrait' }
   states: StateProfile[]
-  knownPopups: { name: string; features: VisualFeature[]; closeAction: ActivityRect; clickDelay: { minimumMs: number; maximumMs: number } | null; pressDuration: { minimumMs: number; maximumMs: number } | null; page: PageRef | null }[]
+  knownPopups: { name: string; features: VisualFeature[]; closeAction: ActivityRect; clickDelay: { minimumMs: number; maximumMs: number } | null; pressDuration: { minimumMs: number; maximumMs: number } | null; page: PopupScope | null }[]
   matching: { threshold: number; minimumMargin: number }
   clickDelay: { minimumMs: number; maximumMs: number }
   pressDuration: { minimumMs: number; maximumMs: number }
