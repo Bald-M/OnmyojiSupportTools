@@ -563,6 +563,9 @@ pub struct DeviceManager {
     bundled_adb_integrity: BundledAdbIntegrity,
     bundled_server_port: u16,
     bundled_server_owned: Mutex<bool>,
+    // Hold a read guard from final click validation through ADB dispatch. Shutdown
+    // waits for dispatched input before it tears down the owned server.
+    input_closed: RwLock<bool>,
     server_probe: Arc<dyn AdbServerProbe>,
     scrcpy_server_path: Option<PathBuf>,
     state: Arc<RwLock<RuntimeState>>,
@@ -667,6 +670,7 @@ impl DeviceManager {
             bundled_adb_integrity,
             bundled_server_port,
             bundled_server_owned: Mutex::new(false),
+            input_closed: RwLock::new(false),
             server_probe,
             scrcpy_server_path: None,
             state: Arc::new(RwLock::new(RuntimeState::default())),
@@ -1211,7 +1215,15 @@ impl DeviceManager {
         self.activity_runtime
             .sleep(Duration::from_millis(delay_ms))
             .await;
-        diagnostics::step("post_delay_validation", async {
+        let input_closed = self.input_closed.read().await;
+        if *input_closed {
+            return Err(AppError::new(
+                "CLICK_CANCELLED",
+                "应用正在退出，点击已取消",
+                "请重新打开应用",
+            ));
+        }
+        let validate = || async {
             let state = self.state.read().await;
             let valid = state.click_generation == generation
                 && state.active_device_serial.as_deref() == Some(&serial)
@@ -1226,12 +1238,14 @@ impl DeviceManager {
                 ));
             }
             Ok(())
-        })
-        .await?;
+        };
+        diagnostics::step("post_delay_validation", validate()).await?;
         let x = final_point.x.to_string();
         let y = final_point.y.to_string();
         let duration = press_duration_ms.to_string();
         self.ensure_bundled_server(&adb).await?;
+        // Server preparation can yield while shutdown cancels the current generation.
+        validate().await?;
         let args = self.adb_args(
             &adb,
             &[
@@ -1239,6 +1253,7 @@ impl DeviceManager {
             ],
         );
         let output = self.runner.run(&adb, &args, ADB_TIMEOUT).await?;
+        drop(input_closed);
         ensure_success(
             output.success,
             &output.stdout,
@@ -2963,6 +2978,8 @@ impl DeviceManager {
     }
 
     pub async fn shutdown(&self) -> Result<(), AppError> {
+        self.stop_activity().await;
+        *self.input_closed.write().await = true;
         diagnostics::step("bundled_server_shutdown", async {
             self.preview.stop().await;
             let mut owned = self.bundled_server_owned.lock().await;
@@ -9354,6 +9371,47 @@ mod tests {
             crate::activity::ACTIVITY_CONFIG_VERSION
         );
         stored.activity_configs[0].validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_a_pending_navigation_click() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut jump = navigation_jump(custom("town"), entry());
+        jump.click_delay = Some(TimingRange {
+            minimum_ms: 300,
+            maximum_ms: 300,
+        });
+        let config = navigation_config(&[("town", 120)], vec![jump]);
+        let (manager, runner) =
+            navigation_session(&directory, config, vec![frame(gray_png(120)), tap()], None).await;
+        let (advanced, shutdown) = tokio::join!(biased;
+            manager.advance_activity(),
+            manager.shutdown(),
+        );
+        shutdown.unwrap();
+        assert_eq!(swipe_count(&runner).await, 0);
+        assert_eq!(advanced.unwrap().status, TaskStatus::Idle);
+    }
+
+    #[tokio::test]
+    async fn shutdown_rejects_new_manual_clicks_even_with_a_valid_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = navigation_config(
+            &[("town", 120)],
+            vec![navigation_jump(custom("town"), entry())],
+        );
+        let (manager, runner) = navigation_session(
+            &directory,
+            config,
+            vec![frame(gray_png(120)), tap()],
+            Some(Arc::new(FakeActivityRuntime::new(42))),
+        )
+        .await;
+        manager.capture_screen().await.unwrap();
+        manager.shutdown().await.unwrap();
+        let error = manager.tap_screen(Point { x: 1, y: 1 }).await.unwrap_err();
+        assert_eq!(error.code, "CLICK_CANCELLED");
+        assert_eq!(swipe_count(&runner).await, 0);
     }
 
     #[tokio::test]
