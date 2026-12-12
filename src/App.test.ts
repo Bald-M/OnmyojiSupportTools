@@ -846,6 +846,30 @@ describe('desktop device workflow', () => {
     wrapper.unmount()
   })
 
+  it('shows the calibration hint for the current page and switches it with the page and activity kind', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+    const hint = () => wrapper.get('[data-testid="page-hint"]')
+
+    await wrapper.get('#calibration-state').setValue('opponent')
+    expect(hint().text()).toContain('被压暗的标题')
+    expect(hint().text()).toContain('“消耗 1”')
+    expect(hint().find('details').exists()).toBe(true)
+    await wrapper.get('#calibration-state').setValue('challenge')
+    expect(hint().text()).toContain('“可挑战”')
+    expect(hint().text()).not.toContain('被压暗的标题')
+
+    await wrapper.get('#activity-kind').setValue('hardExploration')
+    await wrapper.get('#calibration-state').setValue('reward')
+    expect(hint().text()).toContain('不要只框“点击屏幕继续”')
+    await wrapper.get('#calibration-state').setValue('chapterMap')
+    expect(hint().text()).toContain('添加目标标志')
+    expect(hint().findAll('li').length).toBeLessThanOrEqual(3)
+
+    expect(wrapper.get('[data-testid="ticket-gauge-hint"]').text()).toContain('不要带上“/30”')
+    wrapper.unmount()
+  })
+
   it('starts new calibration with all eight realm-raid states, then loads and manages a generic config', async () => {
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
     device.previewActivityRecognition.mockResolvedValueOnce({ matchedPage: null, matchedState: null, scores: pageStates.map((state) => ({ page: { kind: 'state' as const, value: state }, score: 0.5 })), reason: 'ambiguous' })

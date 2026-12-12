@@ -15,6 +15,7 @@ import {
 import { confirm, open, save } from '@tauri-apps/plugin-dialog'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 
+import { pageCalibrationHint, ticketGaugeHint } from './lib/calibration-hints'
 import { calculateContainedImageRect, mapClientPointToImage } from './lib/coordinates'
 import {
   captureScreen,
@@ -172,6 +173,7 @@ const draftKind = computed(() => draftConfig.value?.kind ?? newConfigKind.value)
 const calibrationStates = computed(() => ({ generic: genericStates, realmRaid: realmRaidStates, hardExploration: explorationStates })[draftKind.value])
 const labelsFor = (kind: ActivityKind | undefined): Record<PageState, string> => kind === 'hardExploration' ? { ...pageLabels, stageEntry: '探索地图第 28 章入口' } : pageLabels
 const currentPageLabels = computed(() => labelsFor(draftKind.value))
+const currentPageHint = computed(() => pageCalibrationHint(draftKind.value, selectedCalibrationState.value))
 const pageRefKey = (page: PageRef) => `${page.kind}:${page.value}`
 // Every calibrated page of the draft: flow page states first, then navigation-only pages.
 const pageOptions = computed(() => {
@@ -1577,8 +1579,10 @@ onBeforeUnmount(() => {
             <option v-for="state in calibrationStates" :key="state" :value="state">{{ currentPageLabels[state] }}</option>
           </select>
           <p class="safety-note">先刷新截图并框选稳定区域。特征只有 4×4 色彩统计，无法还原画面。</p>
-          <p v-if="draftConfig?.kind === 'hardExploration' && selectedCalibrationState === 'reward'" class="safety-note">请框选只在胜利结算出现的内容（如掉落图标），避免失败页被识别为胜利。</p>
-          <p v-if="draftConfig?.kind === 'realmRaid' && selectedCalibrationState === 'opponent'" class="safety-note">详情面板会贴着被点的对手弹出：识别区域请选与面板位置无关的内容（如被压暗的标题）；再逐个点开九个对手，为每个对手设置进攻区域并添加目标详情和消耗 1 两项门禁。</p>
+          <div v-if="currentPageHint" class="calibration-hint" data-testid="page-hint">
+            <ul><li v-for="point in currentPageHint.points" :key="point">{{ point }}</li></ul>
+            <details v-if="currentPageHint.details"><summary>详细说明</summary><p>{{ currentPageHint.details }}</p></details>
+          </div>
           <div class="activity-actions">
             <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addCalibrationFeature">添加识别区域</button>
             <button v-if="!['battling', 'challenge', 'chapterMap'].includes(selectedCalibrationState) && !(selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid')" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setCalibrationAction">设为动作区域</button>
@@ -1738,7 +1742,10 @@ onBeforeUnmount(() => {
         </div>
         <div class="activity-card">
           <h3>挑战券门禁</h3>
-          <p class="safety-note">只读判定挑战券是否已满（30/30），不读出具体张数，也不切换任务。券数显示在不同页面位置不同，请按页面分别校准；每个页面都要在 29/30 和 30/30 时各记录一次读数。</p>
+          <div class="calibration-hint" data-testid="ticket-gauge-hint">
+            <ul><li v-for="point in ticketGaugeHint.points" :key="point">{{ point }}</li></ul>
+            <details><summary>详细说明</summary><p>{{ ticketGaugeHint.details }}</p></details>
+          </div>
           <label for="gauge-source">来源页面</label>
           <input id="gauge-source" v-model="gaugeSourceName" type="text" />
           <div class="activity-actions">
@@ -1748,7 +1755,6 @@ onBeforeUnmount(() => {
             <button class="button secondary" type="button" :disabled="!hasVisualFrame || Boolean(busy)" @click="recordGaugeReading('full')">记录 30/30 读数</button>
             <button class="button secondary" type="button" :disabled="!hasVisualFrame || Boolean(busy)" @click="recordGaugeReading('otherCounts')">记录其他张数读数</button>
           </div>
-          <p class="safety-note">读数区域只框券数数字；第二次记录自动沿用第一次的区域。20/30、10/30 等与 30/30 只差一位数字的张数在 4×4 特征下可能接近满额，建议在这些张数时各点一次“记录其他张数读数”，满额判定会避开它们。校准后点“保存配置”。</p>
           <ul v-if="draftConfig?.ticketGauge?.sources.length" class="calibration-summary">
             <li v-for="source in draftConfig.ticketGauge.sources" :key="source.name">
               {{ source.name }}：{{ source.pageFeatures.length }} 个页面特征 · {{ source.anchorFeatures.length }} 个锚点 · 29/30 {{ source.oneBelowFull ? '已记录' : '未记录' }} · 30/30 {{ source.full ? '已记录' : '未记录' }} · 其他张数 {{ source.otherCounts.length }} 个
