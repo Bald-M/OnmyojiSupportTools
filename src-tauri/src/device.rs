@@ -2219,11 +2219,6 @@ impl DeviceManager {
             // attack button and requirements; use the opponent tapped last in this round.
             let tapped = {
                 let state = self.state.read().await;
-                // After the attack tap the panel fades out over a few frames that still match
-                // this page; wait for the next page instead of checking those frames again.
-                if state.activity_session.last_safe_action == Some(SafeAction::Page(page)) {
-                    return Ok(state.activity_session.clone());
-                }
                 state.activity_session.attempted_opponents.last().copied()
             };
             let Some(detail) = tapped
@@ -5953,7 +5948,6 @@ mod tests {
             success(""),
             success_bytes(&pages[3].1),
             success(""),
-            success_bytes(&pages[3].1),
         ]));
         let manager = DeviceManager::with_runner(
             directory.path().join("realm-opponent-detail.json"),
@@ -5991,31 +5985,6 @@ mod tests {
         // Opponent 5's card, then the attack button of opponent 5's own detail panel.
         assert!(taps[2].windows(3).any(|items| items == ["swipe", "5", "2"]));
         assert!(taps[3].windows(3).any(|items| items == ["swipe", "5", "4"]));
-
-        // The panel fades out after the attack tap: frames still match the opponent page but no
-        // longer pass the detail check. They are waited out, never paused on or tapped again.
-        {
-            let mut state = manager.state.write().await;
-            let fading = &mut state.config.activity_configs[0];
-            for opponent in &mut fading.realm_raid.as_mut().unwrap().opponents {
-                opponent.detail.as_mut().unwrap().features =
-                    vec![whole_frame_feature(&pages[6].1); 2];
-            }
-        }
-        let session = manager.advance_activity().await.unwrap();
-        assert_ne!(
-            session.status,
-            TaskStatus::Paused,
-            "{:?}",
-            session.pause_reason
-        );
-        let swipes = runner
-            .calls()
-            .await
-            .into_iter()
-            .filter(|args| args.iter().any(|arg| arg == "swipe"))
-            .count();
-        assert_eq!(swipes, 4);
     }
 
     #[tokio::test]
