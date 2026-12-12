@@ -6309,6 +6309,11 @@ mod tests {
             Some(PageState::Opponent)
         );
 
+        // The dimmed grid alone, with a panel that matches no opponent's gates, is not enough.
+        let wrong_panel = frame([[60, 48, 36], [28, 22, 16]], [150, 110, 70]);
+        let result = crate::activity::recognize(&wrong_panel, &config).unwrap();
+        assert_eq!(result.matched_state, None, "scores: {:?}", result.scores);
+
         let other_popup = frame([[40, 38, 44], [40, 38, 44]], [150, 110, 70]);
         let result = crate::activity::recognize(&other_popup, &config).unwrap();
         assert_eq!(result.matched_state, None, "scores: {:?}", result.scores);

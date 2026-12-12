@@ -1370,11 +1370,7 @@ fn opponent_panel_anchor(
     image: &image::DynamicImage,
     config: &ActivityConfig,
 ) -> Result<Option<f32>, AppError> {
-    let Some(realm_raid) = config
-        .realm_raid
-        .as_ref()
-        .filter(|_| config.kind == ActivityKind::RealmRaid)
-    else {
+    let Some(realm_raid) = &config.realm_raid else {
         return Ok(None);
     };
     let mut best = 0.0f32;
