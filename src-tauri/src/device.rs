@@ -583,6 +583,14 @@ impl RuntimeState {
         self.chapter_map_retried = false;
     }
 
+    fn within_battle_grace(&self, now: tokio::time::Instant) -> bool {
+        self.activity_session.current_state == Some(crate::activity::PageState::Battling)
+            && self.activity_session.navigation.is_none()
+            && self
+                .unexpected_since
+                .is_none_or(|since| now.saturating_duration_since(since) < TRANSITION_GRACE)
+    }
+
     fn input_generation(&self) -> InputGeneration {
         InputGeneration {
             click: self.click_generation,
@@ -1985,13 +1993,23 @@ impl DeviceManager {
         };
         drop(state);
         let recognition = recognize(&bytes, &config)?;
-        let popup_pages = self
-            .state
-            .read()
-            .await
-            .activity_session
-            .popup_pages(recognition.matched_page.as_ref());
-        let matched = recognize_popup(&bytes, &config, &popup_pages)?;
+        let (popup_pages, within_battle_grace) = {
+            let state = self.state.read().await;
+            let session = &state.activity_session;
+            // A battle effect can match both a different page and its popup. Only a
+            // valid transition out of battle may grant the next page a close action.
+            let within_grace = state.within_battle_grace(self.activity_runtime.now());
+            let battle_ended = recognition
+                .matched_state
+                .is_some_and(|page| transition_allowed(config.kind, session.current_state, page));
+            let pages = (!within_grace || battle_ended)
+                .then(|| session.popup_pages(recognition.matched_page.as_ref()));
+            (pages, within_grace)
+        };
+        let matched = match popup_pages {
+            Some(pages) => recognize_popup(&bytes, &config, &pages)?,
+            None => PopupMatch::Clear,
+        };
         let popup = {
             let mut state = self.state.write().await;
             if !state.accepts_step_result(&config_id, generation) {
@@ -2143,7 +2161,14 @@ impl DeviceManager {
             }
         }
         let page = match self
-            .navigate_activity(&config, &bytes, recognized, &mut previous_wait, generation)
+            .navigate_activity(
+                &config,
+                &bytes,
+                recognized,
+                &mut previous_wait,
+                generation,
+                within_battle_grace,
+            )
             .await?
         {
             NavigationOutcome::Proceed(page) => page,
@@ -2722,6 +2747,7 @@ impl DeviceManager {
         recognized: PageRef,
         previous_wait: &mut Option<StableWait>,
         generation: InputGeneration,
+        within_battle_grace: bool,
     ) -> Result<NavigationOutcome, AppError> {
         let config_id = config.id.clone();
         let edge = {
@@ -2731,21 +2757,13 @@ impl DeviceManager {
                     state.activity_session.clone(),
                 )));
             }
+            let now = self.activity_runtime.now();
             let RuntimeState {
                 activity_session: session,
                 navigation_deadline,
                 unexpected_since,
                 ..
             } = &mut *state;
-            session.current_page = Some(recognized.clone());
-            let now = self.activity_runtime.now();
-            // Battle effects can briefly look like another page; within the transition grace
-            // such a page neither starts a return nor receives input.
-            let within_battle_grace = session.current_state
-                == Some(crate::activity::PageState::Battling)
-                && session.navigation.is_none()
-                && unexpected_since
-                    .is_none_or(|since| now.saturating_duration_since(since) < TRANSITION_GRACE);
             // Exploration that reaches the explore map other than by entering it from the
             // checkpoint (for example after the user closed the chapter popup while paused)
             // reads the tickets there before entering the chapter again.
@@ -2791,20 +2809,21 @@ impl DeviceManager {
                     *navigation_deadline = None;
                 }
             }
-            if in_flow {
-                *unexpected_since = None;
-                let PageRef::State(page) = recognized else {
-                    unreachable!("only page states belong to the activity flow")
-                };
-                return Ok(NavigationOutcome::Proceed(page));
-            }
-            if within_battle_grace {
+            if within_battle_grace && !in_flow {
                 unexpected_since.get_or_insert(now);
                 session.last_event = Some(TaskEvent {
                     kind: "waitingForTransition".into(),
                     detail: "战斗中识别到非预期页面".into(),
                 });
                 return Ok(NavigationOutcome::Done(Box::new(session.clone())));
+            }
+            session.current_page = Some(recognized.clone());
+            if in_flow {
+                *unexpected_since = None;
+                let PageRef::State(page) = recognized else {
+                    unreachable!("only page states belong to the activity flow")
+                };
+                return Ok(NavigationOutcome::Proceed(page));
             }
             let steps = session
                 .navigation
@@ -10118,6 +10137,16 @@ mod tests {
     #[tokio::test]
     async fn farming_loop_keeps_exploring_when_a_battle_frame_looks_like_the_explore_map() {
         let below = || explore_map(TICKETS_ONE_BELOW);
+        let full = explore_map(TICKETS_AT_CAP);
+        let mut config = loop_exploration_config();
+        config.known_popups.push(KnownPopup {
+            name: "map-only".into(),
+            features: vec![extract_feature(&full, loop_rect(0, 8, 16, 8)).unwrap()],
+            close_action: loop_rect(0, 1, 4, 4),
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::StageEntry)),
+        });
         let script = vec![
             (below(), false),
             (below(), false),
@@ -10126,13 +10155,14 @@ mod tests {
             (chapter_map(Some((2, 2)), false), true),
             (exploration_page(PageState::BattleReady), true),
             (exploration_page(PageState::Battling), false),
-            // A battle effect briefly recognized as the explore map is not a return to it.
-            (below(), false),
+            // Two matching overlays on a false map must not trigger a popup tap in battle.
+            (full.clone(), false),
+            (full, false),
             (exploration_page(PageState::Battling), false),
             (exploration_page(PageState::Reward), true),
         ];
 
-        let session = run_loop_script(2, 1, &script).await;
+        let session = run_loop_with_config(config, 2, 1, &script).await;
 
         assert_ne!(session.status, TaskStatus::Paused);
         assert_eq!(session.return_to, None);
