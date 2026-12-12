@@ -6,6 +6,8 @@
 
 ### Summary
 
+绘卷循环的完整往返和碎片掉落仍待实机核实，详见 [Windows 验收记录](docs/qa/issue-40/README.md)（#40）。
+
 将原有 Koa/Vue 工作区整体改造为 Windows-first 的 Rust、Tauri 2、Vue 3 单体桌面应用。当前版本号为 `0.1.0`，但尚未打标签或公开发布，以下内容均保留在 Unreleased。
 
 ### Added
