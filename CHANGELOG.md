@@ -6,7 +6,7 @@
 
 ### Summary
 
-绘卷循环的完整往返和碎片掉落仍待实机核实，详见 [Windows 验收记录](docs/qa/issue-40/README.md)（#40）。
+绘卷循环在 Windows 实机上经人工补录未满券样本并恢复后，完成了 3 次困难第 28 章探索结算，达到上限后自动结束。满券切换、突破返回和碎片掉落仍待核实，详见 [Windows 验收记录](docs/qa/issue-40/README.md)（#40）。
 
 将原有 Koa/Vue 工作区整体改造为 Windows-first 的 Rust、Tauri 2、Vue 3 单体桌面应用。当前版本号为 `0.1.0`，但尚未打标签或公开发布，以下内容均保留在 Unreleased。
 
