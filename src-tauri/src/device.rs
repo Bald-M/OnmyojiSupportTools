@@ -542,6 +542,24 @@ impl RuntimeState {
             .code = Some(code);
     }
 
+    fn expired_deadline(&self, now: tokio::time::Instant) -> Option<&'static str> {
+        if self.loop_deadline.is_some_and(|deadline| now >= deadline) {
+            Some("绘卷循环已达到总时长上限")
+        } else if self
+            .navigation_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            Some("页面跳转总耗时超过安全上限")
+        } else if self
+            .activity_deadline
+            .is_some_and(|deadline| now >= deadline)
+        {
+            Some("等待页面状态转换超时")
+        } else {
+            None
+        }
+    }
+
     fn pause_and_cancel_input(&mut self, reason: &str) {
         self.click_generation = self.click_generation.wrapping_add(1);
         self.pause_activity_session(reason);
@@ -1161,10 +1179,13 @@ impl DeviceManager {
     }
 
     pub async fn capture_screen(&self) -> Result<Vec<u8>, AppError> {
-        self.capture_frame(None).await
+        self.capture_frame(None).await.map(|(bytes, _)| bytes)
     }
 
-    async fn capture_frame(&self, activity_generation: Option<u64>) -> Result<Vec<u8>, AppError> {
+    async fn capture_frame(
+        &self,
+        activity_generation: Option<u64>,
+    ) -> Result<(Vec<u8>, u64), AppError> {
         let (adb, serial) =
             diagnostics::step("active_device", self.active_command_context()).await?;
         self.ensure_bundled_server(&adb).await?;
@@ -1206,7 +1227,10 @@ impl DeviceManager {
         state.last_frame_bytes = Some(output.stdout.clone());
         state.frame_generation = state.frame_generation.wrapping_add(1);
         state.frame_instant = Some(self.activity_runtime.now());
-        Ok(output.stdout)
+        // Bind the entire recognition step to this frame. A replacement capture invalidates
+        // its actions even before the tap delay starts or if both timestamps are identical.
+        state.click_generation = state.click_generation.wrapping_add(1);
+        Ok((output.stdout, state.click_generation))
     }
 
     pub async fn tap_screen<T: Into<ClickTarget>>(
@@ -1316,19 +1340,12 @@ impl DeviceManager {
                     "设备、截图或点击配置已变化",
                 ));
             }
-            // Either the click delay or server preparation can outlast the loop budget.
+            // The click delay or server preparation can outlast any active deadline.
             if activity_generation.is_some()
-                && state
-                    .loop_deadline
-                    .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
+                && let Some(reason) = state.expired_deadline(self.activity_runtime.now())
             {
-                let reason = "绘卷循环已达到总时长上限";
                 state.pause_and_cancel_input(reason);
-                return Err(AppError::new(
-                    "CLICK_CANCELLED",
-                    reason,
-                    "请停止后重新开始循环",
-                ));
+                return Err(AppError::new("CLICK_CANCELLED", reason, "请检查任务状态"));
             }
             Ok(())
         };
@@ -1708,7 +1725,7 @@ impl DeviceManager {
                 "请停止后重新开始循环",
             ));
         }
-        let bytes = self.capture_frame(Some(generation)).await?;
+        let (bytes, generation) = self.capture_frame(Some(generation)).await?;
         let config = {
             let state = self.state.read().await;
             state
@@ -1763,6 +1780,16 @@ impl DeviceManager {
             resumed.last_safe_action = None;
         }
         resumed.navigation = None;
+        // The user may have changed the ticket count while paused on the same map.
+        if page == PageRef::State(crate::activity::PageState::StageEntry)
+            && resumed.current_state == Some(crate::activity::PageState::StageEntry)
+            && resumed
+                .farming_loop
+                .as_ref()
+                .is_some_and(|progress| progress.phase == LoopPhase::Exploration)
+        {
+            resumed.return_to = resumed.current_state;
+        }
         match page {
             PageRef::State(state)
                 if resumed.current_state == Some(state) || resumed.return_to == Some(state) => {}
@@ -1830,56 +1857,30 @@ impl DeviceManager {
     }
 
     async fn advance_activity_step(&self) -> Result<ActivitySession, AppError> {
-        let (config_id, status, waiting_for_tickets, generation) = {
-            let state = self.state.read().await;
+        let (config_id, waiting_for_tickets, generation, mut previous_wait, previous_popup) = {
+            let mut state = self.state.write().await;
+            if matches!(
+                state.activity_session.status,
+                TaskStatus::Idle | TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed
+            ) {
+                return Err(AppError::new(
+                    "ACTIVITY_NOT_RUNNING",
+                    "活动任务当前未运行",
+                    "请开始任务或确认恢复",
+                ));
+            }
+            if let Some(reason) = state.expired_deadline(self.activity_runtime.now()) {
+                state.pause_and_cancel_input(reason);
+                return Ok(state.activity_session.clone());
+            }
+            // Only the immediately preceding poll's sample may be compared.
             (
                 state.activity_session.config_id.clone(),
-                state.activity_session.status,
                 state.ticket_waits > 0,
                 state.click_generation,
+                state.stable_wait.take(),
+                state.pending_popup.take(),
             )
-        };
-        if matches!(
-            status,
-            TaskStatus::Idle | TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed
-        ) {
-            return Err(AppError::new(
-                "ACTIVITY_NOT_RUNNING",
-                "活动任务当前未运行",
-                "请开始任务或确认恢复",
-            ));
-        }
-        let (step_expired, navigation_expired) = {
-            let state = self.state.read().await;
-            let now = self.activity_runtime.now();
-            (
-                state
-                    .activity_deadline
-                    .is_some_and(|deadline| now >= deadline),
-                state
-                    .navigation_deadline
-                    .is_some_and(|deadline| now >= deadline),
-            )
-        };
-        let loop_expired = {
-            let state = self.state.read().await;
-            state
-                .loop_deadline
-                .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
-        };
-        if loop_expired {
-            return Ok(self.pause_activity("绘卷循环已达到总时长上限").await);
-        }
-        if navigation_expired {
-            return Ok(self.pause_activity("页面跳转总耗时超过安全上限").await);
-        }
-        if step_expired {
-            return Ok(self.pause_activity("等待页面状态转换超时").await);
-        }
-        // Only the immediately preceding poll's sample may be compared; any other path drops it.
-        let (mut previous_wait, previous_popup) = {
-            let mut state = self.state.write().await;
-            (state.stable_wait.take(), state.pending_popup.take())
         };
         let config = {
             let state = self.state.read().await;
@@ -1895,16 +1896,19 @@ impl DeviceManager {
         };
         // Black or mismatched frames are invalid captures: they share the bounded
         // retry and never reach popup checks, recognition or input.
-        let captured = self
-            .capture_frame(Some(generation))
-            .await
-            .and_then(|bytes| {
-                let (width, height) = validate_png(&bytes)?;
-                ensure_frame_matches(width, height, config.frame)?;
-                Ok(bytes)
-            });
+        let captured = self.capture_frame(Some(generation)).await;
+        let generation = captured.as_ref().map_or(generation, |(_, id)| *id);
+        let captured = captured.and_then(|(bytes, _)| {
+            let (width, height) = validate_png(&bytes)?;
+            ensure_frame_matches(width, height, config.frame)?;
+            Ok(bytes)
+        });
         let mut state = self.state.write().await;
         if !state.accepts_step_result(&config_id, generation) {
+            return Ok(state.activity_session.clone());
+        }
+        if let Some(reason) = state.expired_deadline(self.activity_runtime.now()) {
+            state.pause_and_cancel_input(reason);
             return Ok(state.activity_session.clone());
         }
         let bytes = match captured {
@@ -2659,6 +2663,11 @@ impl DeviceManager {
         let config_id = config.id.clone();
         let edge = {
             let mut state = self.state.write().await;
+            if !state.accepts_step_result(&config_id, generation) {
+                return Ok(NavigationOutcome::Done(Box::new(
+                    state.activity_session.clone(),
+                )));
+            }
             let RuntimeState {
                 activity_session: session,
                 navigation_deadline,
@@ -2680,6 +2689,10 @@ impl DeviceManager {
             let explore_map = crate::activity::PageState::StageEntry;
             if recognized == PageRef::State(explore_map)
                 && !within_battle_grace
+                && !matches!(
+                    session.current_state,
+                    Some(crate::activity::PageState::Reward | crate::activity::PageState::Defeat)
+                )
                 && session.return_to.is_none()
                 && session.current_state != Some(explore_map)
                 && session
@@ -2688,6 +2701,7 @@ impl DeviceManager {
                     .is_some_and(|item| item.phase == LoopPhase::Exploration)
             {
                 session.return_to = Some(explore_map);
+                session.status = TaskStatus::Navigating;
             }
             let in_flow = match (recognized.clone(), session.return_to) {
                 (PageRef::State(page), Some(target)) => page == target,
@@ -2866,6 +2880,7 @@ impl DeviceManager {
             self.ensure_bundled_server(&adb).await?;
             {
                 let mut state = self.state.write().await;
+                state.click_generation = state.click_generation.wrapping_add(1);
                 state.last_frame = None;
                 state.last_frame_bytes = None;
                 state.ticket_gauge = None;
@@ -2882,8 +2897,8 @@ impl DeviceManager {
                     if guard.active_device_serial.as_deref() != Some(serial.as_str()) {
                         return;
                     }
-                    // Each capture session (start, rotation, resolution change) is a new frame
-                    // surface; replacing `captured_at` invalidates coordinates and pending clicks.
+                    // A new capture surface invalidates pending clicks on the old one.
+                    guard.click_generation = guard.click_generation.wrapping_add(1);
                     let summary = FrameSummary {
                         width,
                         height,
@@ -2926,6 +2941,7 @@ impl DeviceManager {
         })
         .await?;
         let mut state = self.state.write().await;
+        state.click_generation = state.click_generation.wrapping_add(1);
         state.last_frame = None;
         state.last_frame_bytes = None;
         state.ticket_gauge = None;
@@ -9468,6 +9484,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refreshing_the_screenshot_invalidates_a_recognized_action_before_its_delay() {
+        let directory = tempfile::tempdir().unwrap();
+        let jump = navigation_jump(custom("town"), entry());
+        let action = jump.action;
+        let config = navigation_config(&[("town", 120)], vec![jump]);
+        let outputs = vec![frame(gray_png(120)), frame(gray_png(120)), tap()];
+        let (manager, runner) = navigation_session(
+            &directory,
+            config,
+            outputs,
+            Some(Arc::new(FakeActivityRuntime::new(42))),
+        )
+        .await;
+        let (_, generation) = manager.capture_frame(None).await.unwrap();
+        manager.capture_screen().await.unwrap();
+
+        let error = manager
+            .tap_activity_rect(action, generation)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "CLICK_CANCELLED");
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
     async fn shutdown_cancels_a_pending_navigation_click() {
         let directory = tempfile::tempdir().unwrap();
         let mut jump = navigation_jump(custom("town"), entry());
@@ -9921,6 +9962,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn farming_loop_cannot_skip_settlement_to_read_full_tickets() {
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let frames = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+            (exploration_page(PageState::Reward), true),
+            (explore_map(TICKETS_AT_CAP), false),
+        ];
+        let session = run_loop_script(2, 1, &frames).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert_eq!(session.completed_runs, 0);
+        assert_eq!(session.return_to, None);
+        assert_eq!(
+            session.farming_loop.unwrap().ticket_verdict,
+            Some(TicketVerdict::NotFull)
+        );
+    }
+
+    #[tokio::test]
+    async fn farming_loop_rechecks_a_non_full_map_after_a_pause_before_entry() {
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let full = || explore_map(TICKETS_AT_CAP);
+        let (manager, runner) = loop_manager(&[
+            (below(), false),
+            (below(), false),
+            (full(), false),
+            (full(), false),
+            (full(), false),
+        ])
+        .await;
+        manager.advance_activity().await.unwrap();
+        let ready = manager.advance_activity().await.unwrap();
+        assert_eq!(ready.return_to, None);
+        manager.pause_activity("用户暂停").await;
+
+        let resumed = manager.resume_activity().await.unwrap();
+        assert_eq!(resumed.return_to, Some(PageState::StageEntry));
+        assert_eq!(
+            manager.advance_activity().await.unwrap().config_id,
+            "exploration"
+        );
+        assert_eq!(manager.advance_activity().await.unwrap().config_id, "raid");
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
     async fn farming_loop_keeps_exploring_when_a_battle_frame_looks_like_the_explore_map() {
         let below = || explore_map(TICKETS_ONE_BELOW);
         let script = vec![
@@ -10197,6 +10289,11 @@ mod tests {
 
     #[tokio::test]
     async fn farming_loop_cancels_a_tap_delayed_past_the_time_limit() {
+        check_delayed_loop_click(1, "总时长").await;
+        check_delayed_loop_click(2, "页面状态转换超时").await;
+    }
+
+    async fn check_delayed_loop_click(max_minutes: u32, reason: &str) {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
@@ -10227,7 +10324,7 @@ mod tests {
             .await
             .unwrap();
         manager
-            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 1)
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, max_minutes)
             .await
             .unwrap();
         manager.advance_activity().await.unwrap();
@@ -10238,7 +10335,7 @@ mod tests {
         assert_eq!(runtime.sleeps(), [Duration::from_secs(1)]);
         assert_eq!(swipe_count(&runner).await, 0);
         assert_eq!(session.status, TaskStatus::Paused);
-        assert!(session.pause_reason.unwrap().message.contains("总时长"));
+        assert!(session.pause_reason.unwrap().message.contains(reason));
 
         // The expired loop must not block an explicit manual tap while paused.
         manager.tap_screen(Point { x: 8, y: 8 }).await.unwrap();

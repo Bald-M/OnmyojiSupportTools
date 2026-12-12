@@ -447,10 +447,8 @@ impl ActivityConfig {
         }
     }
 
-    /// Every jump the session may take: the entry jumps implied by the activity flow's own
-    /// page actions, followed by the user-calibrated jumps.
-    pub fn navigation_edges(&self) -> Vec<NavigationEdge> {
-        let entry_jumps: &[(PageState, PageState)] = match self.kind {
+    fn entry_jumps(&self) -> &'static [(PageState, PageState)] {
+        match self.kind {
             ActivityKind::Generic | ActivityKind::RealmRaid => &[
                 (PageState::ActivityEntry, PageState::StageEntry),
                 (PageState::StageEntry, PageState::Challenge),
@@ -460,9 +458,14 @@ impl ActivityConfig {
                 (PageState::StageEntry, PageState::ChapterEntry),
                 (PageState::ChapterEntry, PageState::ChapterMap),
             ],
-        };
+        }
+    }
+
+    /// Every jump the session may take: the entry jumps implied by the activity flow's own
+    /// page actions, followed by the user-calibrated jumps.
+    pub fn navigation_edges(&self) -> Vec<NavigationEdge> {
         let mut edges = Vec::new();
-        for &(from, to) in entry_jumps {
+        for &(from, to) in self.entry_jumps() {
             if let Some(profile) = self.states.iter().find(|profile| profile.state == from)
                 && let Some(action) = profile.action
             {
@@ -1415,12 +1418,7 @@ impl ActivityConfig {
             return Ok(None);
         }
         if page != PageState::ChapterMap {
-            let destination = match page {
-                PageState::StageEntry => Some(PageState::ChapterEntry),
-                PageState::ChapterEntry => Some(PageState::ChapterMap),
-                _ => None,
-            };
-            if let Some(to) = destination
+            if let Some(&(_, to)) = self.entry_jumps().iter().find(|(from, _)| *from == page)
                 && let Some((features, reason)) =
                     self.navigation_gate(&PageRef::State(page), &PageRef::State(to))
                 && !features_match(png, features, threshold)?
