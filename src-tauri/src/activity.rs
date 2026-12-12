@@ -449,6 +449,46 @@ impl ActivityConfig {
         self
     }
 
+    /// Reads one exported configuration file: the version is checked before the fields so an
+    /// unknown version is reported as such, then the configuration is upgraded and validated.
+    pub fn from_export(bytes: &[u8]) -> Result<Self, AppError> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+            AppError::new(
+                "ACTIVITY_IMPORT_INVALID",
+                format!("配置文件不是有效的 JSON：{error}"),
+                "请选择本应用导出的活动配置文件",
+            )
+        })?;
+        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        match version {
+            None => {
+                return Err(AppError::new(
+                    "ACTIVITY_IMPORT_INVALID",
+                    "配置文件缺少有效的版本号",
+                    "请选择本应用导出的活动配置文件",
+                ));
+            }
+            Some(version) if version != 1 && version != u64::from(ACTIVITY_CONFIG_VERSION) => {
+                return Err(AppError::new(
+                    "ACTIVITY_CONFIG_VERSION",
+                    format!("不支持活动配置版本 {version}"),
+                    "请使用能识别该版本的应用导入，或重新校准",
+                ));
+            }
+            Some(_) => {}
+        }
+        let config: Self = serde_json::from_value(value).map_err(|error| {
+            AppError::new(
+                "ACTIVITY_IMPORT_INVALID",
+                format!("配置文件缺少必需项或格式错误：{error}"),
+                "请选择本应用导出的活动配置文件",
+            )
+        })?;
+        let config = config.migrate();
+        config.validate()?;
+        Ok(config)
+    }
+
     fn has_page(&self, page: &PageRef) -> bool {
         match page {
             PageRef::State(state) => self.states.iter().any(|profile| profile.state == *state),

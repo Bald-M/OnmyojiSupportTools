@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { confirm, save } from '@tauri-apps/plugin-dialog'
+import { confirm, open, save } from '@tauri-apps/plugin-dialog'
 
 import App from './App.vue'
 import type { ActivityConfig, AppState, FrameSummary, PageState } from './types/device'
@@ -17,7 +17,7 @@ const device = vi.hoisted(() => ({
   startPreview: vi.fn(),
   stopPreview: vi.fn(),
   diagnosticsStatus: vi.fn(), openDiagnosticsDirectory: vi.fn(), exportDiagnostics: vi.fn(), reportPreviewError: vi.fn(),
-  setClickSettings: vi.fn(), setNotificationSettings: vi.fn(), sendTestNotification: vi.fn(), getNotificationState: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
+  setClickSettings: vi.fn(), setNotificationSettings: vi.fn(), sendTestNotification: vi.fn(), getNotificationState: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), duplicateActivityConfig: vi.fn(), exportActivityConfig: vi.fn(), importActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
 }))
 
 vi.mock('./lib/device', () => device)
@@ -905,6 +905,61 @@ describe('desktop device workflow', () => {
     await remove.trigger('click')
     await flushPromises()
     expect(device.deleteActivityConfig).toHaveBeenCalledWith('activity-1')
+  })
+
+  it('copies, exports and imports activity configs without replacing saved ones', async () => {
+    const copy = { ...activityConfig, id: 'activity-2', name: '测试活动 副本' }
+    const imported = { ...activityConfig, id: 'activity-3', name: '测试活动（导入）' }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
+    device.duplicateActivityConfig.mockResolvedValueOnce([activityConfig, copy])
+    device.importActivityConfig.mockResolvedValueOnce([activityConfig, copy, imported])
+    vi.mocked(save).mockResolvedValueOnce('D:\\backup\\测试活动.json')
+    vi.mocked(open).mockResolvedValueOnce('D:\\backup\\测试活动.json')
+    const wrapper = mount(App)
+    await flushPromises()
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+
+    expect(button('复制配置').attributes('disabled')).toBeDefined()
+    expect(button('导出配置').attributes('disabled')).toBeDefined()
+    expect(button('导入配置').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#activity-config').setValue('activity-1')
+    await wrapper.get('#activity-config').trigger('change')
+    expect(button('复制配置').attributes('disabled')).toBeUndefined()
+    expect(button('导出配置').attributes('disabled')).toBeUndefined()
+
+    await button('复制配置').trigger('click')
+    await flushPromises()
+    expect(device.duplicateActivityConfig).toHaveBeenCalledWith('activity-1')
+    expect((wrapper.get('#activity-config').element as HTMLSelectElement).value).toBe('activity-1')
+    expect(wrapper.text()).toContain('已复制活动配置“测试活动 副本”')
+
+    await button('导出配置').trigger('click')
+    await flushPromises()
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: '测试活动.json' }))
+    expect(device.exportActivityConfig).toHaveBeenCalledWith('activity-1', 'D:\\backup\\测试活动.json')
+
+    await button('导入配置').trigger('click')
+    await flushPromises()
+    expect(device.importActivityConfig).toHaveBeenCalledWith('D:\\backup\\测试活动.json')
+    expect((wrapper.get('#activity-config').element as HTMLSelectElement).value).toBe('activity-1')
+    expect(wrapper.findAll('#activity-config option').map((option) => option.text())).toContain('测试活动（导入）')
+  })
+
+  it('keeps the running selection when a config is imported during a task', async () => {
+    const imported = { ...activityConfig, id: 'activity-3', name: '测试活动（导入）' }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig], activitySession: { ...readyState.activitySession, configId: 'activity-1', status: 'running' } })
+    device.importActivityConfig.mockResolvedValueOnce([activityConfig, imported])
+    vi.mocked(open).mockResolvedValueOnce('D:\\backup\\测试活动.json')
+    const wrapper = mount(App)
+    await flushPromises()
+    const importButton = wrapper.findAll('button').find((item) => item.text() === '导入配置')!
+    expect(importButton.attributes('disabled')).toBeUndefined()
+
+    await importButton.trigger('click')
+    await flushPromises()
+    expect(device.importActivityConfig).toHaveBeenCalled()
+    expect((wrapper.get('#activity-config').element as HTMLSelectElement).value).not.toBe('activity-3')
+    expect(device.pauseActivity).not.toHaveBeenCalled()
   })
 
   it('calibrates a navigation page, a page jump and a page-scoped popup', async () => {

@@ -77,6 +77,9 @@ export function sendTestNotification(): Promise<AppState> { return tracedInvoke(
 export function cancelPendingClick(): Promise<void> { return tracedInvoke('cancel_pending_click') }
 export function saveActivityConfig(config: ActivityConfig): Promise<ActivityConfig[]> { return tracedInvoke('save_activity_config', { config }) }
 export function deleteActivityConfig(id: string): Promise<ActivityConfig[]> { return tracedInvoke('delete_activity_config', { id }) }
+export function exportActivityConfig(id: string, path: string): Promise<void> { return tracedInvoke('export_activity_config', { id, path }) }
+export function importActivityConfig(path: string): Promise<ActivityConfig[]> { return tracedInvoke('import_activity_config', { path }) }
+export function duplicateActivityConfig(id: string): Promise<ActivityConfig[]> { return tracedInvoke('duplicate_activity_config', { id }) }
 export function calibrateActivityFeature(region: ActivityRect): Promise<VisualFeature> { return tracedInvoke('calibrate_activity_feature', { region }) }
 export function previewActivityRecognition(configId: string): Promise<RecognitionResult> { return tracedInvoke('preview_activity_recognition', { configId }) }
 export function readTicketGauge(configId: string): Promise<TicketGaugeReading> { return tracedInvoke('read_ticket_gauge', { configId }) }

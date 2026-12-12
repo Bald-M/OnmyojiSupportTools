@@ -188,6 +188,49 @@ async fn delete_activity_config(
 }
 
 #[tauri::command]
+async fn export_activity_config(
+    id: String,
+    path: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<(), AppError> {
+    diagnostics::operation(
+        "export_activity_config",
+        trace_id,
+        manager.export_activity_config(&id, Path::new(&path)),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn import_activity_config(
+    path: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<Vec<ActivityConfig>, AppError> {
+    diagnostics::operation(
+        "import_activity_config",
+        trace_id,
+        manager.import_activity_config(Path::new(&path)),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn duplicate_activity_config(
+    id: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<Vec<ActivityConfig>, AppError> {
+    diagnostics::operation(
+        "duplicate_activity_config",
+        trace_id,
+        manager.duplicate_activity_config(&id),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn calibrate_activity_feature(
     region: Rect,
     trace_id: Option<String>,
@@ -439,6 +482,9 @@ pub fn run() {
             cancel_pending_click,
             save_activity_config,
             delete_activity_config,
+            export_activity_config,
+            import_activity_config,
+            duplicate_activity_config,
             calibrate_activity_feature,
             preview_activity_recognition,
             read_ticket_gauge,
