@@ -555,10 +555,10 @@ impl RuntimeState {
         self.chapter_map_retried = false;
     }
 
-    // A click can finish after a stop, pause or phase switch. Its result belongs
-    // only to the active configuration that dispatched it.
-    fn accepts_click_result(&self, config_id: &str) -> bool {
-        self.activity_session.config_id == config_id
+    // A capture or click may finish after stop and restart with the same config.
+    fn accepts_step_result(&self, config_id: &str, generation: u64) -> bool {
+        self.click_generation == generation
+            && self.activity_session.config_id == config_id
             && !matches!(
                 self.activity_session.status,
                 TaskStatus::Idle | TaskStatus::Paused | TaskStatus::Completed | TaskStatus::Failed
@@ -1141,6 +1141,10 @@ impl DeviceManager {
     }
 
     pub async fn capture_screen(&self) -> Result<Vec<u8>, AppError> {
+        self.capture_frame(None).await
+    }
+
+    async fn capture_frame(&self, activity_generation: Option<u64>) -> Result<Vec<u8>, AppError> {
         let (adb, serial) =
             diagnostics::step("active_device", self.active_command_context()).await?;
         self.ensure_bundled_server(&adb).await?;
@@ -1163,6 +1167,13 @@ impl DeviceManager {
             return Err(AppError::new(
                 "DEVICE_CHANGED",
                 "截图期间活动设备已切换",
+                "请重新获取当前设备截图",
+            ));
+        }
+        if activity_generation.is_some_and(|generation| generation != state.click_generation) {
+            return Err(AppError::new(
+                "CAPTURE_CANCELLED",
+                "截图期间活动任务已变更",
                 "请重新获取当前设备截图",
             ));
         }
@@ -1754,12 +1765,13 @@ impl DeviceManager {
     }
 
     async fn advance_activity_step(&self) -> Result<ActivitySession, AppError> {
-        let (config_id, status, waiting_for_tickets) = {
+        let (config_id, status, waiting_for_tickets, generation) = {
             let state = self.state.read().await;
             (
                 state.activity_session.config_id.clone(),
                 state.activity_session.status,
                 state.ticket_waits > 0,
+                state.click_generation,
             )
         };
         if matches!(
@@ -1818,18 +1830,24 @@ impl DeviceManager {
         };
         // Black or mismatched frames are invalid captures: they share the bounded
         // retry and never reach popup checks, recognition or input.
-        let captured = self.capture_screen().await.and_then(|bytes| {
-            let (width, height) = validate_png(&bytes)?;
-            ensure_frame_matches(width, height, config.frame)?;
-            Ok(bytes)
-        });
+        let captured = self
+            .capture_frame(Some(generation))
+            .await
+            .and_then(|bytes| {
+                let (width, height) = validate_png(&bytes)?;
+                ensure_frame_matches(width, height, config.frame)?;
+                Ok(bytes)
+            });
+        let mut state = self.state.write().await;
+        if !state.accepts_step_result(&config_id, generation) {
+            return Ok(state.activity_session.clone());
+        }
         let bytes = match captured {
             Ok(bytes) => {
-                self.state.write().await.capture_failures = 0;
+                state.capture_failures = 0;
                 bytes
             }
             Err(error) => {
-                let mut state = self.state.write().await;
                 state.activity_session.retry_count =
                     state.activity_session.retry_count.saturating_add(1);
                 state.capture_failures += 1;
@@ -1850,6 +1868,7 @@ impl DeviceManager {
                 return Ok(state.activity_session.clone());
             }
         };
+        drop(state);
         let popup_pages: Vec<PageRef> = {
             let state = self.state.read().await;
             let session = &state.activity_session;
@@ -1926,7 +1945,7 @@ impl DeviceManager {
                 })
                 .await;
             let mut state = self.state.write().await;
-            if !state.accepts_click_result(&config_id) {
+            if !state.accepts_step_result(&config_id, generation) {
                 return Ok(state.activity_session.clone());
             }
             if let Err(error) = tapped {
@@ -2003,7 +2022,7 @@ impl DeviceManager {
             }
         }
         let page = match self
-            .navigate_activity(&config, &bytes, recognized, &mut previous_wait)
+            .navigate_activity(&config, &bytes, recognized, &mut previous_wait, generation)
             .await?
         {
             NavigationOutcome::Proceed(page) => page,
@@ -2398,7 +2417,7 @@ impl DeviceManager {
                 })
                 .await;
             let mut state = self.state.write().await;
-            if !state.accepts_click_result(&config_id) {
+            if !state.accepts_step_result(&config_id, generation) {
                 return Ok(state.activity_session.clone());
             }
             if let Err(error) = tapped {
@@ -2702,6 +2721,7 @@ impl DeviceManager {
         bytes: &[u8],
         recognized: PageRef,
         previous_wait: &mut Option<StableWait>,
+        generation: u64,
     ) -> Result<NavigationOutcome, AppError> {
         let config_id = config.id.clone();
         let edge = {
@@ -2856,7 +2876,7 @@ impl DeviceManager {
             })
             .await;
         let mut state = self.state.write().await;
-        if !state.accepts_click_result(&config_id) {
+        if !state.accepts_step_result(&config_id, generation) {
             return Ok(NavigationOutcome::Done(Box::new(
                 state.activity_session.clone(),
             )));
@@ -3847,6 +3867,7 @@ mod tests {
     }
 
     struct FakeRunner {
+        capture_reply: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
         swipe_reply: Mutex<()>,
         outputs: Mutex<VecDeque<Result<CommandOutput, AppError>>>,
         calls: Mutex<Vec<Vec<String>>>,
@@ -3947,6 +3968,7 @@ mod tests {
 
         fn with_results(outputs: Vec<Result<CommandOutput, AppError>>) -> Self {
             Self {
+                capture_reply: Mutex::new(None),
                 swipe_reply: Mutex::new(()),
                 outputs: Mutex::new(outputs.into()),
                 calls: Mutex::new(Vec::new()),
@@ -4022,11 +4044,19 @@ mod tests {
             if args.iter().any(|arg| arg == "swipe") {
                 drop(self.swipe_reply.lock().await);
             }
-            self.outputs
+            let output = self
+                .outputs
                 .lock()
                 .await
                 .pop_front()
-                .expect("queued output")
+                .expect("queued output");
+            if args.iter().any(|arg| arg == "screencap") {
+                let reply = self.capture_reply.lock().await.take();
+                if let Some(reply) = reply {
+                    reply.await.unwrap();
+                }
+            }
+            output
         }
     }
 
@@ -9387,6 +9417,63 @@ mod tests {
             crate::activity::ACTIVITY_CONFIG_VERSION
         );
         stored.activity_configs[0].validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarted_activity_keeps_new_frame_when_old_capture_finishes_last() {
+        let directory = tempfile::tempdir().unwrap();
+        let fresh = gray_png(160);
+        let (manager, runner) = navigation_session(
+            &directory,
+            navigation_config(&[], vec![]),
+            vec![frame(gray_png(120)), frame(fresh.clone())],
+            None,
+        )
+        .await;
+        let (release, reply) = tokio::sync::oneshot::channel();
+        *runner.capture_reply.lock().await = Some(reply);
+        let (advanced, ()) = tokio::join!(biased;
+            manager.advance_activity(),
+            async {
+                manager.stop_activity().await;
+                manager.start_activity("config".into(), 2).await.unwrap();
+                assert_eq!(manager.capture_screen().await.unwrap(), fresh);
+                release.send(()).unwrap();
+            },
+        );
+        assert_eq!(advanced.unwrap().retry_count, 0);
+        assert_eq!(
+            manager.state.read().await.last_frame_bytes.as_ref(),
+            Some(&fresh)
+        );
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_ignores_a_late_third_capture_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let (manager, runner) = navigation_session(
+            &directory,
+            navigation_config(&[], vec![]),
+            (0..3).map(|_| frame(gray_png(0))).collect(),
+            Some(Arc::new(FakeActivityRuntime::new(42))),
+        )
+        .await;
+        for retry in 1..=2 {
+            assert_eq!(manager.advance_activity().await.unwrap().retry_count, retry);
+        }
+        let reply = runner.outputs.lock().await;
+        let (advanced, shutdown) = tokio::join!(biased;
+            manager.advance_activity(),
+            async {
+                let result = manager.shutdown().await;
+                drop(reply);
+                result
+            },
+        );
+        shutdown.unwrap();
+        assert_eq!(advanced.unwrap().status, TaskStatus::Idle);
+        assert_eq!(swipe_count(&runner).await, 0);
     }
 
     #[tokio::test]
