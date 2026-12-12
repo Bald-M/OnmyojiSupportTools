@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, ClickTarget, ConnectEndpoint, FrameSummary, PreviewFault, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
+import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, NotificationSettings, ClickTarget, ConnectEndpoint, FrameSummary, PreviewFault, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
 
 function newTraceId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -70,6 +70,9 @@ export function tapScreen(target: ClickTarget): Promise<TapReceipt> {
 }
 
 export function setClickSettings(settings: ClickSettings): Promise<AppState> { return tracedInvoke('set_click_settings', { settings }) }
+/** `password`: `null` keeps the stored code, `''` deletes it. */
+export function setNotificationSettings(settings: NotificationSettings, password: string | null): Promise<AppState> { return tracedInvoke('set_notification_settings', { settings, password }) }
+export function sendTestNotification(): Promise<AppState> { return tracedInvoke('send_test_notification') }
 export function cancelPendingClick(): Promise<void> { return tracedInvoke('cancel_pending_click') }
 export function saveActivityConfig(config: ActivityConfig): Promise<ActivityConfig[]> { return tracedInvoke('save_activity_config', { config }) }
 export function deleteActivityConfig(id: string): Promise<ActivityConfig[]> { return tracedInvoke('delete_activity_config', { id }) }
