@@ -6260,6 +6260,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_popup_dimming_the_screen_is_not_recognized_as_the_opponent_detail_page() {
+        // Left half: the dimmed grid that identifies the page. Right half: the detail panel
+        // with the attack gates. Another popup also dims the screen and leaves dark regions
+        // close to the calibrated ones, but shows no opponent panel.
+        let frame = |dimmed: [[u8; 3]; 2], panel: [u8; 3]| {
+            encode_png(ImageBuffer::from_fn(16, 16, |x, y| {
+                Rgb(if x >= 8 {
+                    panel
+                } else {
+                    dimmed[((x / 4 + y / 4) % 2) as usize]
+                })
+            }))
+        };
+        let opponent = frame([[60, 48, 36], [28, 22, 16]], [230, 200, 150]);
+        let pages = vec![
+            (PageState::ActivityEntry, solid_png([240, 10, 10])),
+            (PageState::StageEntry, solid_png([10, 240, 10])),
+            (PageState::Challenge, solid_png([10, 10, 240])),
+            (PageState::Opponent, opponent.clone()),
+            (PageState::BattleReady, solid_png([120, 240, 10])),
+            (PageState::Battling, solid_png([240, 240, 10])),
+            (PageState::Reward, solid_png([240, 10, 240])),
+            (PageState::Defeat, solid_png([10, 240, 240])),
+        ];
+        let mut config = realm_raid_config(&pages);
+        let half = |left| Rect {
+            left,
+            top: 0,
+            width: 8,
+            height: 16,
+        };
+        config
+            .states
+            .iter_mut()
+            .find(|profile| profile.state == PageState::Opponent)
+            .unwrap()
+            .features = vec![extract_feature(&opponent, half(0)).unwrap()];
+        for raid_opponent in &mut config.realm_raid.as_mut().unwrap().opponents {
+            raid_opponent.detail.as_mut().unwrap().features =
+                vec![extract_feature(&opponent, half(8)).unwrap(); 2];
+        }
+        assert_eq!(
+            crate::activity::recognize(&opponent, &config)
+                .unwrap()
+                .matched_state,
+            Some(PageState::Opponent)
+        );
+
+        let other_popup = frame([[40, 38, 44], [40, 38, 44]], [150, 110, 70]);
+        let result = crate::activity::recognize(&other_popup, &config).unwrap();
+        assert_eq!(result.matched_state, None, "scores: {:?}", result.scores);
+        assert_eq!(result.reason.as_deref(), Some("lowConfidence"));
+    }
+
     #[tokio::test]
     async fn realm_raid_refuses_attack_without_cost_and_target_requirements() {
         let directory = tempfile::tempdir().unwrap();
@@ -6276,15 +6331,20 @@ mod tests {
             (PageState::Defeat, solid_png([10, 240, 240])),
         ];
         let mut config = realm_raid_config(&pages);
-        let wrong_panel = config.states[config
-            .states
-            .iter()
-            .position(|profile| profile.state == PageState::ActivityEntry)
-            .unwrap()]
-        .features[0]
-            .clone();
+        config.matching.minimum_margin = 0.08;
+        // The panel is open (target detail matches) but "cost 1" falls just short.
+        let wrong_cost = extract_feature(
+            &solid_png([212, 92, 38]),
+            Rect {
+                left: 0,
+                top: 0,
+                width: 16,
+                height: 16,
+            },
+        )
+        .unwrap();
         for opponent in &mut config.realm_raid.as_mut().unwrap().opponents {
-            opponent.detail.as_mut().unwrap().features = vec![wrong_panel.clone(); 2];
+            opponent.detail.as_mut().unwrap().features[1] = wrong_cost.clone();
         }
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),

@@ -1085,7 +1085,13 @@ fn decode_png(bytes: &[u8]) -> Result<image::DynamicImage, AppError> {
 }
 
 pub fn extract_feature(png: &[u8], region: Rect) -> Result<VisualFeature, AppError> {
-    let image = decode_png(png)?;
+    feature_from_image(&decode_png(png)?, region)
+}
+
+fn feature_from_image(
+    image: &image::DynamicImage,
+    region: Rect,
+) -> Result<VisualFeature, AppError> {
     let frame = FrameSpec {
         width: image.width(),
         height: image.height(),
@@ -1355,6 +1361,38 @@ pub fn regions_stable(
         })
 }
 
+/// The realm raid opponent detail page is calibrated on the dimmed grid around the panel,
+/// because the panel moves with the tapped card. Any popup that dims the screen scores high
+/// on such dark regions, so the page also needs an open detail panel: this returns the best
+/// opponent's mean attack-gate score, or `None` outside realm raid. The gates themselves are
+/// still checked one by one before the attack tap.
+fn opponent_panel_anchor(
+    image: &image::DynamicImage,
+    config: &ActivityConfig,
+) -> Result<Option<f32>, AppError> {
+    let Some(realm_raid) = config
+        .realm_raid
+        .as_ref()
+        .filter(|_| config.kind == ActivityKind::RealmRaid)
+    else {
+        return Ok(None);
+    };
+    let mut best = 0.0f32;
+    for detail in realm_raid
+        .opponents
+        .iter()
+        .filter_map(|opponent| opponent.detail.as_ref())
+    {
+        let mut total = 0.0f32;
+        for expected in &detail.features {
+            let actual = feature_from_image(image, expected.region)?;
+            total += feature_score(&actual, expected);
+        }
+        best = best.max(total / detail.features.len().max(1) as f32);
+    }
+    Ok(Some(best))
+}
+
 pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResult, AppError> {
     config.validate()?;
     let image = decode_png(png)?;
@@ -1371,6 +1409,13 @@ pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResul
             page: PageRef::Custom(page.id.clone()),
             score: score_features(png, &page.features)?,
         });
+    }
+    if let Some(anchor) = opponent_panel_anchor(&image, config)? {
+        for candidate in &mut scores {
+            if candidate.page == PageRef::State(PageState::Opponent) {
+                candidate.score = candidate.score.min(anchor);
+            }
+        }
     }
     scores.sort_by(|a, b| b.score.total_cmp(&a.score));
     let best = scores.first();
