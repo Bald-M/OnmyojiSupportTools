@@ -440,7 +440,7 @@ struct RuntimeState {
     capture_failures: u8,
     device_discovery_warnings: Vec<String>,
     activity_timeline: ActivityTimeline,
-    /// Increments on every stored screenshot frame so two reads can tell frames apart.
+    /// Changes on each stored frame, preview surface change or failed manual refresh.
     frame_generation: u64,
     /// Runtime clock when the current frame was captured; confirmation windows use it.
     frame_instant: Option<tokio::time::Instant>,
@@ -502,6 +502,14 @@ struct StableWait {
 }
 
 impl RuntimeState {
+    /// A task poll takes its previous samples before capturing. Any samples still
+    /// stored here are interrupted by this capture or a change of preview surface.
+    fn advance_frame_generation(&mut self) {
+        self.frame_generation = self.frame_generation.wrapping_add(1);
+        self.stable_wait = None;
+        self.pending_popup = None;
+    }
+
     fn invalidate_device_context(&mut self, reason: &str) {
         self.click_generation = self.click_generation.wrapping_add(1);
         self.last_frame = None;
@@ -1220,7 +1228,17 @@ impl DeviceManager {
     }
 
     pub async fn capture_screen(&self) -> Result<Vec<u8>, AppError> {
-        self.capture_frame(None).await.map(|(bytes, _)| bytes)
+        match self.capture_frame(None).await {
+            Ok((bytes, _)) => Ok(bytes),
+            Err(error) => {
+                // Keep the last valid image for calibration, but it cannot count
+                // as another fresh screenshot after an unsuccessful manual refresh.
+                let mut state = self.state.write().await;
+                state.advance_frame_generation();
+                state.ticket_gauge = None;
+                Err(error)
+            }
+        }
     }
 
     async fn capture_frame(
@@ -1266,7 +1284,7 @@ impl DeviceManager {
             captured_at: epoch_millis(),
         });
         state.last_frame_bytes = Some(output.stdout.clone());
-        state.frame_generation = state.frame_generation.wrapping_add(1);
+        state.advance_frame_generation();
         state.frame_instant = Some(self.activity_runtime.now());
         Ok((output.stdout, state.input_generation()))
     }
@@ -1390,6 +1408,7 @@ impl DeviceManager {
             if dispatch && activity_generation.is_none() {
                 state.manual_generation = state.manual_generation.wrapping_add(1);
                 state.pending_popup = None;
+                state.stable_wait = None;
                 state.activity_session.interrupt_raid_confirmation();
             }
             Ok(())
@@ -2221,7 +2240,7 @@ impl DeviceManager {
         if missed_battle {
             let profile = profile.expect("recognized raid result has a profile");
             if let Some(session) = self
-                .wait_for_stable_frame(previous_wait.take(), &bytes, page, &profile.features)
+                .wait_for_stable_frame(previous_wait.take(), &bytes, profile, generation)
                 .await?
             {
                 return Ok(session);
@@ -2438,7 +2457,7 @@ impl DeviceManager {
             if let Some(profile) =
                 profile.filter(|profile| profile.require_stable && !missed_battle)
                 && let Some(session) = self
-                    .wait_for_stable_frame(previous_wait.take(), &bytes, page, &profile.features)
+                    .wait_for_stable_frame(previous_wait.take(), &bytes, profile, generation)
                     .await?
             {
                 return Ok(session);
@@ -2527,19 +2546,22 @@ impl DeviceManager {
         Ok(self.state.read().await.activity_session.clone())
     }
 
-    /// Keeps the session on the pages it needs. A recognized page the flow accepts proceeds;
-    /// any other calibrated page takes one jump of a shortest path back, and the next frame
-    /// must be uniquely recognized as that jump's destination.
-    /// Returns the session to report when the page must not act on this frame yet: either it
-    /// is still changing (the sample is kept for the next poll) or the wait limit has passed.
+    /// Return the current session without acting if the frame changed, was
+    /// superseded, or exceeded the wait limit. Only adjacent samples can confirm.
     async fn wait_for_stable_frame(
         &self,
         previous: Option<StableWait>,
         bytes: &[u8],
-        page: crate::activity::PageState,
-        features: &[VisualFeature],
+        profile: &crate::activity::StateProfile,
+        generation: InputGeneration,
     ) -> Result<Option<ActivitySession>, AppError> {
-        let sample = sample_regions(bytes, features)?;
+        let page = profile.state;
+        let sample = sample_regions(bytes, &profile.features)?;
+        let mut state = self.state.write().await;
+        // Never put back a sample superseded while decoding the image.
+        if state.input_generation() != generation {
+            return Ok(Some(state.activity_session.clone()));
+        }
         let now = self.activity_runtime.now();
         let previous = previous.filter(|wait| wait.page == page);
         let deadline = previous
@@ -2547,12 +2569,12 @@ impl DeviceManager {
             .map_or(now + STABLE_WAIT_LIMIT, |wait| wait.deadline);
         // The limit holds even when the late frame finally matches: no input after it expires.
         if now >= deadline {
-            return Ok(Some(self.pause_activity("等待画面稳定超时").await));
+            state.pause_and_cancel_input("等待画面稳定超时");
+            return Ok(Some(state.activity_session.clone()));
         }
         let stable = previous
             .as_ref()
             .is_some_and(|wait| regions_stable(&wait.sample, &sample, STABLE_FRAME_THRESHOLD));
-        let mut state = self.state.write().await;
         if stable {
             state.activity_session.last_event = Some(TaskEvent {
                 kind: "stableFrame".into(),
@@ -2789,6 +2811,8 @@ impl DeviceManager {
         Ok(state.activity_session.clone())
     }
 
+    /// In-flow pages proceed. Other calibrated pages take one jump of a shortest
+    /// path back, and the next recognized page must be the expected destination.
     async fn navigate_activity(
         &self,
         config: &ActivityConfig,
@@ -2930,7 +2954,7 @@ impl DeviceManager {
                 .iter()
                 .find(|profile| profile.state == page && profile.require_stable)
             && let Some(session) = self
-                .wait_for_stable_frame(previous_wait.take(), bytes, page, &profile.features)
+                .wait_for_stable_frame(previous_wait.take(), bytes, profile, generation)
                 .await?
         {
             return Ok(NavigationOutcome::Done(Box::new(session)));
@@ -3013,7 +3037,7 @@ impl DeviceManager {
             self.ensure_bundled_server(&adb).await?;
             {
                 let mut state = self.state.write().await;
-                state.frame_generation = state.frame_generation.wrapping_add(1);
+                state.advance_frame_generation();
                 state.last_frame = None;
                 state.last_frame_bytes = None;
                 state.ticket_gauge = None;
@@ -3031,7 +3055,7 @@ impl DeviceManager {
                         return;
                     }
                     // A new capture surface invalidates pending clicks on the old one.
-                    guard.frame_generation = guard.frame_generation.wrapping_add(1);
+                    guard.advance_frame_generation();
                     let summary = FrameSummary {
                         width,
                         height,
@@ -3074,7 +3098,7 @@ impl DeviceManager {
         })
         .await?;
         let mut state = self.state.write().await;
-        state.frame_generation = state.frame_generation.wrapping_add(1);
+        state.advance_frame_generation();
         state.last_frame = None;
         state.last_frame_bytes = None;
         state.ticket_gauge = None;
@@ -11040,6 +11064,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn manual_capture_breaks_raid_popup_confirmation() {
+        let modal = solid_png([120; 3]);
+        for invalid in [false, true] {
+            let intervening = if invalid {
+                solid_png([0; 3])
+            } else {
+                raid_page(PageState::Challenge)
+            };
+            let (manager, runner) = prepare_raid_refresh(
+                &modal,
+                &[
+                    (modal.clone(), false),
+                    (intervening, false),
+                    (modal.clone(), false),
+                    (modal.clone(), true),
+                ],
+            )
+            .await;
+            manager.advance_activity().await.unwrap();
+            manager.advance_activity().await.unwrap();
+            assert_eq!(manager.capture_screen().await.is_err(), invalid);
+            manager.advance_activity().await.unwrap();
+            assert_eq!(swipe_count(&runner).await, 3);
+            manager.advance_activity().await.unwrap();
+            assert_eq!(swipe_count(&runner).await, 4);
+        }
+    }
+
+    #[tokio::test]
     async fn raid_refresh_confirmation_requires_a_refresh_and_two_fresh_matches() {
         let modal = solid_png([120; 3]);
         let fading = grid_with_popup_patch([120; 3]);
@@ -11219,6 +11272,68 @@ mod tests {
             assert_eq!(paused.completed_runs, 0);
             assert_eq!(swipe_count(&runner).await, if manual { 5 } else { 4 });
         }
+    }
+
+    #[tokio::test]
+    async fn raid_result_without_battle_rejects_a_popup_on_the_unconfirmed_result() {
+        let mut frames = raid_through_ready();
+        frames.extend([
+            (solid_png([230, 20, 230]), false),
+            (raid_page(PageState::Reward), false),
+        ]);
+        let (manager, runner) = loop_manager(&frames).await;
+        manager.stop_activity().await;
+        let mut raid = loop_raid_config();
+        let result = raid
+            .states
+            .iter()
+            .find(|p| p.state == PageState::Reward)
+            .unwrap();
+        raid.known_popups.push(KnownPopup {
+            name: "overlay".into(),
+            features: result.features.clone(),
+            close_action: result.action.unwrap(),
+            click_delay: None,
+            press_duration: None,
+            page: Some(PopupScope::Page(PageRef::State(PageState::Reward))),
+        });
+        manager.save_activity_config(raid).await.unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+        for _ in 0..6 {
+            manager.advance_activity().await.unwrap();
+        }
+        let paused = manager.advance_activity().await.unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert!(paused.pause_reason.unwrap().message.contains("弹窗"));
+        assert_eq!(paused.current_state, Some(PageState::BattleReady));
+        assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    #[tokio::test]
+    async fn manual_capture_breaks_raid_result_confirmation() {
+        let mut frames = raid_through_ready();
+        frames.extend([
+            (raid_page(PageState::Reward), false),
+            (raid_page(PageState::Defeat), false),
+            (raid_page(PageState::Reward), false),
+            (raid_page(PageState::Reward), true),
+        ]);
+        let (manager, runner) = loop_manager(&frames).await;
+        for _ in 0..7 {
+            manager.advance_activity().await.unwrap();
+        }
+        manager.capture_screen().await.unwrap();
+        let preview = manager.preview_activity_recognition("raid").await.unwrap();
+        assert_eq!(preview.matched_state, Some(PageState::Defeat));
+        let waiting = manager.advance_activity().await.unwrap();
+        assert_eq!(waiting.current_state, Some(PageState::BattleReady));
+        assert_eq!(swipe_count(&runner).await, 4);
+        let claimed = manager.advance_activity().await.unwrap();
+        assert_eq!(claimed.current_state, Some(PageState::Reward));
+        assert_eq!(swipe_count(&runner).await, 5);
     }
 
     #[tokio::test]

@@ -1553,6 +1553,7 @@ pub enum PopupMatch {
     Unique(usize),
     Ambiguous,
     OpponentConflict,
+    SettlementConflict,
     AwaitingRefreshDismissal,
 }
 
@@ -1565,6 +1566,7 @@ impl PopupMatch {
             Self::OpponentConflict => {
                 Some("九宫格上的弹窗关闭区域与对手重叠，请检查弹窗范围和识别区域")
             }
+            Self::SettlementConflict => Some("突破结算尚未确认且检测到弹窗，请核对画面和弹窗范围"),
             Self::AwaitingRefreshDismissal => Some("仍检测到刷新确认，请先处理弹窗"),
         }
     }
@@ -1574,6 +1576,7 @@ impl PopupMatch {
 pub struct PopupContext {
     scopes: Vec<PopupScope>,
     protect_opponents: bool,
+    protect_raid_result: bool,
     can_confirm_refresh: bool,
 }
 
@@ -1596,6 +1599,18 @@ impl ActivityConfig {
                         && s.return_to == Some(PageState::StageEntry)
                 }))
         });
+        // A popup must not bypass the stability check for a result seen directly
+        // after ready, even when the result lost a near tie with another page.
+        let protect_raid_result = self.kind == ActivityKind::RealmRaid
+            && session.is_some_and(|s| s.current_state == Some(PageState::BattleReady))
+            && frame.is_some_and(|result| {
+                result.scores.iter().any(|candidate| {
+                    matches!(
+                        candidate.page,
+                        PageRef::State(PageState::Reward | PageState::Defeat)
+                    ) && candidate.score >= self.matching.threshold
+                })
+            });
         let mut scopes: Vec<_> = detected
             .into_iter()
             .chain(session.and_then(|s| s.current_page.as_ref()))
@@ -1620,6 +1635,7 @@ impl ActivityConfig {
         PopupContext {
             scopes,
             protect_opponents,
+            protect_raid_result,
             can_confirm_refresh,
         }
     }
@@ -1647,6 +1663,9 @@ pub fn recognize_popup(
     let PopupMatch::Unique(index) = matched else {
         return Ok(matched);
     };
+    if context.protect_raid_result {
+        return Ok(PopupMatch::SettlementConflict);
+    }
     let popup = &config.known_popups[index];
     if context.protect_opponents
         && let Some(raid) = &config.realm_raid
