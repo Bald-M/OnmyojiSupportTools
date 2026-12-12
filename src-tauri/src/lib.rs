@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use activity::{ActivityConfig, ActivitySession, RecognitionResult, Rect, VisualFeature};
 use click::ClickTarget;
 use device::{
-    AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary, TapReceipt,
-    TicketGaugeReading,
+    AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary,
+    NotificationState, TapReceipt, TicketGaugeReading,
 };
 use notification::NotificationSettings;
 use preview::PreviewEnd;
@@ -138,6 +138,13 @@ async fn send_test_notification(
         manager.send_test_notification(),
     )
     .await
+}
+
+#[tauri::command]
+async fn notification_state(
+    manager: State<'_, DeviceManager>,
+) -> Result<NotificationState, AppError> {
+    Ok(manager.notification_state().await)
 }
 
 #[tauri::command]
@@ -471,6 +478,7 @@ pub fn run() {
             set_click_settings,
             set_notification_settings,
             send_test_notification,
+            notification_state,
             cancel_pending_click,
             save_activity_config,
             delete_activity_config,

@@ -1571,6 +1571,12 @@ impl DeviceManager {
         Ok(self.snapshot().await)
     }
 
+    /// Cheap read of the notification state, polled by Vue while a session is paused so the
+    /// last delivery result shows without a full state refresh.
+    pub async fn notification_state(&self) -> NotificationState {
+        notification_state_from(&*self.state.read().await)
+    }
+
     /// Called on a fixed timer. Sends one mail for a safety pause that has lasted the
     /// configured delay without the session being resumed or stopped.
     pub async fn dispatch_pause_notification(&self) {
@@ -3778,11 +3784,15 @@ fn snapshot_from(state: &RuntimeState) -> AppState {
         activity_configs: state.config.activity_configs.clone(),
         activity_session: state.activity_session.clone(),
         device_discovery_warnings: state.device_discovery_warnings.clone(),
-        notification: NotificationState {
-            settings: state.config.notification.clone(),
-            has_password: state.notification_has_password,
-            last_result: state.notification_last_result.clone(),
-        },
+        notification: notification_state_from(state),
+    }
+}
+
+fn notification_state_from(state: &RuntimeState) -> NotificationState {
+    NotificationState {
+        settings: state.config.notification.clone(),
+        has_password: state.notification_has_password,
+        last_result: state.notification_last_result.clone(),
     }
 }
 
@@ -12338,6 +12348,31 @@ mod tests {
             assert_eq!(sent[0].0, "auth-code");
             assert!(sent[0].1.body.contains("暂停原因：等待页面状态转换超时"));
             assert!(sent[0].1.body.contains("完成次数：0 / 5"));
+        }
+
+        #[tokio::test]
+        async fn the_notification_state_reports_a_pause_mail_without_a_full_refresh() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            assert!(
+                harness
+                    .manager
+                    .notification_state()
+                    .await
+                    .last_result
+                    .is_none()
+            );
+
+            harness.runtime.advance(Duration::from_secs(180));
+            harness.manager.dispatch_pause_notification().await;
+
+            let state = harness.manager.notification_state().await;
+            let result = state.last_result.unwrap();
+            assert!(result.success);
+            assert_eq!(result.message, "暂停通知邮件已发送");
+            assert!(state.has_password);
         }
 
         #[tokio::test]
