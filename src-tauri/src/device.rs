@@ -20,12 +20,12 @@ use tokio::{
 
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, FarmingLoop, LoopPhase,
-    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, MarkerSearch, NavigationProgress, PageRef,
-    RecognitionResult, Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent,
-    TaskStatus, TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict, VisualFeature,
-    confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge, extract_feature,
-    features_match, next_navigation_step, recognize, recognize_popup, regions_stable,
-    sample_regions, session_targets, transition_allowed, validate_farming_loop,
+    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, RecognitionResult,
+    Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent, TaskStatus,
+    TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict, VisualFeature, confirm_ticket_gauge,
+    ensure_frame_matches, evaluate_ticket_gauge, extract_feature, features_match,
+    next_navigation_step, recognize, recognize_popup, regions_stable, sample_regions,
+    session_targets, transition_allowed, validate_farming_loop,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -515,6 +515,7 @@ impl RuntimeState {
     /// Resets per-step runtime state and applies `config`'s timing when a session or loop phase
     /// starts on it.
     fn begin_phase(&mut self, config: &ActivityConfig, now: tokio::time::Instant) {
+        self.click_generation = self.click_generation.wrapping_add(1);
         let settings = &mut self.config.click_settings;
         settings.delay_minimum_ms = config.click_delay.minimum_ms;
         settings.delay_maximum_ms = config.click_delay.maximum_ms;
@@ -570,6 +571,25 @@ impl RuntimeState {
         self.navigation_deadline = None;
         self.activity_timeline
             .paused(&self.activity_session, reason);
+    }
+
+    /// Only a newly observed defeat consumes a failure, including the first frame on resume.
+    fn check_failure_limit(&mut self, config: &ActivityConfig) {
+        let limit = config
+            .realm_raid
+            .as_ref()
+            .map(|raid| raid.failure_limit)
+            .or_else(|| {
+                config
+                    .exploration
+                    .as_ref()
+                    .map(|exploration| exploration.failure_limit)
+            });
+        if self.activity_session.current_state == Some(crate::activity::PageState::Defeat)
+            && limit.is_some_and(|limit| self.activity_session.consecutive_failures >= limit)
+        {
+            self.pause_activity_session("连续失败达到安全上限，请检查阵容或对手");
+        }
     }
 }
 
@@ -1193,7 +1213,31 @@ impl DeviceManager {
         &self,
         target: T,
     ) -> Result<TapReceipt, AppError> {
-        let target = target.into();
+        self.tap_target(target.into(), None).await
+    }
+
+    async fn tap_activity_rect(
+        &self,
+        rect: ActivityRect,
+        generation: u64,
+    ) -> Result<TapReceipt, AppError> {
+        self.tap_target(
+            ClickTarget::Rect {
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height,
+            },
+            Some(generation),
+        )
+        .await
+    }
+
+    async fn tap_target(
+        &self,
+        target: ClickTarget,
+        activity_generation: Option<u64>,
+    ) -> Result<TapReceipt, AppError> {
         let (adb, serial, frame, settings, generation, previous) =
             diagnostics::step("frame_validation", async {
                 let state = self.state.read().await;
@@ -1226,7 +1270,7 @@ impl DeviceManager {
                     serial,
                     frame,
                     state.config.click_settings,
-                    state.click_generation,
+                    activity_generation.unwrap_or(state.click_generation),
                     previous,
                 ))
             })
@@ -1259,7 +1303,7 @@ impl DeviceManager {
             ));
         }
         let validate = || async {
-            let state = self.state.read().await;
+            let mut state = self.state.write().await;
             let valid = state.click_generation == generation
                 && state.active_device_serial.as_deref() == Some(&serial)
                 && state.last_frame.as_ref().is_some_and(|current| {
@@ -1270,6 +1314,20 @@ impl DeviceManager {
                     "CLICK_CANCELLED",
                     "待执行点击已取消",
                     "设备、截图或点击配置已变化",
+                ));
+            }
+            // Either the click delay or server preparation can outlast the loop budget.
+            if activity_generation.is_some()
+                && state
+                    .loop_deadline
+                    .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
+            {
+                let reason = "绘卷循环已达到总时长上限";
+                state.pause_and_cancel_input(reason);
+                return Err(AppError::new(
+                    "CLICK_CANCELLED",
+                    reason,
+                    "请停止后重新开始循环",
                 ));
             }
             Ok(())
@@ -1398,7 +1456,7 @@ impl DeviceManager {
         let bytes = state.last_frame_bytes.as_deref().ok_or_else(|| {
             AppError::new("FRAME_REQUIRED", "识别前需要当前设备截图", "请刷新截图")
         })?;
-        recognize(bytes, &config)
+        config.preview_recognition(bytes)
     }
 
     /// Judges the current frame's ticket counter. A definite verdict needs this frame and the
@@ -1622,7 +1680,7 @@ impl DeviceManager {
     }
 
     pub async fn resume_activity(&self) -> Result<ActivitySession, AppError> {
-        let (config_id, mut resumed) = {
+        let (config_id, mut resumed, generation) = {
             let state = self.state.read().await;
             if state.activity_session.status != TaskStatus::Paused {
                 return Err(AppError::new(
@@ -1634,6 +1692,7 @@ impl DeviceManager {
             (
                 state.activity_session.config_id.clone(),
                 state.activity_session.clone(),
+                state.click_generation,
             )
         };
         let loop_expired = {
@@ -1649,7 +1708,7 @@ impl DeviceManager {
                 "请停止后重新开始循环",
             ));
         }
-        let bytes = self.capture_screen().await?;
+        let bytes = self.capture_frame(Some(generation)).await?;
         let config = {
             let state = self.state.read().await;
             state
@@ -1695,10 +1754,11 @@ impl DeviceManager {
         resumed.status = TaskStatus::Navigating;
         resumed.pause_reason = None;
         // The user confirmed the chapter map again, so a target tap that missed may be retried.
-        if resumed
-            .last_safe_action
-            .as_ref()
-            .is_some_and(is_chapter_map_action)
+        if page == PageRef::State(crate::activity::PageState::ChapterMap)
+            && resumed
+                .last_safe_action
+                .as_ref()
+                .is_some_and(is_chapter_map_action)
         {
             resumed.last_safe_action = None;
         }
@@ -1727,6 +1787,7 @@ impl DeviceManager {
         let mut state = self.state.write().await;
         if state.activity_session.status != TaskStatus::Paused
             || state.activity_session.config_id != config_id
+            || state.click_generation != generation
         {
             return Err(AppError::new(
                 "ACTIVITY_RESUME_STALE",
@@ -1734,7 +1795,11 @@ impl DeviceManager {
                 "请重新检查任务状态",
             ));
         }
+        let changed_page = state.activity_session.current_state != resumed.current_state;
         state.activity_session = resumed;
+        if changed_page {
+            state.check_failure_limit(&config);
+        }
         state.capture_failures = 0;
         state.ticket_waits = 0;
         state.activity_deadline = Some(self.activity_runtime.now() + Duration::from_secs(60));
@@ -1936,14 +2001,7 @@ impl DeviceManager {
                 state.config.click_settings.press_minimum_ms = press.minimum_ms;
                 state.config.click_settings.press_maximum_ms = press.maximum_ms;
             }
-            let tapped = self
-                .tap_screen(ClickTarget::Rect {
-                    left: close.left,
-                    top: close.top,
-                    width: close.width,
-                    height: close.height,
-                })
-                .await;
+            let tapped = self.tap_activity_rect(close, generation).await;
             let mut state = self.state.write().await;
             if !state.accepts_step_result(&config_id, generation) {
                 return Ok(state.activity_session.clone());
@@ -2035,7 +2093,40 @@ impl DeviceManager {
                     && state.activity_session.return_to == Some(page)
             };
             if checkpoint {
-                return self.farming_loop_checkpoint(&bytes).await;
+                return self.farming_loop_checkpoint(&bytes, generation).await;
+            }
+        }
+        // Settle a return before checking for another opponent, target or available refresh.
+        {
+            let mut state = self.state.write().await;
+            if !state.accepts_step_result(&config_id, generation) {
+                return Ok(state.activity_session.clone());
+            }
+            if state.activity_session.current_state != Some(page) {
+                if let Err(error) = state.activity_session.observe_for(config.kind, page) {
+                    state.pause_activity_session(&error.message);
+                    return Ok(state.activity_session.clone());
+                }
+                state.check_failure_limit(&config);
+                state.handled_popups = 0;
+                state.chapter_map_tapped_at = None;
+                state.chapter_map_retried = false;
+                state.activity_deadline = Some(
+                    self.activity_runtime.now()
+                        + Duration::from_secs(match page {
+                            crate::activity::PageState::Battling => 15 * 60,
+                            crate::activity::PageState::Reward => 90,
+                            _ => 60,
+                        }),
+                );
+            }
+            if state.activity_session.return_to.is_some()
+                || matches!(
+                    state.activity_session.status,
+                    TaskStatus::Completed | TaskStatus::Paused
+                )
+            {
+                return Ok(state.activity_session.clone());
             }
         }
         let profile = config.states.iter().find(|profile| profile.state == page);
@@ -2106,44 +2197,9 @@ impl DeviceManager {
                         .await);
                 }
             }
-        } else if let Some(exploration) = config.exploration.as_ref()
-            && page == crate::activity::PageState::StageEntry
-        {
-            if !features_match(
-                &bytes,
-                &exploration.chapter_entry,
-                config.matching.threshold,
-            )? {
-                return Ok(self
-                    .pause_activity("探索地图上未找到已校准的第 28 章入口")
-                    .await);
-            }
-            (
-                profile.and_then(|profile| profile.action),
-                SafeAction::ExplorationChapter,
-            )
-        } else if let Some(exploration) = config.exploration.as_ref()
-            && page == crate::activity::PageState::ChapterEntry
-        {
-            if !features_match(
-                &bytes,
-                &exploration.chapter_requirements,
-                config.matching.threshold,
-            )? {
-                return Ok(self
-                    .pause_activity("章节弹窗不是困难第 28 章，未发送输入")
-                    .await);
-            }
-            (
-                profile.and_then(|profile| profile.action),
-                SafeAction::Page(page),
-            )
-        } else if let Some(exploration) = config.exploration.as_ref()
-            && page == crate::activity::PageState::ChapterMap
-        {
-            // Set when the retry did not start a battle either: leave and enter the chapter again.
+        } else if config.kind == ActivityKind::HardExploration {
             let mut leave_now = false;
-            {
+            if page == crate::activity::PageState::ChapterMap {
                 // A target or the chapter-end chest was already tapped on this chapter map: wait
                 // for the next page instead of tapping again while the character is walking.
                 // One retry is allowed once the character has had time to reach the target
@@ -2171,105 +2227,34 @@ impl DeviceManager {
                     }
                 }
             }
-            let mut chosen = None;
-            for (index, target) in exploration.targets.iter().enumerate() {
-                if leave_now {
-                    break;
-                }
-                if features_match(&bytes, &target.features, config.matching.threshold)? {
-                    chosen = Some((target.action, SafeAction::ExplorationTarget(index as u8)));
-                    break;
-                }
-            }
-            if chosen.is_none()
-                && !leave_now
-                && let Some(area) = exploration.search_area
-                && !exploration.markers.is_empty()
-            {
-                let search = MarkerSearch::new(&bytes)?;
-                let mut hits = Vec::with_capacity(exploration.markers.len());
-                for marker in &exploration.markers {
-                    hits.push(search.best(&marker.feature, area, config.matching.threshold)?);
-                }
-                if let Some((index, best)) = hits
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, hit)| hit.map(|hit| (index, hit)))
-                {
-                    // Another marker scoring about as well on the same place means the target's
-                    // kind is not unique in this frame: pause instead of guessing.
-                    let ambiguous = hits.iter().enumerate().any(|(other, hit)| {
-                        other != index
-                            && hit.is_some_and(|hit| {
-                                hit.region.overlaps(best.region)
-                                    && best.score - hit.score < config.matching.minimum_margin
-                            })
-                    });
-                    if ambiguous {
-                        return Ok(self
-                            .pause_activity("章节内地图上的目标标志不唯一，无法判断目标类型")
-                            .await);
-                    }
-                    chosen = Some((best.region, SafeAction::ExplorationMarker(index as u8)));
-                }
-            }
-            if chosen.is_none()
-                && !leave_now
-                && let Some(chapter_end) = &exploration.chapter_end
-                && features_match(&bytes, &chapter_end.features, config.matching.threshold)?
-            {
-                chosen = chapter_end
-                    .action
-                    .map(|action| (action, SafeAction::ExplorationChapterEnd));
-            }
-            if chosen.is_none() {
-                // Nothing left in view: leave through the calibrated jump back to the chapter
-                // popup, which enters the chapter again like the chest does.
-                chosen = config
-                    .navigation_edges()
-                    .into_iter()
-                    .find(|edge| {
-                        edge.from == PageRef::State(crate::activity::PageState::ChapterMap)
-                            && edge.to == PageRef::State(crate::activity::PageState::ChapterEntry)
-                    })
-                    .map(|edge| (edge.action, SafeAction::ExplorationLeave));
-                if chosen.is_some()
-                    && self
-                        .state
-                        .read()
-                        .await
-                        .activity_session
-                        .left_chapter_without_battle()
-                {
-                    return Ok(self
-                        .pause_activity("退出并重新进入章节后仍没有可信目标")
-                        .await);
-                }
-            }
-            let Some((action, key)) = chosen else {
-                if leave_now {
-                    // No calibrated way out: keep waiting until the step deadline pauses.
+            let chosen = if leave_now {
+                // No calibrated way out: keep waiting until the step deadline pauses.
+                let Some(exit) = config.chapter_exit() else {
                     return Ok(self.state.read().await.activity_session.clone());
+                };
+                Some(exit)
+            } else {
+                match config.exploration_action(&bytes, page) {
+                    Ok(action) => action,
+                    Err(error) => return Ok(self.pause_activity(&error.message).await),
                 }
-                {
-                    // Count a settlement that returned to this empty map before pausing, so the
-                    // last run of the budget completes instead of pausing one run short.
-                    let mut state = self.state.write().await;
-                    if state.activity_session.current_state != Some(page) {
-                        if let Err(error) = state.activity_session.observe_for(config.kind, page) {
-                            state.pause_activity_session(&error.message);
-                            return Ok(state.activity_session.clone());
-                        }
-                        if state.activity_session.status == TaskStatus::Completed {
-                            return Ok(state.activity_session.clone());
-                        }
-                    }
-                }
-                return Ok(self
-                    .pause_activity("章节内地图上没有可信目标或章节结束宝箱")
-                    .await);
             };
-            (Some(action), key)
+            if matches!(chosen, Some((_, SafeAction::ExplorationLeave)))
+                && self
+                    .state
+                    .read()
+                    .await
+                    .activity_session
+                    .left_chapter_without_battle()
+            {
+                return Ok(self
+                    .pause_activity("退出并重新进入章节后仍没有可信目标")
+                    .await);
+            }
+            match chosen {
+                Some((action, key)) => (Some(action), key),
+                None => (None, SafeAction::Page(page)),
+            }
         } else if config.kind == ActivityKind::RealmRaid
             && page == crate::activity::PageState::Opponent
         {
@@ -2311,69 +2296,7 @@ impl DeviceManager {
             )
         };
         {
-            let mut state = self.state.write().await;
-            if state.activity_session.current_state != Some(page) {
-                if let Err(error) = state.activity_session.observe_for(config.kind, page) {
-                    state.pause_activity_session(&error.message);
-                }
-                let failure_limit = config
-                    .realm_raid
-                    .as_ref()
-                    .map(|realm_raid| realm_raid.failure_limit)
-                    .or(config
-                        .exploration
-                        .as_ref()
-                        .map(|exploration| exploration.failure_limit));
-                if page == crate::activity::PageState::Defeat
-                    && failure_limit
-                        .is_some_and(|limit| state.activity_session.consecutive_failures >= limit)
-                {
-                    state.pause_activity_session("连续失败达到安全上限，请检查阵容或对手");
-                }
-                state.handled_popups = 0;
-                state.chapter_map_tapped_at = None;
-                state.chapter_map_retried = false;
-                state.activity_deadline = Some(
-                    self.activity_runtime.now()
-                        + Duration::from_secs(match page {
-                            crate::activity::PageState::Battling => 15 * 60,
-                            crate::activity::PageState::Reward => 90,
-                            _ => 60,
-                        }),
-                );
-            }
-            let session = &mut state.activity_session;
-            let in_loop_phase = |phase| {
-                session
-                    .farming_loop
-                    .as_ref()
-                    .is_some_and(|farming_loop| farming_loop.phase == phase)
-            };
-            // A finished chapter or raid round returns to the explore map, where the loop reads
-            // the ticket gauge and picks the next phase; nothing is tapped on this page.
-            let phase_ended = (session.status != TaskStatus::Paused
-                && page == crate::activity::PageState::ChapterEntry
-                && in_loop_phase(LoopPhase::Exploration)
-                && matches!(
-                    session.last_safe_action,
-                    Some(SafeAction::ExplorationChapterEnd | SafeAction::ExplorationLeave)
-                ))
-                || (session.status == TaskStatus::Completed && in_loop_phase(LoopPhase::RealmRaid));
-            if phase_ended {
-                session.status = TaskStatus::Navigating;
-                session.return_to = Some(crate::activity::PageState::StageEntry);
-                session.last_event = Some(TaskEvent {
-                    kind: "loopReturning".into(),
-                    detail: "返回探索地图读取挑战券".into(),
-                });
-                return Ok(session.clone());
-            }
-            if matches!(
-                state.activity_session.status,
-                TaskStatus::Completed | TaskStatus::Paused
-            ) {
-                return Ok(state.activity_session.clone());
-            }
+            let state = self.state.read().await;
             if state.activity_session.last_safe_action.as_ref() == Some(&action_key) {
                 return Ok(state.activity_session.clone());
             }
@@ -2408,14 +2331,7 @@ impl DeviceManager {
                 state.config.click_settings.press_minimum_ms = press.minimum_ms;
                 state.config.click_settings.press_maximum_ms = press.maximum_ms;
             }
-            let tapped = self
-                .tap_screen(ClickTarget::Rect {
-                    left: rect.left,
-                    top: rect.top,
-                    width: rect.width,
-                    height: rect.height,
-                })
-                .await;
+            let tapped = self.tap_activity_rect(rect, generation).await;
             let mut state = self.state.write().await;
             if !state.accepts_step_result(&config_id, generation) {
                 return Ok(state.activity_session.clone());
@@ -2442,7 +2358,6 @@ impl DeviceManager {
             state.activity_session.record_click(click);
             state.tapped_since_resume = true;
             state.transition_tap_at = Some(self.activity_runtime.now());
-            state.activity_session.last_safe_action = Some(action_key.clone());
             if is_chapter_map_action(&action_key) {
                 state.chapter_map_tapped_at = Some(self.activity_runtime.now());
             }
@@ -2526,9 +2441,20 @@ impl DeviceManager {
     /// switches back to exploration; during exploration it reads the ticket gauge and switches
     /// to realm raid on a confirmed full reading, continues exploring on a confirmed non-full one,
     /// and pauses when the count stays unknown.
-    async fn farming_loop_checkpoint(&self, bytes: &[u8]) -> Result<ActivitySession, AppError> {
+    async fn farming_loop_checkpoint(
+        &self,
+        bytes: &[u8],
+        generation: u64,
+    ) -> Result<ActivitySession, AppError> {
         let farming_loop = {
-            let state = self.state.read().await;
+            let mut state = self.state.write().await;
+            if state.click_generation != generation {
+                return Ok(state.activity_session.clone());
+            }
+            // A preview or a previous loop must not supply the first of the two readings.
+            if state.ticket_waits == 0 {
+                state.ticket_gauge = None;
+            }
             match state.activity_session.farming_loop.clone() {
                 Some(farming_loop) => farming_loop,
                 // Stopped while this step ran.
@@ -2536,22 +2462,18 @@ impl DeviceManager {
             }
         };
         if farming_loop.phase == LoopPhase::RealmRaid {
-            return self.switch_loop_phase(LoopPhase::Exploration, bytes).await;
+            return self
+                .switch_loop_phase(LoopPhase::Exploration, bytes, generation)
+                .await;
         }
-        let reading = match self
+        let reading = self
             .read_ticket_gauge(&farming_loop.exploration_config_id)
-            .await
-        {
-            Ok(reading) => reading,
-            Err(error) => {
-                return Ok(self
-                    .pause_activity(&format!("读取挑战券失败：{}", error.message))
-                    .await);
-            }
-        };
-        let evaluation = &reading.evaluation;
+            .await;
         let mut state = self.state.write().await;
         // A pause, stop or resume while the gauge was read owns the session now.
+        if state.click_generation != generation {
+            return Ok(state.activity_session.clone());
+        }
         let session = &mut state.activity_session;
         let unchanged = session.status == TaskStatus::Navigating
             && session.return_to == Some(crate::activity::PageState::StageEntry)
@@ -2562,12 +2484,22 @@ impl DeviceManager {
         if !unchanged {
             return Ok(session.clone());
         }
+        let reading = match reading {
+            Ok(reading) => reading,
+            Err(error) => {
+                state.pause_and_cancel_input(&format!("读取挑战券失败：{}", error.message));
+                return Ok(state.activity_session.clone());
+            }
+        };
+        let evaluation = &reading.evaluation;
         if let Some(farming_loop) = session.farming_loop.as_mut() {
             farming_loop.ticket_verdict = Some(evaluation.verdict);
         }
         if reading.switch_allowed {
             drop(state);
-            return self.switch_loop_phase(LoopPhase::RealmRaid, bytes).await;
+            return self
+                .switch_loop_phase(LoopPhase::RealmRaid, bytes, generation)
+                .await;
         }
         if evaluation.verdict == TicketVerdict::NotFull {
             let session = &mut state.activity_session;
@@ -2617,6 +2549,7 @@ impl DeviceManager {
         &self,
         next: LoopPhase,
         bytes: &[u8],
+        generation: u64,
     ) -> Result<ActivitySession, AppError> {
         let (farming_loop, exploration, raid) = {
             let state = self.state.read().await;
@@ -2653,11 +2586,11 @@ impl DeviceManager {
                 .pause_activity("切换阶段前，下一阶段的配置未能确认当前是探索地图")
                 .await);
         }
-        self.cancel_pending_click().await;
         let mut state = self.state.write().await;
         let current = &state.activity_session;
         // A stop, pause or config change while switching owns the session now.
-        if current.status != TaskStatus::Navigating
+        if state.click_generation != generation
+            || current.status != TaskStatus::Navigating
             || current.farming_loop.as_ref().map(|item| item.phase) != Some(farming_loop.phase)
         {
             return Ok(current.clone());
@@ -2867,14 +2800,7 @@ impl DeviceManager {
                 self.pause_activity(&reason).await,
             )));
         }
-        let tapped = self
-            .tap_screen(ClickTarget::Rect {
-                left: edge.action.left,
-                top: edge.action.top,
-                width: edge.action.width,
-                height: edge.action.height,
-            })
-            .await;
+        let tapped = self.tap_activity_rect(edge.action, generation).await;
         let mut state = self.state.write().await;
         if !state.accepts_step_result(&config_id, generation) {
             return Ok(NavigationOutcome::Done(Box::new(
@@ -2904,7 +2830,6 @@ impl DeviceManager {
         state.tapped_since_resume = true;
         state.transition_tap_at = Some(now);
         let action = SafeAction::Navigation(edge.to);
-        state.activity_session.last_safe_action = Some(action.clone());
         let runtime = &mut *state;
         runtime
             .activity_timeline
@@ -6153,6 +6078,11 @@ mod tests {
 
     #[tokio::test]
     async fn realm_raid_pauses_when_the_consecutive_failure_limit_is_reached() {
+        check_raid_failure_limit(false).await;
+        check_raid_failure_limit(true).await;
+    }
+
+    async fn check_raid_failure_limit(pause_during_battle: bool) {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
@@ -6193,10 +6123,15 @@ mod tests {
         manager.save_activity_config(config).await.unwrap();
         manager.start_activity("config".into(), 1).await.unwrap();
 
-        for _ in 0..7 {
+        for _ in 0..6 {
             manager.advance_activity().await.unwrap();
         }
-        let session = manager.state.read().await.activity_session.clone();
+        let session = if pause_during_battle {
+            manager.pause_activity("用户暂停").await;
+            manager.resume_activity().await.unwrap()
+        } else {
+            manager.advance_activity().await.unwrap()
+        };
 
         assert_eq!(session.status, TaskStatus::Paused);
         assert_eq!(session.completed_runs, 0);
@@ -9801,6 +9736,14 @@ mod tests {
         let mut config = realm_raid_config(&loop_raid_pages());
         config.id = "raid".into();
         use_explore_map(&mut config);
+        // After one loss and one win the grid has no opponent or refresh. The round must
+        // still settle and return to the explore map without needing a third target.
+        let raid = config.realm_raid.as_mut().unwrap();
+        let unavailable = raid.progress_rewards[0].features.clone();
+        for opponent in &mut raid.opponents[2..] {
+            opponent.available_features = unavailable.clone();
+        }
+        raid.refresh.features = unavailable;
         config
             .navigation
             .edges
@@ -9947,6 +9890,34 @@ mod tests {
         assert_eq!(farming_loop.raid_rounds, 1);
         assert_eq!(farming_loop.raid_runs, 1);
         assert_eq!(farming_loop.ticket_verdict, Some(TicketVerdict::NotFull));
+    }
+
+    #[tokio::test]
+    async fn farming_loop_does_not_count_a_reward_that_disappeared_before_the_tap() {
+        let mut config = loop_exploration_config();
+        config
+            .states
+            .iter_mut()
+            .find(|profile| profile.state == PageState::Reward)
+            .unwrap()
+            .require_stable = true;
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let frames = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+            (exploration_page(PageState::Reward), false),
+            (chapter_map(Some((2, 2)), false), false),
+        ];
+
+        let session = run_loop_with_config(config, 1, 1, &frames).await;
+        assert_eq!(session.completed_runs, 0);
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("领取"));
     }
 
     #[tokio::test]
@@ -10225,6 +10196,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn farming_loop_cancels_a_tap_delayed_past_the_time_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let adb_path = directory.path().join("adb.exe");
+        std::fs::write(&adb_path, []).unwrap();
+        let below = explore_map(TICKETS_ONE_BELOW);
+        let runner = Arc::new(FakeRunner::with_outputs(vec![
+            success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+            success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            success_bytes(&below),
+            success_bytes(&below),
+            success_bytes(&below),
+            tap(),
+        ]));
+        let runtime = Arc::new(FakeActivityRuntime::new(3));
+        let manager = DeviceManager::with_runner_and_activity_runtime(
+            directory.path().join("loop.json"),
+            runner.clone(),
+            runtime.clone(),
+        );
+        manager.set_adb_path(adb_path).await.unwrap();
+        let mut exploration = loop_exploration_config();
+        exploration.click_delay = TimingRange {
+            minimum_ms: 1000,
+            maximum_ms: 1000,
+        };
+        manager.save_activity_config(exploration).await.unwrap();
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 1)
+            .await
+            .unwrap();
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        runtime.advance(Duration::from_millis(59_500));
+
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(runtime.sleeps(), [Duration::from_secs(1)]);
+        assert_eq!(swipe_count(&runner).await, 0);
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("总时长"));
+
+        // The expired loop must not block an explicit manual tap while paused.
+        manager.tap_screen(Point { x: 8, y: 8 }).await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 1);
+    }
+
+    #[tokio::test]
     async fn farming_loop_resumes_after_a_user_pause_at_the_explore_map_checkpoint() {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
@@ -10309,6 +10330,137 @@ mod tests {
             .await
             .unwrap();
         (manager, runner)
+    }
+
+    #[tokio::test]
+    async fn hard_exploration_preview_shows_only_trusted_actions_without_tapping() {
+        let marker = chapter_map(Some((6, 6)), false);
+        let (manager, runner) = loop_manager(&[
+            (marker.clone(), false),
+            (marker, false),
+            (exploration_page(PageState::ChapterEntry), false),
+        ])
+        .await;
+        manager.stop_activity().await;
+        let preview = || async {
+            manager.capture_screen().await.unwrap();
+            let result = manager
+                .preview_activity_recognition("exploration")
+                .await
+                .unwrap();
+            serde_json::to_value(result).unwrap()["explorationPreview"].clone()
+        };
+        let found = preview().await;
+        assert_eq!(
+            found["region"],
+            serde_json::json!({"left":6,"top":6,"width":4,"height":4})
+        );
+        assert!(found["label"].as_str().unwrap().contains("普通目标"));
+
+        let mut config = loop_exploration_config();
+        let exploration = config.exploration.as_mut().unwrap();
+        let mut boss = exploration.markers[0].clone();
+        boss.name = "首领".into();
+        exploration.markers.push(boss);
+        exploration.chapter_requirements[0] = exploration.chapter_entry[0].clone();
+        manager.save_activity_config(config).await.unwrap();
+        let ambiguous = preview().await;
+        assert!(ambiguous["region"].is_null());
+        assert!(ambiguous["label"].as_str().unwrap().contains("不唯一"));
+        let wrong_chapter = preview().await;
+        assert!(wrong_chapter["region"].is_null());
+        assert!(
+            wrong_chapter["label"]
+                .as_str()
+                .unwrap()
+                .contains("困难第 28 章")
+        );
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_resumes_at_the_chapter_popup_by_returning_to_read_tickets() {
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let chapter = || exploration_page(PageState::ChapterEntry);
+        let frames = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (chapter(), true),
+            (chapter_map(None, true), true),
+            (chapter(), false),
+            (chapter(), true),
+            (explore_map(TICKETS_AT_CAP), false),
+            (explore_map(TICKETS_AT_CAP), false),
+        ];
+        let (manager, runner) = loop_manager(&frames).await;
+        for _ in 0..5 {
+            manager.advance_activity().await.unwrap();
+        }
+        manager.pause_activity("用户暂停").await;
+
+        let resumed = manager.resume_activity().await.unwrap();
+        assert_eq!(resumed.return_to, Some(PageState::StageEntry));
+        manager.advance_activity().await.unwrap();
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        let progress = session.farming_loop.unwrap();
+        assert_eq!(progress.phase, LoopPhase::RealmRaid);
+        assert_eq!(progress.exploration_runs, 0);
+        assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_resumes_on_the_grid_after_claiming_the_rounds_last_reward() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let frames = [
+            (full(), false),
+            (full(), false),
+            (full(), true),
+            (raid_page(PageState::Challenge), true),
+            (raid_page(PageState::Opponent), true),
+            (raid_page(PageState::BattleReady), true),
+            (raid_page(PageState::Battling), false),
+            (raid_page(PageState::Reward), true),
+            (raid_page(PageState::Challenge), false),
+            (raid_page(PageState::Challenge), true),
+            (explore_map(TICKETS_ONE_BELOW), false),
+        ];
+        let (manager, runner) = loop_manager(&frames).await;
+        for _ in 0..8 {
+            manager.advance_activity().await.unwrap();
+        }
+        manager.pause_activity("用户暂停").await;
+
+        let resumed = manager.resume_activity().await.unwrap();
+        assert_eq!(resumed.completed_runs, 1);
+        assert_eq!(resumed.status, TaskStatus::Navigating);
+        assert_eq!(resumed.return_to, Some(PageState::StageEntry));
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        let progress = session.farming_loop.unwrap();
+        assert_eq!(progress.phase, LoopPhase::Exploration);
+        assert_eq!(progress.raid_runs, 1);
+        assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_needs_two_new_ticket_frames_after_restart() {
+        let frames = [(); 3].map(|_| (explore_map(TICKETS_AT_CAP), false));
+        let (manager, runner) = loop_manager(&frames).await;
+        manager.advance_activity().await.unwrap();
+        manager.stop_activity().await;
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+
+        let first = manager.advance_activity().await.unwrap();
+        assert_eq!(first.config_id, "exploration");
+        assert_eq!(first.return_to, Some(PageState::StageEntry));
+        let confirmed = manager.advance_activity().await.unwrap();
+        assert_eq!(confirmed.config_id, "raid");
+        assert_eq!(swipe_count(&runner).await, 0);
     }
 
     #[tokio::test]

@@ -553,11 +553,53 @@ describe('desktop device workflow', () => {
     await resumeButtons[0]!.trigger('click')
     await flushPromises()
     expect(device.previewActivityRecognition).toHaveBeenCalledWith('activity-1')
-    const confirm = paused.findAll('button').find((button) => button.text().includes('确认恢复'))
-    expect(confirm).toBeDefined()
-    await confirm!.trigger('click')
+    const resume = paused.findAll('button').find((button) => button.text().includes('确认恢复'))
+    expect(resume).toBeDefined()
+    await resume!.trigger('click')
     await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
     expect(device.resumeActivity).toHaveBeenCalledOnce()
+  })
+
+  it('discards resume confirmation when recognition fails, the frame or device changes, or the task stops', async () => {
+    const other = { ...readyState.devices[0]!, serial: 'second-device' }
+    const state = {
+      ...readyState, devices: [...readyState.devices, other], activityConfigs: [activityConfig],
+      activitySession: { ...readyState.activitySession, configId: activityConfig.id, status: 'paused' as const },
+    }
+    device.getAppAppState.mockResolvedValueOnce(state)
+    device.selectDevice.mockResolvedValueOnce({ ...state, activeDeviceSerial: other.serial })
+    const wrapper = mount(App)
+    await flushPromises()
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)
+    const recognize = async () => {
+      await button('重新识别')!.trigger('click')
+      await flushPromises()
+      expect(button('确认恢复')).toBeDefined()
+    }
+
+    await recognize()
+    device.captureScreen.mockRejectedValueOnce(new Error('截图失败'))
+    await button('重新识别')!.trigger('click')
+    await flushPromises()
+    expect(button('确认恢复')).toBeUndefined()
+
+    await recognize()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    expect(button('确认恢复')).toBeUndefined()
+
+    await recognize()
+    await wrapper.get('#device-select').setValue(other.serial)
+    await flushPromises()
+    expect(button('确认恢复')).toBeUndefined()
+
+    await recognize()
+    await button('停止')!.trigger('click')
+    await flushPromises()
+    expect(button('确认恢复')).toBeUndefined()
+    expect(device.resumeActivity).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('starts a bounded farming loop from an exploration and a realm raid config and shows its phase', async () => {
@@ -571,24 +613,72 @@ describe('desktop device workflow', () => {
     })
     const wrapper = mount(App)
     await flushPromises()
-    await wrapper.get('#loop-raid-runs').setValue(31)
-    await wrapper.get('[data-testid="farming-loop-start"]').trigger('click')
-    await flushPromises()
-    expect(device.startFarmingLoop).not.toHaveBeenCalled()
-
+    expect(wrapper.text()).toContain(`本机 ADB 活动设备 ${readyState.activeDeviceSerial}`)
+    expect(wrapper.text()).toContain('使用 UU 远程时，请在被控 Windows 上同时运行本工具和 MuMu')
+    expect(wrapper.text()).toContain('请在游戏内确认活动仍可获取碎片')
     await wrapper.get('#loop-exploration-config').setValue('exploration-1')
     await wrapper.get('#loop-raid-config').setValue('raid-1')
+    await wrapper.get('#loop-raid-runs').setValue(31)
+    const start = wrapper.get('[data-testid="farming-loop-start"]')
+    await start.trigger('click')
+    await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(device.startFarmingLoop).not.toHaveBeenCalled()
+    expect(wrapper.get('.status-bar').text()).toContain('每轮突破次数须为 1–30')
+
     await wrapper.get('#loop-exploration-runs').setValue(40)
     await wrapper.get('#loop-raid-runs').setValue(30)
     await wrapper.get('#loop-max-minutes').setValue(90)
-    await wrapper.get('[data-testid="farming-loop-start"]').trigger('click')
+    vi.mocked(confirm).mockResolvedValueOnce(false)
+    await start.trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('当前绘卷活动仍可获得碎片'), expect.any(Object))
+    expect(device.startFarmingLoop).not.toHaveBeenCalled()
+    expect(wrapper.get('.status-bar').text()).toContain('未启动绘卷循环')
+
+    let approve!: (confirmed: boolean) => void
+    vi.mocked(confirm).mockReturnValueOnce(new Promise((resolve) => { approve = resolve }))
+    await start.trigger('click')
+    expect(start.attributes('disabled')).toBeDefined()
+    expect(device.startFarmingLoop).not.toHaveBeenCalled()
+    await wrapper.get('#loop-max-minutes').setValue(120)
+    approve(true)
     await flushPromises()
 
+    expect(device.startFarmingLoop).toHaveBeenCalledOnce()
     expect(device.startFarmingLoop).toHaveBeenCalledWith('exploration-1', 'raid-1', 40, 30, 90)
     const text = wrapper.text()
-    expect(text).toContain('结界突破')
+    expect(text).toContain('当前阶段结界突破')
     expect(text).toContain('12 / 40')
     expect(text).toContain('2（第 1 轮）')
+    expect(text).toContain('上次读券（探索地图）已满')
+    expect(text).toContain('绘卷碎片掉落未知')
+    expect(text).toContain('手动捐献')
+  })
+
+  it('keeps a farming loop paused until the event is confirmed again on resume', async () => {
+    const loop = { explorationConfigId: 'exploration-1', raidConfigId: 'raid-1', phase: 'realmRaid', explorationTarget: 40, raidRunsPerRound: 30, maxMinutes: 90, explorationRuns: 12, raidRuns: 0, raidRounds: 1, ticketVerdict: 'full' }
+    const session = { ...readyState.activitySession, configId: loop.raidConfigId, status: 'paused', farmingLoop: loop }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activitySession: session })
+    device.resumeActivity.mockResolvedValueOnce({ ...session, pauseReason: { code: 'safetyPause', message: '连续失败达到安全上限' } })
+    vi.mocked(confirm).mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const wrapper = mount(App)
+    await flushPromises()
+    const resume = async () => {
+      await wrapper.findAll('button').find((button) => button.text() === '重新识别')!.trigger('click')
+      await flushPromises()
+      await wrapper.findAll('button').find((button) => button.text() === '确认恢复')!.trigger('click')
+      await flushPromises()
+    }
+    await resume()
+    expect(device.resumeActivity).not.toHaveBeenCalled()
+    expect(wrapper.get('.status-bar').text()).toContain('保持暂停')
+    await resume()
+    expect(confirm).toHaveBeenCalledTimes(2)
+    expect(device.resumeActivity).toHaveBeenCalledOnce()
+    expect(wrapper.get('.status-bar').text()).toContain('连续失败达到安全上限')
+    expect(wrapper.get('.status-bar').text()).not.toContain('已确认恢复任务')
+    wrapper.unmount()
   })
 
   it('rejects a target above the thirty-ticket capacity before invoking Tauri', async () => {
@@ -640,6 +730,47 @@ describe('desktop device workflow', () => {
 
     const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
     expect(saved.states.find((profile) => profile.state === 'defeat')).toEqual(expect.objectContaining({ action: { left: 100, top: 50, width: 200, height: 100 }, features: [expect.objectContaining({ signature: Array(48).fill(7) })] }))
+    wrapper.unmount()
+  })
+
+  it('previews an exploration target without tapping and clears stale single-frame results', async () => {
+    const exploration = { ...activityConfig, id: 'exploration-1', kind: 'hardExploration' as const }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [exploration, activityConfig] })
+    const page = { matchedPage: { kind: 'state', value: 'chapterMap' }, matchedState: 'chapterMap', scores: [], reason: null }
+    const target = { label: '目标标志“首领”', region: { left: 10, top: 20, width: 30, height: 40 } }
+    device.previewActivityRecognition
+      .mockResolvedValueOnce({ ...page, explorationPreview: target })
+      .mockRejectedValueOnce(new Error('无法读取当前帧'))
+      .mockResolvedValueOnce({ ...page, explorationPreview: { label: '未找到可信目标', region: null } })
+      .mockResolvedValueOnce({ ...page, explorationPreview: target })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue(exploration.id)
+    const preview = wrapper.findAll('button').find((button) => button.text() === '预览识别评分')!
+    await preview.trigger('click')
+    await flushPromises()
+    expect(device.previewActivityRecognition).toHaveBeenCalledWith(exploration.id)
+    expect(wrapper.text()).toContain('单帧预览（不会点击）')
+    expect(wrapper.text()).toContain(target.label)
+    expect(wrapper.text()).toContain('左上角 (10, 20)，尺寸 30 × 40 像素')
+
+    await preview.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain(target.label)
+    await preview.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('未找到可信目标')
+    expect(wrapper.text()).not.toContain('左上角 (10, 20)')
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('单帧预览')
+    await preview.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(target.label)
+    await wrapper.get('#activity-config').setValue(activityConfig.id)
+    expect(wrapper.text()).not.toContain('单帧预览')
+    expect(device.tapScreen).not.toHaveBeenCalled()
+    expect(device.startActivity).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
