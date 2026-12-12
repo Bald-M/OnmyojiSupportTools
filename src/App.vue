@@ -15,6 +15,7 @@ import {
 import { confirm, open, save } from '@tauri-apps/plugin-dialog'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 
+import { calibrationGroups, formatRect, type CalibrationItem } from './lib/calibration-items'
 import { calculateContainedImageRect, mapClientPointToImage } from './lib/coordinates'
 import {
   captureScreen,
@@ -308,6 +309,18 @@ const selectionStyle = computed(() => {
   const fitted = calculateContainedImageRect({ left: 0, top: 0, width: stageSize.width, height: stageSize.height }, imageSize)
   const target = selectedTarget.value
   return { left: `${fitted.left + target.left / imageSize.width * fitted.width}px`, top: `${fitted.top + target.top / imageSize.height * fitted.height}px`, width: `${target.width / imageSize.width * fitted.width}px`, height: `${target.height / imageSize.height * fitted.height}px` }
+})
+
+// Calibrated regions of the draft, listed so a wrong or outdated one can be removed or replaced alone.
+const editableGroups = computed(() => draftConfig.value ? calibrationGroups(draftConfig.value, currentPageLabels.value, (page) => pageRefLabel(page, draftConfig.value)) : [])
+const highlightedItemKey = ref<string | null>(null)
+const highlightedItem = computed(() => editableGroups.value.flatMap((group) => group.items).find((item) => item.key === highlightedItemKey.value) ?? null)
+watch(() => draftConfig.value?.id, () => { highlightedItemKey.value = null })
+const highlightStyle = computed(() => {
+  const region = highlightedItem.value?.region
+  if (!region || !imageSize.width || !imageSize.height || !stageSize.width || !stageSize.height) return { display: 'none' }
+  const fitted = calculateContainedImageRect({ left: 0, top: 0, width: stageSize.width, height: stageSize.height }, imageSize)
+  return { left: `${fitted.left + region.left / imageSize.width * fitted.width}px`, top: `${fitted.top + region.top / imageSize.height * fitted.height}px`, width: `${region.width / imageSize.width * fitted.width}px`, height: `${region.height / imageSize.height * fitted.height}px` }
 })
 
 const selectionControlsStyle = computed(() => {
@@ -729,6 +742,24 @@ function setNavigationJump() {
 
 function removeNavigationJump(index: number) {
   draftConfig.value?.navigation.edges.splice(index, 1)
+}
+
+function toggleCalibrationHighlight(item: CalibrationItem) {
+  highlightedItemKey.value = highlightedItemKey.value === item.key ? null : item.key
+}
+
+function removeCalibrationItem(group: string, item: CalibrationItem) {
+  item.remove()
+  highlightedItemKey.value = null
+  setStatus('neutral', `已从草稿删除${group}的${item.label}；点“保存配置”后生效。`)
+}
+
+function replaceCalibrationItem(group: string, item: CalibrationItem) {
+  const rect = selectedRect()
+  if (!rect || !item.replace) { setStatus('error', '请先在当前截图上框选新的区域。'); return }
+  item.replace(rect)
+  highlightedItemKey.value = item.key
+  setStatus('neutral', `已用当前选区替换${group}的${item.label}；点“保存配置”后生效。`)
 }
 
 function saveCalibration() {
@@ -1462,6 +1493,9 @@ onBeforeUnmount(() => {
             <span>选择在线设备，然后点击“刷新截图”。</span>
           </div>
           <span class="coordinate-marker" :style="markerStyle" aria-hidden="true" />
+          <span v-if="highlightedItem" class="highlight-rect" data-testid="calibration-highlight" :style="highlightStyle" aria-hidden="true">
+            <span class="selection-label">{{ highlightedItem.label }}</span>
+          </span>
           <span v-if="selectedTarget?.kind === 'rect'" class="selection-rect" :style="selectionStyle" aria-hidden="true">
             <span class="selection-label">{{ selectedTarget.width }} × {{ selectedTarget.height }} px</span>
           </span>
@@ -1658,6 +1692,20 @@ onBeforeUnmount(() => {
             <li v-for="(edge, index) in draftConfig.navigation.edges" :key="`${pageRefKey(edge.from)}>${pageRefKey(edge.to)}`">跳转：{{ pageRefLabel(edge.from, draftConfig) }} → {{ pageRefLabel(edge.to, draftConfig) }} <button class="button secondary" type="button" @click="removeNavigationJump(index)">删除</button></li>
             <li v-for="popup in draftConfig.knownPopups" :key="popup.name">弹窗“{{ popup.name }}”：{{ popupScopeLabel(popup.page, draftConfig) }}</li>
           </ul>
+          <details v-if="editableGroups.length" class="calibration-editor" data-testid="calibration-editor">
+            <summary>编辑已添加的特征和区域（修改只作用于草稿，保存后生效）</summary>
+            <details v-for="group in editableGroups" :key="group.key" class="calibration-group" :data-group="group.key">
+              <summary>{{ group.title }}（{{ group.items.length }} 项）</summary>
+              <ul>
+                <li v-for="item in group.items" :key="item.key" :data-item="item.key" :class="{ highlighted: highlightedItemKey === item.key }">
+                  <span>{{ item.label }} · {{ formatRect(item.region) }}</span>
+                  <button class="button secondary" type="button" :aria-pressed="highlightedItemKey === item.key" @click="toggleCalibrationHighlight(item)">高亮</button>
+                  <button v-if="item.replace" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="replaceCalibrationItem(group.title, item)">用当前选区替换</button>
+                  <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="removeCalibrationItem(group.title, item)">{{ item.removeLabel }}</button>
+                </li>
+              </ul>
+            </details>
+          </details>
         </div>
         <div class="activity-card">
           <h3>任务控制</h3>
