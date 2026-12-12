@@ -2002,7 +2002,12 @@ impl DeviceManager {
             let battle_ended = recognition
                 .matched_state
                 .is_some_and(|page| transition_allowed(config.kind, session.current_state, page));
-            let wait = within_grace && !battle_ended;
+            // An overlay can leave the battle visible or hide the page entirely.
+            // Suppress input only when a different, out-of-flow page is visible.
+            let wait = within_grace
+                && recognition.matched_page.is_some()
+                && recognition.matched_state != session.current_state
+                && !battle_ended;
             // Keep checking the battle's own rules and global conflicts while waiting.
             let detected = recognition.matched_page.as_ref().filter(|_| !wait);
             (session.popup_pages(detected), within_grace, wait)
@@ -10134,7 +10139,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conflicting_global_popups_still_pause_an_ongoing_battle() {
+    async fn an_ongoing_battle_only_closes_a_unique_confirmed_popup() {
         let mut config = loop_exploration_config();
         let battle = exploration_page(PageState::Battling);
         let mut overlay = image::load_from_memory(&battle).unwrap().to_rgb8();
@@ -10169,11 +10174,22 @@ mod tests {
             (chapter_map(Some((2, 2)), false), true),
             (exploration_page(PageState::BattleReady), true),
             (battle, false),
-            (overlay, false),
+            (overlay.clone(), false),
         ];
-        let session = run_loop_with_config(config, 2, 1, &script).await;
+        let session = run_loop_with_config(config.clone(), 2, 1, &script).await;
         assert_eq!(session.status, TaskStatus::Paused);
         assert!(session.pause_reason.unwrap().message.contains("弹窗"));
+
+        config.known_popups.pop();
+        for scope in [None, Some(PageRef::State(PageState::Battling))] {
+            config.known_popups[0].page = scope;
+            let pending = run_loop_with_config(config.clone(), 2, 1, &script).await;
+            assert_eq!(pending.status, TaskStatus::Battling);
+            let mut confirmed = script.to_vec();
+            confirmed.push((overlay.clone(), true));
+            let closed = run_loop_with_config(config.clone(), 2, 1, &confirmed).await;
+            assert_eq!(closed.status, TaskStatus::Battling);
+        }
     }
 
     #[tokio::test]
