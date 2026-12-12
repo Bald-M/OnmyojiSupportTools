@@ -1490,6 +1490,14 @@ impl ActivityConfig {
 
     pub fn preview_recognition(&self, png: &[u8]) -> Result<RecognitionResult, AppError> {
         let mut result = recognize(png, self)?;
+        if let Some(reason) =
+            recognize_popup(png, self, result.matched_page.as_slice())?.block_reason()
+        {
+            result.matched_page = None;
+            result.matched_state = None;
+            result.reason = Some(reason.into());
+            return Ok(result);
+        }
         let (Some(exploration), Some(page)) = (&self.exploration, result.matched_state) else {
             return Ok(result);
         };
@@ -1497,10 +1505,6 @@ impl ActivityConfig {
             label: reason.into(),
             region: None,
         };
-        if recognize_popup(png, self, result.matched_page.as_slice())?.is_some() {
-            result.exploration_preview = Some(blocked("检测到已知弹窗"));
-            return Ok(result);
-        }
         for condition in &exploration.pause_conditions {
             if features_match(png, &condition.features, self.matching.threshold)? {
                 result.exploration_preview = Some(blocked("检测到安全暂停条件"));
@@ -1528,15 +1532,31 @@ impl ActivityConfig {
     }
 }
 
-/// Returns the configuration index of the unique known popup on the frame. Global popups always apply; a page-scoped
-/// popup applies only when its page is one of `pages` (the page last recognized and the
-/// destination of a pending jump).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupMatch {
+    Clear,
+    Unique(usize),
+    Ambiguous,
+}
+
+impl PopupMatch {
+    pub fn block_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Clear => None,
+            Self::Unique(_) => Some("检测到已知弹窗"),
+            Self::Ambiguous => Some("多个已知弹窗同时匹配，无法安全选择"),
+        }
+    }
+}
+
+/// Only a unique match identifies a close action. Global popups always apply; a page-scoped
+/// popup applies only when its page is in scope for this capture.
 pub fn recognize_popup(
     png: &[u8],
     config: &ActivityConfig,
     pages: &[PageRef],
-) -> Result<Option<usize>, AppError> {
-    let mut matches = Vec::new();
+) -> Result<PopupMatch, AppError> {
+    let mut matched = PopupMatch::Clear;
     for (index, popup) in config
         .known_popups
         .iter()
@@ -1544,10 +1564,13 @@ pub fn recognize_popup(
         .filter(|(_, popup)| popup.page.as_ref().is_none_or(|page| pages.contains(page)))
     {
         if score_features(png, &popup.features)? >= config.matching.threshold {
-            matches.push(index);
+            if matched != PopupMatch::Clear {
+                return Ok(PopupMatch::Ambiguous);
+            }
+            matched = PopupMatch::Unique(index);
         }
     }
-    Ok((matches.len() == 1).then(|| matches[0]))
+    Ok(matched)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -2097,10 +2120,16 @@ pub fn validate_farming_loop(
             "请在同一模拟器分辨率下校准两份配置",
         );
     }
-    if exploration.ticket_gauge.is_none() {
+    // Partial references can be saved between calibrations, but a loop needs one complete pair.
+    if !exploration.ticket_gauge.as_ref().is_some_and(|gauge| {
+        gauge
+            .sources
+            .iter()
+            .any(|source| source.full.is_some() && source.one_below_full.is_some())
+    }) {
         return invalid(
-            "探索配置尚未校准挑战券门禁",
-            "请在探索配置的挑战券门禁中校准探索地图来源",
+            "探索配置尚未完整校准挑战券门禁",
+            "请在探索地图同一来源下记录 29/30 和 30/30 读数",
         );
     }
     let has_explore_map = |config: &ActivityConfig| {
@@ -2339,6 +2368,16 @@ impl ActivitySession {
             return Some(format!("重复点击：{}/{}", click.label(), other.label()));
         }
         None
+    }
+
+    /// An overlay can hide the previous page or appear as the next one first becomes visible.
+    pub fn popup_pages(&self, detected: Option<&PageRef>) -> Vec<PageRef> {
+        self.current_page
+            .iter()
+            .chain(detected)
+            .chain(self.navigation.as_ref().map(|progress| &progress.expected))
+            .cloned()
+            .collect()
     }
 
     /// Whether the session runs on `config_id`, including the other phase of a farming loop.
@@ -3527,22 +3566,22 @@ mod tests {
         });
         let challenge = PageRef::State(PageState::Challenge);
         let stage = PageRef::State(PageState::StageEntry);
-        assert!(recognize_popup(&gray, &config, &[]).unwrap().is_none());
-        assert!(
-            recognize_popup(&gray, &config, std::slice::from_ref(&stage))
-                .unwrap()
-                .is_none()
+        assert_eq!(
+            recognize_popup(&gray, &config, &[]).unwrap(),
+            PopupMatch::Clear
         );
-        assert!(
-            recognize_popup(&gray, &config, &[stage.clone(), challenge])
-                .unwrap()
-                .is_some()
+        assert_eq!(
+            recognize_popup(&gray, &config, std::slice::from_ref(&stage)).unwrap(),
+            PopupMatch::Clear
+        );
+        assert_eq!(
+            recognize_popup(&gray, &config, &[stage.clone(), challenge]).unwrap(),
+            PopupMatch::Unique(0)
         );
         config.known_popups[0].page = None;
-        assert!(
-            recognize_popup(&gray, &config, std::slice::from_ref(&stage))
-                .unwrap()
-                .is_some()
+        assert_eq!(
+            recognize_popup(&gray, &config, std::slice::from_ref(&stage)).unwrap(),
+            PopupMatch::Unique(0)
         );
     }
 

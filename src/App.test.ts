@@ -656,6 +656,54 @@ describe('desktop device workflow', () => {
     expect(text).toContain('手动捐献')
   })
 
+  it.each(['exploration-1', 'raid-1', 'activity-1'])('syncs the farming loop after saving %s between polls', async (configId) => {
+    vi.useFakeTimers()
+    try {
+      const exploration = { ...activityConfig, id: 'exploration-1', kind: 'hardExploration' as const }
+      const raid = { ...activityConfig, id: 'raid-1', kind: 'realmRaid' as const }
+      const configs = [exploration, raid, activityConfig]
+      const running = {
+        ...readyState.activitySession, configId: exploration.id, status: 'navigating', targetRuns: 30,
+        farmingLoop: { explorationConfigId: exploration.id, raidConfigId: raid.id, phase: 'exploration', explorationTarget: 30, raidRunsPerRound: 1, maxMinutes: 90, explorationRuns: 0, raidRuns: 0, raidRounds: 0, ticketVerdict: null },
+      }
+      device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: configs })
+      device.startFarmingLoop.mockResolvedValueOnce(running)
+      vi.mocked(confirm).mockResolvedValueOnce(true)
+      const wrapper = mount(App)
+      await flushPromises()
+      await wrapper.get('#activity-config').setValue(configId)
+      await wrapper.get('#loop-exploration-config').setValue(exploration.id)
+      await wrapper.get('#loop-raid-config').setValue(raid.id)
+      await wrapper.get('[data-testid="farming-loop-start"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('任务状态navigating')
+
+      const bound = configId !== activityConfig.id
+      const pauseReason = { code: 'safetyPause', message: '正在使用的活动配置已修改' }
+      device.saveActivityConfig.mockResolvedValueOnce(configs)
+      device.getAppAppState.mockResolvedValue({ ...readyState, activityConfigs: configs, activitySession: bound ? { ...running, status: 'paused', pauseReason } : running })
+      await wrapper.findAll('button').find((button) => button.text() === '保存配置')!.trigger('click')
+      await flushPromises()
+      expect(device.saveActivityConfig).toHaveBeenCalledWith(expect.objectContaining({ id: configId }))
+      expect(device.pauseActivity).not.toHaveBeenCalled()
+      if (bound) {
+        expect(wrapper.text()).toContain('任务状态paused')
+        expect(wrapper.text()).toContain(`暂停原因${pauseReason.message}`)
+        await wrapper.findAll('button').find((button) => button.text() === '重新识别')!.trigger('click')
+        await flushPromises()
+        expect(device.previewActivityRecognition).toHaveBeenCalledWith(exploration.id)
+        expect(wrapper.text()).toContain('确认恢复')
+      } else {
+        expect(wrapper.text()).toContain('任务状态navigating')
+      }
+      await vi.advanceTimersByTimeAsync(2400)
+      expect(device.advanceActivity).toHaveBeenCalledTimes(bound ? 0 : 1)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('keeps a farming loop paused until the event is confirmed again on resume', async () => {
     const loop = { explorationConfigId: 'exploration-1', raidConfigId: 'raid-1', phase: 'realmRaid', explorationTarget: 40, raidRunsPerRound: 30, maxMinutes: 90, explorationRuns: 12, raidRuns: 0, raidRounds: 1, ticketVerdict: 'full' }
     const session = { ...readyState.activitySession, configId: loop.raidConfigId, status: 'paused', farmingLoop: loop }
@@ -1060,6 +1108,38 @@ describe('desktop device workflow', () => {
     await flushPromises()
     expect(editor.get('.status-bar').text()).toContain('配置时序无效')
     expect(editor.get('.status-bar').text()).toContain('修正范围')
+  })
+
+  it('keeps the configuration pause when an earlier activity poll reports ACTIVITY_NOT_RUNNING late', async () => {
+    vi.useFakeTimers()
+    try {
+      const state = { ...readyState, activityConfigs: [activityConfig] }
+      const running = { ...readyState.activitySession, configId: activityConfig.id, status: 'navigating' as const }
+      device.getAppAppState.mockResolvedValueOnce(state)
+      device.startActivity.mockResolvedValueOnce(running)
+      let rejectPoll!: (error: unknown) => void
+      device.advanceActivity.mockReturnValueOnce(new Promise((_, reject) => { rejectPoll = reject }))
+      const wrapper = mount(App)
+      await flushPromises()
+      await wrapper.get('#activity-config').setValue(activityConfig.id)
+      await wrapper.get('[data-testid="activity-start"]').trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(1200)
+
+      const pauseReason = { code: 'safetyPause', message: '正在使用的活动配置已修改' }
+      device.getAppAppState.mockResolvedValueOnce({ ...state, activitySession: { ...running, status: 'paused', pauseReason } })
+      await wrapper.findAll('button').find((button) => button.text() === '保存配置')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('任务状态paused')
+      rejectPoll({ code: 'ACTIVITY_NOT_RUNNING', message: '活动任务当前未运行' })
+      await flushPromises()
+      expect(wrapper.get('.status-bar').text()).toContain(pauseReason.message)
+      await vi.advanceTimersByTimeAsync(2400)
+      expect(device.advanceActivity).toHaveBeenCalledOnce()
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('automatically advances a running task once and stops scheduling after completion', async () => {

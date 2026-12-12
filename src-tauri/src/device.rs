@@ -20,12 +20,12 @@ use tokio::{
 
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, FarmingLoop, LoopPhase,
-    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, RecognitionResult,
-    Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent, TaskStatus,
-    TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict, VisualFeature, confirm_ticket_gauge,
-    ensure_frame_matches, evaluate_ticket_gauge, extract_feature, features_match,
-    next_navigation_step, recognize, recognize_popup, regions_stable, sample_regions,
-    session_targets, transition_allowed, validate_farming_loop,
+    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, PopupMatch,
+    RecognitionResult, Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent,
+    TaskStatus, TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict, VisualFeature,
+    confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge, extract_feature,
+    features_match, next_navigation_step, recognize, recognize_popup, regions_stable,
+    sample_regions, session_targets, transition_allowed, validate_farming_loop,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -461,6 +461,8 @@ const TICKET_CONFIRMATION_WINDOW: Duration = Duration::from_secs(5);
 struct TicketGaugeObservation {
     config_id: String,
     config_revision: u64,
+    /// None for the manual readout. Only adjacent polls of the same loop can confirm a switch.
+    loop_generation: Option<u64>,
     frame_generation: u64,
     observed_at: tokio::time::Instant,
     raw: TicketGaugeEvaluation,
@@ -581,6 +583,14 @@ impl RuntimeState {
         self.chapter_map_retried = false;
     }
 
+    fn within_battle_grace(&self, now: tokio::time::Instant) -> bool {
+        self.activity_session.current_state == Some(crate::activity::PageState::Battling)
+            && self.activity_session.navigation.is_none()
+            && self
+                .unexpected_since
+                .is_none_or(|since| now.saturating_duration_since(since) < TRANSITION_GRACE)
+    }
+
     fn input_generation(&self) -> InputGeneration {
         InputGeneration {
             click: self.click_generation,
@@ -603,6 +613,13 @@ impl RuntimeState {
     }
 
     fn pause_activity_session(&mut self, reason: &str) {
+        // A config edit or a late pause request must never reopen an exhausted budget.
+        if matches!(
+            self.activity_session.status,
+            TaskStatus::Idle | TaskStatus::Completed | TaskStatus::Failed
+        ) {
+            return;
+        }
         self.activity_session.pause(reason);
         self.navigation_deadline = None;
         self.activity_timeline
@@ -1494,8 +1511,24 @@ impl DeviceManager {
     /// Judges the current frame's ticket counter. A definite verdict needs this frame and the
     /// previously read frame, captured within the confirmation window, to agree.
     pub async fn read_ticket_gauge(&self, config_id: &str) -> Result<TicketGaugeReading, AppError> {
+        self.read_ticket_frame(config_id, None).await
+    }
+
+    async fn read_ticket_frame(
+        &self,
+        config_id: &str,
+        checkpoint: Option<InputGeneration>,
+    ) -> Result<TicketGaugeReading, AppError> {
+        let loop_generation = checkpoint.map(|generation| generation.click);
         let (config, bytes, frame, generation, revision, frame_instant, cached) = {
             let state = self.state.read().await;
+            if checkpoint.is_some_and(|expected| state.input_generation() != expected) {
+                return Err(AppError::new(
+                    "FRAME_CHANGED",
+                    "读券前截图或任务已变化",
+                    "请重新读取挑战券",
+                ));
+            }
             let config = state
                 .config
                 .activity_configs
@@ -1533,6 +1566,7 @@ impl DeviceManager {
                 .as_ref()
                 .filter(|observation| {
                     observation.config_id == config_id
+                        && observation.loop_generation == loop_generation
                         && observation.config_revision == revision
                         && observation.frame_generation == generation
                 })
@@ -1569,6 +1603,7 @@ impl DeviceManager {
             .as_ref()
             .filter(|observation| {
                 observation.config_id == config_id
+                    && observation.loop_generation == loop_generation
                     && observation.config_revision == revision
                     && observation.frame_generation.wrapping_add(1) == generation
                     && frame_instant.duration_since(observation.observed_at)
@@ -1586,6 +1621,7 @@ impl DeviceManager {
         state.ticket_gauge = Some(TicketGaugeObservation {
             config_id: config_id.to_owned(),
             config_revision: revision,
+            loop_generation,
             frame_generation: generation,
             observed_at: frame_instant,
             raw,
@@ -1712,7 +1748,7 @@ impl DeviceManager {
     }
 
     pub async fn resume_activity(&self) -> Result<ActivitySession, AppError> {
-        let (config_id, mut resumed, generation) = {
+        let (config, mut resumed, generation) = {
             let state = self.state.read().await;
             if state.activity_session.status != TaskStatus::Paused {
                 return Err(AppError::new(
@@ -1721,50 +1757,53 @@ impl DeviceManager {
                     "请刷新任务状态",
                 ));
             }
+            if state
+                .loop_deadline
+                .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
+            {
+                return Err(AppError::new(
+                    "ACTIVITY_RESUME_INVALID",
+                    "绘卷循环已达到总时长上限，不能恢复",
+                    "请停止后重新开始循环",
+                ));
+            }
+            let find = |id: &str| {
+                state
+                    .config
+                    .activity_configs
+                    .iter()
+                    .find(|item| item.id == id)
+                    .ok_or_else(|| {
+                        AppError::new(
+                            "ACTIVITY_CONFIG_NOT_FOUND",
+                            "活动配置不存在",
+                            "无法恢复任务",
+                        )
+                    })
+            };
+            if let Some(progress) = &state.activity_session.farming_loop {
+                validate_farming_loop(
+                    find(&progress.exploration_config_id)?,
+                    find(&progress.raid_config_id)?,
+                )?;
+            }
             (
-                state.activity_session.config_id.clone(),
+                find(&state.activity_session.config_id)?.clone(),
                 state.activity_session.clone(),
                 state.input_generation(),
             )
         };
-        let loop_expired = {
-            let state = self.state.read().await;
-            state
-                .loop_deadline
-                .is_some_and(|deadline| self.activity_runtime.now() >= deadline)
-        };
-        if loop_expired {
-            return Err(AppError::new(
-                "ACTIVITY_RESUME_INVALID",
-                "绘卷循环已达到总时长上限，不能恢复",
-                "请停止后重新开始循环",
-            ));
-        }
+        let config_id = config.id.as_str();
         let (bytes, generation) = self.capture_frame(Some(generation)).await?;
-        let config = {
-            let state = self.state.read().await;
-            state
-                .config
-                .activity_configs
-                .iter()
-                .find(|item| item.id == config_id)
-                .cloned()
-                .ok_or_else(|| {
-                    AppError::new(
-                        "ACTIVITY_CONFIG_NOT_FOUND",
-                        "活动配置不存在",
-                        "无法恢复任务",
-                    )
-                })?
-        };
-        if recognize_popup(&bytes, &config, resumed.current_page.as_slice())?.is_some() {
+        let result = recognize(&bytes, &config)?;
+        let popup_pages = resumed.popup_pages(result.matched_page.as_ref());
+        if let Some(reason) = recognize_popup(&bytes, &config, &popup_pages)?.block_reason() {
             return Err(AppError::new(
                 "ACTIVITY_RESUME_INVALID",
-                "当前仍有已知弹窗，不能恢复",
+                reason,
                 "请保持暂停并检查页面",
             ));
         }
-        let result = recognize(&bytes, &config)?;
         let page = result.matched_page.ok_or_else(|| {
             AppError::new(
                 "ACTIVITY_RESUME_UNSAFE",
@@ -1953,35 +1992,63 @@ impl DeviceManager {
             }
         };
         drop(state);
-        let popup_pages: Vec<PageRef> = {
+        let recognition = recognize(&bytes, &config)?;
+        let (popup_pages, within_battle_grace, wait_for_battle) = {
             let state = self.state.read().await;
             let session = &state.activity_session;
-            session
-                .current_page
-                .iter()
-                .chain(
-                    session
-                        .navigation
-                        .as_ref()
-                        .map(|progress| &progress.expected),
-                )
-                .cloned()
-                .collect()
+            // A battle effect can match both a different page and its popup. Only a
+            // valid transition out of battle may grant the next page a close action.
+            let within_grace = state.within_battle_grace(self.activity_runtime.now());
+            let battle_ended = recognition
+                .matched_state
+                .is_some_and(|page| transition_allowed(config.kind, session.current_state, page));
+            // An overlay can leave the battle visible or hide the page entirely.
+            // Suppress input only when a different, out-of-flow page is visible.
+            let wait = within_grace
+                && recognition.matched_page.is_some()
+                && recognition.matched_state != session.current_state
+                && !battle_ended;
+            // Keep checking the battle's own rules and global conflicts while waiting.
+            let detected = recognition.matched_page.as_ref().filter(|_| !wait);
+            (session.popup_pages(detected), within_grace, wait)
         };
         let matched = recognize_popup(&bytes, &config, &popup_pages)?;
-        // A popup interrupts ticket evidence immediately, even during the loading window.
-        if waiting_for_tickets && matched.is_some() {
-            return Ok(self.pause_activity("重读挑战券时检测到弹窗").await);
-        }
         let popup = {
             let mut state = self.state.write().await;
+            if !state.accepts_step_result(&config_id, generation) {
+                return Ok(state.activity_session.clone());
+            }
+            // The wrong destination must not acquire a click through its own popup rules.
+            if let Some(progress) = &state.activity_session.navigation
+                && let Some(page) = &recognition.matched_page
+                && page != &progress.from
+                && page != &progress.expected
+            {
+                state.pause_and_cancel_input("页面跳转后到达非预期页面");
+                return Ok(state.activity_session.clone());
+            }
+            // Conflicting rules never fall through to the underlying page. A popup also
+            // interrupts ticket evidence immediately, even during the loading window.
+            if let Some(reason) = matched.block_reason()
+                && (matched == PopupMatch::Ambiguous || waiting_for_tickets)
+            {
+                state.pause_and_cancel_input(reason);
+                return Ok(state.activity_session.clone());
+            }
             let now = self.activity_runtime.now();
             let in_transition = state.transition_tap_at.is_some_and(|tapped| {
                 now.saturating_duration_since(tapped) < POPUP_AFTER_TAP_DELAY
             });
             // A global match during loading is not evidence for the next capture.
-            let eligible = matched
-                .filter(|&index| !in_transition || config.known_popups[index].page.is_some());
+            let eligible = match matched {
+                PopupMatch::Unique(index)
+                    if !wait_for_battle
+                        && (!in_transition || config.known_popups[index].page.is_some()) =>
+                {
+                    Some(index)
+                }
+                _ => None,
+            };
             if eligible.is_some() && previous_popup != eligible {
                 state.pending_popup = eligible;
                 return Ok(state.activity_session.clone());
@@ -2040,7 +2107,6 @@ impl DeviceManager {
                     .await);
             }
         }
-        let recognition = recognize(&bytes, &config)?;
         {
             let mut state = self.state.write().await;
             let state = &mut *state;
@@ -2099,7 +2165,14 @@ impl DeviceManager {
             }
         }
         let page = match self
-            .navigate_activity(&config, &bytes, recognized, &mut previous_wait, generation)
+            .navigate_activity(
+                &config,
+                &bytes,
+                recognized,
+                &mut previous_wait,
+                generation,
+                within_battle_grace,
+            )
             .await?
         {
             NavigationOutcome::Proceed(page) => page,
@@ -2486,7 +2559,7 @@ impl DeviceManager {
                 .await;
         }
         let reading = self
-            .read_ticket_gauge(&farming_loop.exploration_config_id)
+            .read_ticket_frame(&farming_loop.exploration_config_id, Some(generation))
             .await;
         let mut state = self.state.write().await;
         // A pause, stop or resume while the gauge was read owns the session now.
@@ -2600,11 +2673,7 @@ impl DeviceManager {
             LoopPhase::RealmRaid => raid,
         };
         let recognized = recognize(bytes, &next_config)?.matched_page;
-        if recognized != Some(PageRef::State(crate::activity::PageState::StageEntry)) {
-            return Ok(self
-                .pause_activity("切换阶段前，下一阶段的配置未能确认当前是探索地图")
-                .await);
-        }
+        let popup = recognize_popup(bytes, &next_config, recognized.as_slice())?;
         let mut state = self.state.write().await;
         let current = &state.activity_session;
         // A stop, pause or config change while switching owns the session now.
@@ -2613,6 +2682,14 @@ impl DeviceManager {
             || current.farming_loop.as_ref().map(|item| item.phase) != Some(farming_loop.phase)
         {
             return Ok(current.clone());
+        }
+        if let Some(reason) = popup.block_reason() {
+            state.pause_and_cancel_input(reason);
+            return Ok(state.activity_session.clone());
+        }
+        if recognized != Some(PageRef::State(crate::activity::PageState::StageEntry)) {
+            state.pause_and_cancel_input("切换阶段前，下一阶段的配置未能确认当前是探索地图");
+            return Ok(state.activity_session.clone());
         }
         let mut farming_loop = farming_loop;
         let started = match next {
@@ -2674,6 +2751,7 @@ impl DeviceManager {
         recognized: PageRef,
         previous_wait: &mut Option<StableWait>,
         generation: InputGeneration,
+        within_battle_grace: bool,
     ) -> Result<NavigationOutcome, AppError> {
         let config_id = config.id.clone();
         let edge = {
@@ -2683,21 +2761,13 @@ impl DeviceManager {
                     state.activity_session.clone(),
                 )));
             }
+            let now = self.activity_runtime.now();
             let RuntimeState {
                 activity_session: session,
                 navigation_deadline,
                 unexpected_since,
                 ..
             } = &mut *state;
-            session.current_page = Some(recognized.clone());
-            let now = self.activity_runtime.now();
-            // Battle effects can briefly look like another page; within the transition grace
-            // such a page neither starts a return nor receives input.
-            let within_battle_grace = session.current_state
-                == Some(crate::activity::PageState::Battling)
-                && session.navigation.is_none()
-                && unexpected_since
-                    .is_none_or(|since| now.saturating_duration_since(since) < TRANSITION_GRACE);
             // Exploration that reaches the explore map other than by entering it from the
             // checkpoint (for example after the user closed the chapter popup while paused)
             // reads the tickets there before entering the chapter again.
@@ -2731,12 +2801,8 @@ impl DeviceManager {
                     // The jump has not taken effect yet; wait without further input.
                     return Ok(NavigationOutcome::Done(Box::new(session.clone())));
                 }
-                if recognized != progress.expected {
-                    drop(state);
-                    return Ok(NavigationOutcome::Done(Box::new(
-                        self.pause_activity("页面跳转后到达非预期页面").await,
-                    )));
-                }
+                // Unexpected destinations were rejected before popup handling.
+                debug_assert_eq!(recognized, progress.expected);
                 if in_flow {
                     if let PageRef::State(page) = recognized
                         && session.current_state == Some(page)
@@ -2747,20 +2813,21 @@ impl DeviceManager {
                     *navigation_deadline = None;
                 }
             }
-            if in_flow {
-                *unexpected_since = None;
-                let PageRef::State(page) = recognized else {
-                    unreachable!("only page states belong to the activity flow")
-                };
-                return Ok(NavigationOutcome::Proceed(page));
-            }
-            if within_battle_grace {
+            if within_battle_grace && !in_flow {
                 unexpected_since.get_or_insert(now);
                 session.last_event = Some(TaskEvent {
                     kind: "waitingForTransition".into(),
                     detail: "战斗中识别到非预期页面".into(),
                 });
                 return Ok(NavigationOutcome::Done(Box::new(session.clone())));
+            }
+            session.current_page = Some(recognized.clone());
+            if in_flow {
+                *unexpected_since = None;
+                let PageRef::State(page) = recognized else {
+                    unreachable!("only page states belong to the activity flow")
+                };
+                return Ok(NavigationOutcome::Proceed(page));
             }
             let steps = session
                 .navigation
@@ -9174,10 +9241,19 @@ mod tests {
     #[tokio::test]
     async fn arriving_at_an_unexpected_page_pauses_without_input() {
         let directory = tempfile::tempdir().unwrap();
-        let config = navigation_config(
+        let mut config = navigation_config(
             &[("town", 120)],
             vec![navigation_jump(custom("town"), entry())],
         );
+        // A popup calibrated on the wrong destination must not hide the failed jump.
+        config.known_popups.push(KnownPopup {
+            name: "wrong destination".into(),
+            features: vec![whole_frame_feature(&page_png(PageState::StageEntry))],
+            close_action: loop_rect(0, 1, 4, 4),
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::StageEntry)),
+        });
         let outputs = vec![
             frame(gray_png(120)),
             tap(),
@@ -10063,8 +10139,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ongoing_battle_only_closes_a_unique_confirmed_popup() {
+        let mut config = loop_exploration_config();
+        let battle = exploration_page(PageState::Battling);
+        let mut overlay = image::load_from_memory(&battle).unwrap().to_rgb8();
+        for y in 0..4 {
+            for x in 0..4 {
+                overlay.put_pixel(x, y, Rgb([60, 60, 60]));
+            }
+        }
+        let overlay = encode_png(overlay);
+        assert_eq!(
+            crate::activity::recognize(&overlay, &config)
+                .unwrap()
+                .matched_state,
+            Some(PageState::Battling)
+        );
+        for left in [0, 8] {
+            config.known_popups.push(KnownPopup {
+                name: format!("global-{left}"),
+                features: vec![extract_feature(&overlay, loop_rect(0, 0, 4, 4)).unwrap()],
+                close_action: loop_rect(left, 1, 4, 4),
+                click_delay: None,
+                press_duration: None,
+                page: None,
+            });
+        }
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let script = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (battle, false),
+            (overlay.clone(), false),
+        ];
+        let session = run_loop_with_config(config.clone(), 2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("弹窗"));
+
+        config.known_popups.pop();
+        for scope in [None, Some(PageRef::State(PageState::Battling))] {
+            config.known_popups[0].page = scope;
+            let pending = run_loop_with_config(config.clone(), 2, 1, &script).await;
+            assert_eq!(pending.status, TaskStatus::Battling);
+            let mut confirmed = script.to_vec();
+            confirmed.push((overlay.clone(), true));
+            let closed = run_loop_with_config(config.clone(), 2, 1, &confirmed).await;
+            assert_eq!(closed.status, TaskStatus::Battling);
+        }
+    }
+
+    #[tokio::test]
     async fn farming_loop_keeps_exploring_when_a_battle_frame_looks_like_the_explore_map() {
         let below = || explore_map(TICKETS_ONE_BELOW);
+        let full = explore_map(TICKETS_AT_CAP);
+        let mut config = loop_exploration_config();
+        config.known_popups.push(KnownPopup {
+            name: "map-only".into(),
+            features: vec![extract_feature(&full, loop_rect(0, 8, 16, 8)).unwrap()],
+            close_action: loop_rect(0, 1, 4, 4),
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::StageEntry)),
+        });
         let script = vec![
             (below(), false),
             (below(), false),
@@ -10073,13 +10213,14 @@ mod tests {
             (chapter_map(Some((2, 2)), false), true),
             (exploration_page(PageState::BattleReady), true),
             (exploration_page(PageState::Battling), false),
-            // A battle effect briefly recognized as the explore map is not a return to it.
-            (below(), false),
+            // Two matching overlays on a false map must not trigger a popup tap in battle.
+            (full.clone(), false),
+            (full, false),
             (exploration_page(PageState::Battling), false),
             (exploration_page(PageState::Reward), true),
         ];
 
-        let session = run_loop_script(2, 1, &script).await;
+        let session = run_loop_with_config(config, 2, 1, &script).await;
 
         assert_ne!(session.status, TaskStatus::Paused);
         assert_eq!(session.return_to, None);
@@ -10186,6 +10327,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn farming_loop_blocks_overlapping_popups_instead_of_using_the_map_beneath() {
+        let full = explore_map(TICKETS_AT_CAP);
+        let mut config = loop_exploration_config();
+        // One rule is global, the other belongs to the page first seen in this capture.
+        for (left, page) in [(0, None), (8, Some(PageRef::State(PageState::StageEntry)))] {
+            config.known_popups.push(KnownPopup {
+                name: format!("popup-{left}"),
+                features: vec![extract_feature(&full, loop_rect(0, 0, 8, 8)).unwrap()],
+                close_action: loop_rect(left, 1, 4, 4),
+                click_delay: None,
+                press_duration: None,
+                page,
+            });
+        }
+        let (manager, runner) = loop_manager(&[(full.clone(), false), (full, false)]).await;
+        manager.stop_activity().await;
+        manager.save_activity_config(config).await.unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("弹窗"));
+        assert_eq!(session.farming_loop.unwrap().ticket_verdict, None);
+        let preview = manager
+            .preview_activity_recognition("exploration")
+            .await
+            .unwrap();
+        assert!(preview.matched_page.is_none());
+        assert!(preview.reason.unwrap().contains("弹窗"));
+        let error = manager.resume_activity().await.unwrap_err();
+        assert!(error.message.contains("弹窗"));
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_checks_the_destination_for_popups_before_switching() {
+        let full = explore_map(TICKETS_AT_CAP);
+        let mut raid = loop_raid_config();
+        raid.known_popups.push(KnownPopup {
+            name: "raid overlay".into(),
+            features: vec![extract_feature(&full, loop_rect(0, 0, 8, 8)).unwrap()],
+            close_action: loop_rect(0, 1, 4, 4),
+            click_delay: None,
+            press_duration: None,
+            page: Some(PageRef::State(PageState::StageEntry)),
+        });
+        let (manager, runner) = loop_manager(&[(full.clone(), false), (full, false)]).await;
+        manager.stop_activity().await;
+        manager.save_activity_config(raid).await.unwrap();
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap();
+        manager.advance_activity().await.unwrap();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(session.pause_reason.unwrap().message.contains("弹窗"));
+        assert_eq!(session.config_id, "exploration");
+        assert_eq!(session.farming_loop.unwrap().raid_rounds, 0);
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
     async fn farming_loop_ticket_retry_never_navigates_or_closes_a_popup() {
         let chapter = exploration_page(PageState::ChapterEntry);
         let script = [(explore_map([150; 3]), false), (chapter.clone(), false)];
@@ -10241,6 +10447,32 @@ mod tests {
 
         assert_eq!(session.status, TaskStatus::Paused);
         assert!(session.pause_reason.unwrap().message.contains("不一致"));
+    }
+
+    #[tokio::test]
+    async fn farming_loop_requires_both_ticket_samples_on_the_same_source_to_start() {
+        let (manager, runner) = loop_manager(&[]).await;
+        manager.stop_activity().await;
+        let mut exploration = loop_exploration_config();
+        let sources = &mut exploration.ticket_gauge.as_mut().unwrap().sources;
+        let mut second = sources[0].clone();
+        second.name = "章节弹窗".into();
+        second.one_below_full = None;
+        sources[0].full = None;
+        sources.push(second);
+        manager.save_activity_config(exploration).await.unwrap();
+
+        let error = manager
+            .start_farming_loop("exploration".into(), "raid".into(), 2, 1, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "FARMING_LOOP_CONFIG_INVALID");
+        assert!(error.message.contains("挑战券"));
+        assert_eq!(
+            manager.snapshot().await.activity_session.status,
+            TaskStatus::Idle
+        );
+        assert_eq!(swipe_count(&runner).await, 0);
     }
 
     #[tokio::test]
@@ -10589,6 +10821,129 @@ mod tests {
         assert_eq!(progress.phase, LoopPhase::Exploration);
         assert_eq!(progress.raid_runs, 1);
         assert_eq!(swipe_count(&runner).await, 6);
+    }
+
+    #[tokio::test]
+    async fn manual_ticket_readings_cannot_confirm_a_farming_loop_checkpoint() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let (manager, runner) = loop_manager(&[
+            (explore_map(TICKETS_ONE_BELOW), false),
+            (full(), false),
+            (full(), false),
+            (full(), false),
+            (full(), false),
+        ])
+        .await;
+        manager.advance_activity().await.unwrap();
+        for _ in 0..2 {
+            manager.capture_screen().await.unwrap();
+            manager.read_ticket_gauge("exploration").await.unwrap();
+        }
+        let first = manager.advance_activity().await.unwrap();
+        assert_eq!(first.config_id, "exploration");
+        assert_eq!(
+            first.farming_loop.unwrap().ticket_verdict,
+            Some(TicketVerdict::Unknown)
+        );
+        assert_eq!(manager.advance_activity().await.unwrap().config_id, "raid");
+        assert_eq!(swipe_count(&runner).await, 0);
+    }
+
+    #[tokio::test]
+    async fn saving_a_config_cannot_reopen_a_completed_farming_loop() {
+        let below = || explore_map(TICKETS_ONE_BELOW);
+        let frames = [
+            (below(), false),
+            (below(), false),
+            (below(), true),
+            (exploration_page(PageState::ChapterEntry), true),
+            (chapter_map(Some((2, 2)), false), true),
+            (exploration_page(PageState::BattleReady), true),
+            (exploration_page(PageState::Battling), false),
+            (exploration_page(PageState::Reward), true),
+            (chapter_map(Some((2, 2)), false), false),
+        ];
+        let (manager, runner) = loop_manager(&frames).await;
+        manager.stop_activity().await;
+        manager
+            .start_farming_loop("exploration".into(), "raid".into(), 1, 1, 60)
+            .await
+            .unwrap();
+        for _ in frames {
+            manager.advance_activity().await.unwrap();
+        }
+        assert_eq!(
+            manager.snapshot().await.activity_session.status,
+            TaskStatus::Completed
+        );
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.snapshot().await.activity_session.status,
+            TaskStatus::Completed
+        );
+        manager.delete_activity_config("exploration").await.unwrap();
+        assert_eq!(
+            manager.pause_activity("用户暂停").await.status,
+            TaskStatus::Completed
+        );
+        assert_eq!(
+            manager.resume_activity().await.unwrap_err().code,
+            "ACTIVITY_RESUME_INVALID"
+        );
+        assert_eq!(swipe_count(&runner).await, 5);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_revalidates_the_other_phase_before_resuming() {
+        let frames = [(); 4].map(|_| (explore_map(TICKETS_AT_CAP), false));
+        let (manager, runner) = loop_manager(&frames).await;
+        manager.delete_activity_config("raid").await.unwrap();
+        assert_eq!(
+            manager.resume_activity().await.unwrap_err().code,
+            "ACTIVITY_CONFIG_NOT_FOUND"
+        );
+
+        let mut no_return = loop_raid_config();
+        no_return.navigation.edges.clear();
+        let mut mismatched = loop_raid_config();
+        mismatched.frame.width += 1;
+        for raid in [no_return, mismatched] {
+            manager.save_activity_config(raid).await.unwrap();
+            assert_eq!(
+                manager.resume_activity().await.unwrap_err().code,
+                "FARMING_LOOP_CONFIG_INVALID"
+            );
+            assert_eq!(
+                manager.snapshot().await.activity_session.status,
+                TaskStatus::Paused
+            );
+        }
+
+        manager
+            .save_activity_config(loop_raid_config())
+            .await
+            .unwrap();
+        let resumed = manager.resume_activity().await.unwrap();
+        assert_eq!(resumed.status, TaskStatus::Navigating);
+        assert_eq!(resumed.config_id, "exploration");
+
+        manager.advance_activity().await.unwrap();
+        let switched = manager.advance_activity().await.unwrap();
+        assert_eq!(switched.config_id, "raid");
+        let mut exploration = loop_exploration_config();
+        exploration.ticket_gauge.as_mut().unwrap().sources[0].full = None;
+        manager.save_activity_config(exploration).await.unwrap();
+        assert_eq!(
+            manager.resume_activity().await.unwrap_err().code,
+            "FARMING_LOOP_CONFIG_INVALID"
+        );
+        let paused = manager.snapshot().await.activity_session;
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.farming_loop.unwrap().raid_rounds, 1);
+        assert_eq!(swipe_count(&runner).await, 0);
     }
 
     #[tokio::test]

@@ -713,13 +713,28 @@ function saveCalibration() {
   // The hard exploration defeat page is optional; an uncalibrated one is left out of the saved
   // copy but stays in the draft so it can still be calibrated later.
   const saved = draft.kind === 'hardExploration' ? { ...draft, states: draft.states.filter((item) => item.state !== 'defeat' || item.features.length > 0) } : draft
-  void runOperation('activity', () => saveActivityConfig(saved), (configs) => {
-    appState.value = { ...appState.value, activityConfigs: configs }
+  void runOperation('activity', async () => {
+    try {
+      return await saveActivityConfig(saved)
+    } finally {
+      // DeviceManager can pause either phase before the config write finishes.
+      if (appState.value.activitySession.status !== 'idle') {
+        const { activitySession } = await getAppAppState()
+        if (activitySession.status === 'paused') {
+          appState.value.activitySession = activitySession
+          scheduleActivityStep()
+        }
+      }
+    }
+  }, (configs) => {
+    appState.value.activityConfigs = configs
     selectedConfigId.value = draft.id
     resumePreview.value = null
     recognitionPreview.value = null
     ticketReading.value = null
-    setStatus('success', '活动配置已保存；原始截图与裁剪图未持久化。')
+    const reason = appState.value.activitySession.pauseReason
+    if (reason) setStatus('neutral', `活动配置已保存，任务已暂停。${reason.message}`)
+    else setStatus('success', '活动配置已保存；原始截图与裁剪图未持久化。')
   })
 }
 
@@ -796,16 +811,31 @@ function applyPopupTimingOverride() {
   setStatus('success', `已更新“${popup.name}”的关闭时序覆盖。`)
 }
 
+function cancelActivityStep() {
+  if (activityTimer !== null) window.clearTimeout(activityTimer)
+  activityTimer = null
+}
+
 function scheduleActivityStep() {
   recognitionPreview.value = null
-  if (activityTimer) window.clearTimeout(activityTimer)
+  cancelActivityStep()
   const active = !['idle', 'paused', 'completed', 'failed'].includes(appState.value.activitySession.status)
   if (!active) return
-  activityTimer = window.setTimeout(async () => {
-    try { appState.value.activitySession = await advanceActivity() }
-    catch (error) { const appError = normalizeError(error); setStatus('error', appError.message, appError.recovery ?? null); return }
+  const timer = window.setTimeout(async () => {
+    try {
+      const session = await advanceActivity()
+      // A config save or a user action can supersede an in-flight poll.
+      if (activityTimer !== timer) return
+      appState.value.activitySession = session
+    } catch (error) {
+      if (activityTimer !== timer) return
+      const appError = normalizeError(error)
+      setStatus('error', appError.message, appError.recovery ?? null)
+      return
+    }
     scheduleActivityStep()
   }, 1200)
+  activityTimer = timer
 }
 
 function handleStartActivity() {
@@ -892,6 +922,7 @@ function applyState(nextState: AppState) {
   const previewStopped = Boolean(appState.value.previewDeviceSerial && !nextState.previewDeviceSerial)
   const previewChanged = appState.value.previewDeviceSerial !== nextState.previewDeviceSerial
   appState.value = nextState
+  if (nextState.activitySession.status === 'paused') cancelActivityStep()
   // The backend drops its ticket observation for these transitions; the displayed gate follows.
   if (deviceChanged || adbChanged || previewChanged) ticketReading.value = null
   if (deviceChanged || adbChanged || previewStopped) {
@@ -1232,7 +1263,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   if (clockTimer) window.clearInterval(clockTimer)
-  if (activityTimer) window.clearTimeout(activityTimer)
+  cancelActivityStep()
   if (tapCountdownTimer) window.clearInterval(tapCountdownTimer)
   stageResizeObserver?.disconnect()
   clearScreenshot()
