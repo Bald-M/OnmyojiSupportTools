@@ -20,12 +20,12 @@ use tokio::{
 
 use crate::activity::{
     ActivityConfig, ActivityKind, ActivitySession, ClickRecord, FarmingLoop, LoopPhase,
-    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, PopupContext,
-    PopupMatch, RecognitionResult, Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction,
-    TaskEvent, TaskStatus, TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict,
-    VisualFeature, confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge,
-    extract_feature, features_match, next_navigation_step, recognize, recognize_popup,
-    regions_stable, sample_regions, session_targets, transition_allowed, validate_farming_loop,
+    MAX_NAVIGATION_SECONDS, MAX_NAVIGATION_STEPS, NavigationProgress, PageRef, PopupMatch,
+    RecognitionResult, Rect as ActivityRect, STABLE_FRAME_THRESHOLD, SafeAction, TaskEvent,
+    TaskStatus, TicketGaugeEvaluation, TicketUnknownReason, TicketVerdict, VisualFeature,
+    confirm_ticket_gauge, ensure_frame_matches, evaluate_ticket_gauge, extract_feature,
+    features_match, next_navigation_step, recognize, recognize_popup, regions_stable,
+    sample_regions, session_targets, transition_allowed, validate_farming_loop,
 };
 use crate::click::{ClickTarget, FrameBounds, Point, sample_target};
 use crate::diagnostics;
@@ -1358,7 +1358,7 @@ impl DeviceManager {
                 "请重新打开应用",
             ));
         }
-        let validate = || async {
+        let validate = async |dispatch: bool| {
             let mut state = self.state.write().await;
             let valid = state.input_generation() == generation
                 && state.active_device_serial.as_deref() == Some(&serial)
@@ -1379,15 +1379,25 @@ impl DeviceManager {
                 state.pause_and_cancel_input(reason);
                 return Err(AppError::new("CLICK_CANCELLED", reason, "请检查任务状态"));
             }
+            // Manual intervention supersedes a refresh confirmation, even if the
+            // device never acknowledges the manual command. Cancel delayed closes too.
+            if dispatch
+                && activity_generation.is_none()
+                && state.activity_session.can_confirm_refresh()
+            {
+                state.activity_session.record_click(ClickRecord::Manual);
+                state.pending_popup = None;
+                state.click_generation = state.click_generation.wrapping_add(1);
+            }
             Ok(())
         };
-        diagnostics::step("post_delay_validation", validate()).await?;
+        diagnostics::step("post_delay_validation", validate(false)).await?;
         let x = final_point.x.to_string();
         let y = final_point.y.to_string();
         let duration = press_duration_ms.to_string();
         self.ensure_bundled_server(&adb).await?;
         // Server preparation can yield while shutdown cancels the current generation.
-        validate().await?;
+        validate(true).await?;
         let args = self.adb_args(
             &adb,
             &[
@@ -1798,7 +1808,7 @@ impl DeviceManager {
         let config_id = config.id.as_str();
         let (bytes, generation) = self.capture_frame(Some(generation)).await?;
         let result = recognize(&bytes, &config)?;
-        let context = PopupContext::new(result.matched_page.as_ref(), Some(&resumed));
+        let context = config.popup_context(Some(&result), Some(&resumed));
         if let Some(reason) = recognize_popup(&bytes, &config, &context)?.block_reason() {
             return Err(AppError::new(
                 "ACTIVITY_RESUME_INVALID",
@@ -2011,9 +2021,9 @@ impl DeviceManager {
                 && recognition.matched_state != session.current_state
                 && !battle_ended;
             // Keep checking the battle's own rules and global conflicts while waiting.
-            let detected = recognition.matched_page.as_ref().filter(|_| !wait);
+            let detected = (!wait).then_some(&recognition);
             (
-                PopupContext::new(detected, Some(session)),
+                config.popup_context(detected, Some(session)),
                 within_grace,
                 wait,
             )
@@ -2685,8 +2695,9 @@ impl DeviceManager {
             LoopPhase::Exploration => exploration,
             LoopPhase::RealmRaid => raid,
         };
-        let recognized = recognize(bytes, &next_config)?.matched_page;
-        let context = PopupContext::new(recognized.as_ref(), None);
+        let recognition = recognize(bytes, &next_config)?;
+        let context = next_config.popup_context(Some(&recognition), None);
+        let recognized = recognition.matched_page;
         let popup = recognize_popup(bytes, &next_config, &context)?;
         let mut state = self.state.write().await;
         let current = &state.activity_session;
@@ -10839,6 +10850,11 @@ mod tests {
 
     #[tokio::test]
     async fn raid_return_never_closes_a_popup_on_top_of_an_opponent() {
+        check_popup_on_return(false).await;
+        check_popup_on_return(true).await;
+    }
+
+    async fn check_popup_on_return(ambiguous: bool) {
         let full = || explore_map(TICKETS_AT_CAP);
         let grid = raid_page(PageState::Challenge);
         // A patch of the settled grid now looks like the sole global popup rule.
@@ -10852,6 +10868,18 @@ mod tests {
             press_duration: None,
             page: None,
         });
+        if ambiguous {
+            raid.navigation.pages.push(NavigationPage {
+                id: "other".into(),
+                name: "other".into(),
+                features: raid.known_popups[0].features.clone(),
+            });
+            let result = crate::activity::recognize(&changed, &raid).unwrap();
+            assert_eq!(result.reason.as_deref(), Some("ambiguous"));
+            // An idle preview must detect the risk without relying on session history.
+            let preview = raid.preview_recognition(&changed, None).unwrap();
+            assert!(preview.reason.unwrap().contains("对手"));
+        }
         let frames = [
             (full(), false),
             (full(), false),
@@ -10893,6 +10921,17 @@ mod tests {
         assert_eq!(manager.resume_activity().await.unwrap_err().message, reason);
         assert_eq!(swipe_count(&runner).await, 5);
 
+        if ambiguous {
+            // Narrowing a popup rule must never resolve ambiguity between two pages.
+            raid.known_popups[0].page = Some(PopupScope::AfterRaidRefresh);
+            manager.save_activity_config(raid).await.unwrap();
+            let preview = manager.preview_activity_recognition("raid").await.unwrap();
+            assert_eq!(preview.reason.as_deref(), Some("ambiguous"));
+            assert!(manager.resume_activity().await.is_err());
+            assert_eq!(swipe_count(&runner).await, 5);
+            return;
+        }
+
         // Narrowing just this rule makes the same normal grid safe for the pending jump.
         raid.known_popups[0].page = Some(PopupScope::AfterRaidRefresh);
         manager.save_activity_config(raid).await.unwrap();
@@ -10912,12 +10951,11 @@ mod tests {
         assert!(x >= 14 && y < 2, "only the return button may be tapped");
     }
 
-    #[tokio::test]
-    async fn raid_refresh_confirmation_requires_a_refresh_and_two_fresh_matches() {
-        let grid = raid_page(PageState::Challenge);
-        let modal = solid_png([120; 3]);
-        let fading = grid_with_popup_patch([120; 3]);
-        let feature = extract_feature(&modal, loop_rect(0, 12, 4, 4)).unwrap();
+    async fn start_raid_refresh(
+        modal: &[u8],
+        after_refresh: &[(Vec<u8>, bool)],
+    ) -> (DeviceManager, Arc<FakeRunner>) {
+        let feature = extract_feature(modal, loop_rect(0, 12, 4, 4)).unwrap();
         let mut config = loop_raid_config();
         let raid = config.realm_raid.as_mut().unwrap();
         raid.refresh.features = raid.opponents[0].available_features.clone();
@@ -10934,17 +10972,12 @@ mod tests {
             press_duration: None,
             page: Some(PopupScope::AfterRaidRefresh),
         });
-        let frames = [
+        let mut frames = vec![
             (raid_page(PageState::ActivityEntry), true),
             (explore_map(TICKETS_ONE_BELOW), true),
-            (grid, true),
-            (modal.clone(), false),
-            (modal.clone(), true),
-            (modal.clone(), false),
-            (modal, false),
-            (fading.clone(), false),
-            (fading, false),
+            (raid_page(PageState::Challenge), true),
         ];
+        frames.extend_from_slice(after_refresh);
         let (manager, runner) = loop_manager(&frames).await;
         manager.stop_activity().await;
         manager.save_activity_config(config).await.unwrap();
@@ -10956,6 +10989,50 @@ mod tests {
             refreshed.last_safe_action,
             Some(SafeAction::RealmRaidRefresh)
         );
+        (manager, runner)
+    }
+
+    #[tokio::test]
+    async fn a_manual_tap_cancels_pending_raid_refresh_confirmation() {
+        let modal = solid_png([120; 3]);
+        let (manager, runner) = start_raid_refresh(
+            &modal,
+            &[
+                (modal.clone(), true), // the user taps while the first match is pending
+                (modal.clone(), false),
+                (modal.clone(), false),
+            ],
+        )
+        .await;
+        manager.advance_activity().await.unwrap();
+        assert_eq!(swipe_count(&runner).await, 3);
+        manager.tap_screen(Point { x: 8, y: 8 }).await.unwrap();
+        for _ in 0..2 {
+            manager.advance_activity().await.unwrap();
+            assert_eq!(
+                swipe_count(&runner).await,
+                4,
+                "only the manual tap was sent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn raid_refresh_confirmation_requires_a_refresh_and_two_fresh_matches() {
+        let modal = solid_png([120; 3]);
+        let fading = grid_with_popup_patch([120; 3]);
+        let (manager, runner) = start_raid_refresh(
+            &modal,
+            &[
+                (modal.clone(), false),
+                (modal.clone(), true),
+                (modal.clone(), false),
+                (modal.clone(), false),
+                (fading.clone(), false),
+                (fading, false),
+            ],
+        )
+        .await;
         for expected in [3, 4, 4, 4] {
             manager.advance_activity().await.unwrap();
             assert_eq!(swipe_count(&runner).await, expected);

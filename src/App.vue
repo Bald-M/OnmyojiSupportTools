@@ -183,6 +183,7 @@ const pageOptions = computed(() => {
   ]
   return pages.map((page) => ({ key: pageRefKey(page), page, label: pageRefLabel(page, draft) }))
 })
+const selectedConfig = computed(() => appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value) ?? null)
 const sessionConfig = computed(() => appState.value.activityConfigs.find((item) => item.id === (appState.value.activitySession.configId || selectedConfigId.value)) ?? null)
 function pageRefLabel(page: PageRef | null | undefined, config: ActivityConfig | null = sessionConfig.value): string {
   if (!page) return '—'
@@ -218,7 +219,7 @@ function pageFromKey(key: string): PageRef | null {
   return pageOptions.value.find((option) => option.key === key)?.page ?? null
 }
 // Hard exploration spends no raid tickets, so its run budget is larger than realm raid's 30.
-const maxTargetRuns = computed(() => appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value)?.kind === 'hardExploration' ? 200 : 30)
+const maxTargetRuns = computed(() => selectedConfig.value?.kind === 'hardExploration' ? 200 : 30)
 const loopExplorationConfigId = ref('')
 const loopRaidConfigId = ref('')
 const loopExplorationRuns = ref(30)
@@ -604,11 +605,11 @@ function addPauseCondition() {
   })
 }
 
-function ensurePopup(draft: ActivityConfig, name: string, rect: ActivityRect) {
+function ensurePopup(draft: ActivityConfig, name: string, rect: ActivityRect, page: PopupScope | null) {
   const existing = draft.knownPopups.find((item) => item.name === name)
   if (existing) return existing
   const popup: ActivityConfig['knownPopups'][number] = {
-    name, features: [], closeAction: rect, clickDelay: null, pressDuration: null, page: popupScopeFromKey(popupScopeKey.value),
+    name, features: [], closeAction: rect, clickDelay: null, pressDuration: null, page,
   }
   draft.knownPopups.push(popup)
   return popup
@@ -617,8 +618,9 @@ function ensurePopup(draft: ActivityConfig, name: string, rect: ActivityRect) {
 function addPopupFeature() {
   const rect = selectedRect(); const draft = ensureDraft(); const name = popupName.value.trim()
   if (!rect || !draft || !name) { setStatus('error', '请输入弹窗名称并框选稳定识别区域。'); return }
+  const scope = popupScopeFromKey(popupScopeKey.value)
   void runOperation('activity', () => calibrateActivityFeature(rect), (feature) => {
-    ensurePopup(draft, name, rect).features.push(feature)
+    ensurePopup(draft, name, rect, scope).features.push(feature)
     setStatus('success', `已为已知弹窗“${name}”添加识别区域。`)
   })
 }
@@ -626,7 +628,7 @@ function addPopupFeature() {
 function setPopupCloseAction() {
   const rect = selectedRect(); const draft = ensureDraft(); const name = popupName.value.trim()
   if (!rect || !draft || !name) { setStatus('error', '请输入弹窗名称并框选关闭区域。'); return }
-  ensurePopup(draft, name, rect).closeAction = rect
+  ensurePopup(draft, name, rect, popupScopeFromKey(popupScopeKey.value)).closeAction = rect
   setStatus('success', `已设置“${name}”的唯一关闭区域。`)
 }
 
@@ -761,7 +763,7 @@ function saveCalibration() {
 }
 
 function handleConfigSelection() {
-  const config = appState.value.activityConfigs.find((item) => item.id === selectedConfigId.value)
+  const config = selectedConfig.value
   if (!config) return
   resumePreview.value = null
   const draft = JSON.parse(JSON.stringify(config)) as ActivityConfig
@@ -807,7 +809,7 @@ function previewCalibration() {
   void runOperation('activity', () => previewActivityRecognition(configId), (result) => {
     if (configId !== selectedConfigId.value) return
     recognitionPreview.value = result
-    setStatus('neutral', result.matchedPage ? `唯一识别：${pageRefLabel(result.matchedPage)}` : `未产生动作建议：${result.reason}`)
+    setStatus('neutral', result.matchedPage ? `唯一识别：${pageRefLabel(result.matchedPage, selectedConfig.value)}` : `未产生动作建议：${result.reason}`)
   })
 }
 
@@ -1672,8 +1674,8 @@ onBeforeUnmount(() => {
             <button class="button secondary" type="button" :disabled="!selectedConfigId || appState.activitySession.status !== 'idle' || Boolean(busy)" @click="deleteCalibration">删除配置</button>
           </div>
           <ul v-if="recognitionPreview" class="calibration-summary">
-            <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page) }}：{{ (score.score * 100).toFixed(1) }}%</li>
-            <li>结果：{{ recognitionPreview.matchedPage ? pageRefLabel(recognitionPreview.matchedPage) : recognitionPreview.reason }}</li>
+            <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page, selectedConfig) }}：{{ (score.score * 100).toFixed(1) }}%</li>
+            <li>结果：{{ recognitionPreview.matchedPage ? pageRefLabel(recognitionPreview.matchedPage, selectedConfig) : recognitionPreview.reason }}</li>
             <li v-if="explorationPreview">
               单帧预览（不会点击） · {{ explorationPreview.label }}
               <span v-if="explorationPreview.region"> · 左上角 ({{ explorationPreview.region.left }}, {{ explorationPreview.region.top }})，尺寸 {{ explorationPreview.region.width }} × {{ explorationPreview.region.height }} 像素</span>

@@ -1506,7 +1506,7 @@ impl ActivityConfig {
         session: Option<&ActivitySession>,
     ) -> Result<RecognitionResult, AppError> {
         let mut result = recognize(png, self)?;
-        let context = PopupContext::new(result.matched_page.as_ref(), session);
+        let context = self.popup_context(Some(&result), session);
         if let Some(reason) = recognize_popup(png, self, &context)?.block_reason() {
             result.matched_page = None;
             result.matched_state = None;
@@ -1570,16 +1570,32 @@ impl PopupMatch {
     }
 }
 
-/// An overlay may obscure the last page or appear at a jump destination. Only the
-/// current capture can establish that a card is visible under the close action.
+/// An overlay may obscure the last page or appear at a jump destination.
 pub struct PopupContext {
     scopes: Vec<PopupScope>,
-    grid_visible: bool,
+    protect_opponents: bool,
     can_confirm_refresh: bool,
 }
 
-impl PopupContext {
-    pub fn new(detected: Option<&PageRef>, session: Option<&ActivitySession>) -> Self {
+impl ActivityConfig {
+    pub fn popup_context(
+        &self,
+        frame: Option<&RecognitionResult>,
+        session: Option<&ActivitySession>,
+    ) -> PopupContext {
+        let detected = frame.and_then(|result| result.matched_page.as_ref());
+        // A close action cannot rely on a near tie hiding a high-scoring grid.
+        // On the return trip an unknown frame is not proof that we left the grid.
+        let protect_opponents = frame.is_some_and(|result| {
+            result.scores.iter().any(|candidate| {
+                candidate.page == PageRef::State(PageState::Challenge)
+                    && candidate.score >= self.matching.threshold
+            }) || (detected.is_none()
+                && session.is_some_and(|s| {
+                    s.current_state == Some(PageState::Challenge)
+                        && s.return_to == Some(PageState::StageEntry)
+                }))
+        });
         let mut scopes: Vec<_> = detected
             .into_iter()
             .chain(session.and_then(|s| s.current_page.as_ref()))
@@ -1599,12 +1615,11 @@ impl PopupContext {
             && session.last_safe_action == Some(SafeAction::RealmRaidRefresh)
         {
             scopes.push(PopupScope::AfterRaidRefresh);
-            can_confirm_refresh = session.recent_clicks.back()
-                == Some(&ClickRecord::Safe(SafeAction::RealmRaidRefresh));
+            can_confirm_refresh = session.can_confirm_refresh();
         }
-        Self {
+        PopupContext {
             scopes,
-            grid_visible: detected == Some(&PageRef::State(PageState::Challenge)),
+            protect_opponents,
             can_confirm_refresh,
         }
     }
@@ -1633,7 +1648,7 @@ pub fn recognize_popup(
         return Ok(matched);
     };
     let popup = &config.known_popups[index];
-    if context.grid_visible
+    if context.protect_opponents
         && let Some(raid) = &config.realm_raid
         && raid
             .opponents
@@ -2032,6 +2047,7 @@ pub struct NavigationProgress {
 pub enum ClickRecord {
     Safe(SafeAction),
     ClosePopup(String),
+    Manual,
 }
 
 impl ClickRecord {
@@ -2074,6 +2090,7 @@ impl ClickRecord {
                 PageRef::Custom(_) => "跳转到导航页面".into(),
             },
             Self::ClosePopup(name) => format!("关闭弹窗 {name}"),
+            Self::Manual => "手动点击".into(),
         }
     }
 }
@@ -2473,6 +2490,10 @@ impl ActivitySession {
                 **click != ClickRecord::Safe(SafeAction::Page(PageState::BattleReady))
             })
             .any(|click| *click == ClickRecord::Safe(SafeAction::ExplorationLeave))
+    }
+
+    pub fn can_confirm_refresh(&self) -> bool {
+        self.recent_clicks.back() == Some(&ClickRecord::Safe(SafeAction::RealmRaidRefresh))
     }
 
     pub fn record_click(&mut self, click: ClickRecord) {
@@ -3690,23 +3711,35 @@ mod tests {
             press_duration: None,
             page: Some(PopupScope::Page(PageRef::State(PageState::Challenge))),
         });
-        let challenge = PageRef::State(PageState::Challenge);
-        let stage = PageRef::State(PageState::StageEntry);
+        let frame = |page| RecognitionResult {
+            matched_page: Some(PageRef::State(page)),
+            matched_state: Some(page),
+            scores: vec![],
+            reason: None,
+            exploration_preview: None,
+        };
+        let challenge = frame(PageState::Challenge);
+        let stage = frame(PageState::StageEntry);
         assert_eq!(
-            recognize_popup(&gray, &config, &PopupContext::new(None, None)).unwrap(),
+            recognize_popup(&gray, &config, &config.popup_context(None, None)).unwrap(),
             PopupMatch::Clear
         );
         assert_eq!(
-            recognize_popup(&gray, &config, &PopupContext::new(Some(&stage), None)).unwrap(),
+            recognize_popup(&gray, &config, &config.popup_context(Some(&stage), None)).unwrap(),
             PopupMatch::Clear
         );
         assert_eq!(
-            recognize_popup(&gray, &config, &PopupContext::new(Some(&challenge), None)).unwrap(),
+            recognize_popup(
+                &gray,
+                &config,
+                &config.popup_context(Some(&challenge), None)
+            )
+            .unwrap(),
             PopupMatch::Unique(0)
         );
         config.known_popups[0].page = None;
         assert_eq!(
-            recognize_popup(&gray, &config, &PopupContext::new(Some(&stage), None)).unwrap(),
+            recognize_popup(&gray, &config, &config.popup_context(Some(&stage), None)).unwrap(),
             PopupMatch::Unique(0)
         );
     }

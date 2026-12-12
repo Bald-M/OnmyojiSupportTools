@@ -900,7 +900,13 @@ describe('desktop device workflow', () => {
     await wrapper.get('#jump-to').setValue('state:activityEntry')
     await button('设为跳转动作区域').trigger('click')
     await wrapper.get('#popup-scope').setValue(townKey)
+    let finishCalibration!: () => void
+    device.calibrateActivityFeature.mockImplementationOnce(() => new Promise((resolve) => {
+      finishCalibration = () => resolve({ region: { left: 100, top: 50, width: 200, height: 100 }, signature: Array(48).fill(12) })
+    }))
     await button('添加弹窗识别区域').trigger('click')
+    await wrapper.get('#popup-name').setValue('另一条规则')
+    finishCalibration()
     await flushPromises()
     expect(wrapper.get('.calibration-summary').text()).toContain('跳转：町中 → 庭院探索入口')
     await button('保存配置').trigger('click')
@@ -914,6 +920,32 @@ describe('desktop device workflow', () => {
     expect(saved.navigation.edges).toEqual([{ from: { kind: 'custom', value: town.id }, to: { kind: 'state', value: 'activityEntry' }, action: { left: 100, top: 50, width: 200, height: 100 }, clickDelay: null, pressDuration: null }])
     expect(saved.knownPopups[0]?.page).toEqual({ kind: 'custom', value: town.id })
     expect(device.tapScreen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('uses the selected config for calibration previews and the paused config for resume', async () => {
+    const exploration: ActivityConfig = { ...activityConfig, id: 'exploration', kind: 'hardExploration' }
+    const raid: ActivityConfig = { ...activityConfig, id: 'raid', kind: 'realmRaid' }
+    device.getAppAppState.mockResolvedValueOnce({
+      ...readyState, activityConfigs: [exploration, raid],
+      activitySession: { ...readyState.activitySession, status: 'paused', configId: exploration.id },
+    })
+    const page = { kind: 'state', value: 'stageEntry' }
+    device.previewActivityRecognition.mockResolvedValue({ matchedPage: page, matchedState: page.value, scores: [{ page, score: 1 }], reason: null })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue(raid.id)
+    const click = async (name: string) => {
+      await wrapper.findAll('button').find((item) => item.text() === name)!.trigger('click')
+      await flushPromises()
+    }
+    await click('预览识别评分')
+    expect(device.previewActivityRecognition).toHaveBeenLastCalledWith(raid.id)
+    expect(wrapper.get('.status-bar').text()).toContain('探索地图结界突破入口')
+    expect(wrapper.text()).toContain('结果：探索地图结界突破入口')
+    await click('重新识别')
+    expect(device.previewActivityRecognition).toHaveBeenLastCalledWith(exploration.id)
+    expect(wrapper.get('.status-bar').text()).toContain('探索地图第 28 章入口')
     wrapper.unmount()
   })
 
