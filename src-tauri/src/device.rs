@@ -2472,7 +2472,11 @@ impl DeviceManager {
         }
         let waiting = matches!(
             evaluation.reason,
-            Some(TicketUnknownReason::AwaitingConfirmation | TicketUnknownReason::Unstable)
+            Some(
+                TicketUnknownReason::AwaitingConfirmation
+                    | TicketUnknownReason::Unstable
+                    | TicketUnknownReason::LowConfidence
+            )
         );
         if waiting && state.ticket_waits < LOOP_TICKET_WAIT_LIMIT {
             state.ticket_waits += 1;
@@ -9568,6 +9572,40 @@ mod tests {
             "a lasting explore map is a return to it"
         );
         assert_eq!(swipe_count(&runner).await, 4);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_low_confidence_breaks_the_full_streak_before_switching() {
+        let full = || explore_map(TICKETS_AT_CAP);
+        let script = [
+            (full(), false),
+            (explore_map([150; 3]), false),
+            (full(), false),
+        ];
+        let pending = run_loop_script(2, 1, &script).await;
+        assert_eq!(pending.status, TaskStatus::Navigating);
+        let pending_loop = pending.farming_loop.unwrap();
+        assert_eq!(pending_loop.phase, LoopPhase::Exploration);
+        assert_eq!(pending_loop.ticket_verdict, Some(TicketVerdict::Unknown));
+
+        let mut recovered = script.to_vec();
+        recovered.push((full(), false));
+        let session = run_loop_script(2, 1, &recovered).await;
+        assert_eq!(session.farming_loop.unwrap().phase, LoopPhase::RealmRaid);
+    }
+
+    #[tokio::test]
+    async fn farming_loop_low_confidence_pauses_without_input_after_bounded_retries() {
+        let script = vec![(explore_map([150; 3]), false); 5];
+        let session = run_loop_script(2, 1, &script).await;
+        assert_eq!(session.status, TaskStatus::Paused);
+        assert!(
+            session
+                .pause_reason
+                .unwrap()
+                .message
+                .contains("读数置信度不足")
+        );
     }
 
     #[tokio::test]
