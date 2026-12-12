@@ -2178,7 +2178,14 @@ impl DeviceManager {
             // attack button and requirements; use the opponent tapped last in this round.
             let tapped = {
                 let state = self.state.read().await;
-                state.activity_session.attempted_opponents.last().copied()
+                let session = &state.activity_session;
+                // The fading panel can still match the page after its cost label disappears.
+                if session.current_state == Some(page)
+                    && session.last_safe_action == Some(SafeAction::Page(page))
+                {
+                    return Ok(session.clone());
+                }
+                session.attempted_opponents.last().copied()
             };
             let Some(detail) = tapped
                 .and_then(|index| realm_raid.opponents.get(index as usize))
@@ -5878,7 +5885,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn realm_raid_attacks_through_the_detail_panel_of_the_tapped_opponent() {
+    async fn realm_raid_attacks_the_selected_opponent_once_and_waits_for_panel_fade() {
         let directory = tempfile::tempdir().unwrap();
         let adb_path = directory.path().join("adb.exe");
         std::fs::write(&adb_path, []).unwrap();
@@ -5892,6 +5899,25 @@ mod tests {
             (PageState::Reward, solid_png([240, 10, 240])),
             (PageState::Defeat, solid_png([10, 240, 240])),
         ];
+        // The panel fades in one corner while the page as a whole still matches.
+        let mut config = realm_raid_config(&pages);
+        let cost = Rect {
+            left: 0,
+            top: 0,
+            width: 4,
+            height: 4,
+        };
+        let detail = config.realm_raid.as_mut().unwrap().opponents[4]
+            .detail
+            .as_mut()
+            .unwrap();
+        detail.features[1] = extract_feature(&pages[3].1, cost).unwrap();
+        let mut fading = ImageBuffer::from_pixel(16, 16, Rgb([240, 120, 10]));
+        for y in 0..4 {
+            for x in 0..4 {
+                fading.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
         let runner = Arc::new(FakeRunner::with_outputs(vec![
             success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
             success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
@@ -5903,16 +5929,16 @@ mod tests {
             success(""),
             success_bytes(&pages[3].1),
             success(""),
+            success_bytes(&encode_png(fading)),
+            success_bytes(&pages[4].1),
+            success(""),
         ]));
         let manager = DeviceManager::with_runner(
             directory.path().join("realm-opponent-detail.json"),
             runner.clone(),
         );
         manager.set_adb_path(adb_path).await.unwrap();
-        manager
-            .save_activity_config(realm_raid_config(&pages))
-            .await
-            .unwrap();
+        manager.save_activity_config(config).await.unwrap();
         manager.start_activity("config".into(), 1).await.unwrap();
         for _ in 0..2 {
             manager.advance_activity().await.unwrap();
@@ -5928,7 +5954,8 @@ mod tests {
             manager.advance_activity().await.unwrap();
         }
 
-        let session = manager.state.read().await.activity_session.clone();
+        let session = manager.advance_activity().await.unwrap();
+        assert_eq!(session.current_state, Some(PageState::Opponent));
         assert_ne!(session.status, TaskStatus::Paused);
         let taps: Vec<_> = runner
             .calls()
@@ -5940,6 +5967,11 @@ mod tests {
         // Opponent 5's card, then the attack button of opponent 5's own detail panel.
         assert!(taps[2].windows(3).any(|items| items == ["swipe", "5", "2"]));
         assert!(taps[3].windows(3).any(|items| items == ["swipe", "5", "4"]));
+        let ready = manager.advance_activity().await.unwrap();
+        assert_eq!(
+            ready.last_safe_action,
+            Some(SafeAction::Page(PageState::BattleReady))
+        );
     }
 
     #[tokio::test]
