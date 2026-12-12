@@ -545,6 +545,8 @@ describe('desktop device workflow', () => {
     await wrapper.get('[data-testid="activity-start"]').trigger('click')
     await flushPromises()
     expect(device.startActivity).toHaveBeenCalledWith('activity-1', 1)
+    expect(wrapper.text()).toContain('任务状态已完成')
+    expect(wrapper.text()).not.toContain('completed')
 
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig], activitySession: { ...readyState.activitySession, configId: 'activity-1', status: 'paused', pauseReason: { code: 'timeout', message: '超时' } } })
     const paused = mount(App)
@@ -700,7 +702,7 @@ describe('desktop device workflow', () => {
       await wrapper.get('#loop-raid-config').setValue(raid.id)
       await wrapper.get('[data-testid="farming-loop-start"]').trigger('click')
       await flushPromises()
-      expect(wrapper.text()).toContain('任务状态navigating')
+      expect(wrapper.text()).toContain('任务状态导航中')
 
       const bound = configId !== activityConfig.id
       const pauseReason = { code: 'safetyPause', message: '正在使用的活动配置已修改' }
@@ -711,14 +713,14 @@ describe('desktop device workflow', () => {
       expect(device.saveActivityConfig).toHaveBeenCalledWith(expect.objectContaining({ id: configId }))
       expect(device.pauseActivity).not.toHaveBeenCalled()
       if (bound) {
-        expect(wrapper.text()).toContain('任务状态paused')
+        expect(wrapper.text()).toContain('任务状态已暂停')
         expect(wrapper.text()).toContain(`暂停原因${pauseReason.message}`)
         await wrapper.findAll('button').find((button) => button.text() === '重新识别')!.trigger('click')
         await flushPromises()
         expect(device.previewActivityRecognition).toHaveBeenCalledWith(exploration.id)
         expect(wrapper.text()).toContain('确认恢复')
       } else {
-        expect(wrapper.text()).toContain('任务状态navigating')
+        expect(wrapper.text()).toContain('任务状态导航中')
       }
       await vi.advanceTimersByTimeAsync(2400)
       expect(device.advanceActivity).toHaveBeenCalledTimes(bound ? 0 : 1)
@@ -1220,7 +1222,7 @@ describe('desktop device workflow', () => {
       device.getAppAppState.mockResolvedValueOnce({ ...state, activitySession: { ...running, status: 'paused', pauseReason } })
       await wrapper.findAll('button').find((button) => button.text() === '保存配置')!.trigger('click')
       await flushPromises()
-      expect(wrapper.text()).toContain('任务状态paused')
+      expect(wrapper.text()).toContain('任务状态已暂停')
       rejectPoll({ code: 'ACTIVITY_NOT_RUNNING', message: '活动任务当前未运行' })
       await flushPromises()
       expect(wrapper.get('.status-bar').text()).toContain(pauseReason.message)

@@ -47,7 +47,7 @@ import {
   type PreviewEnd,
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
-import type { ActivityConfig, ActivityKind, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
+import type { ActivityConfig, ActivityKind, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TaskStatus, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -267,6 +267,17 @@ const deviceStatusLabels: Record<DeviceStatus, string> = {
   offline: '离线',
   unauthorized: '未授权',
   unknown: '未知',
+}
+const taskStatusLabels: Record<TaskStatus, string> = {
+  idle: '空闲',
+  navigating: '导航中',
+  ready: '准备',
+  starting: '启动中',
+  battling: '战斗中',
+  rewarding: '领取奖励',
+  paused: '已暂停',
+  completed: '已完成',
+  failed: '失败',
 }
 
 const onlineDevices = computed(() =>
@@ -1686,7 +1697,7 @@ onBeforeUnmount(() => {
           <p id="target-runs-help" class="safety-note">按成功结算计数；失败不计次。结界突破受挑战券持有上限 30 限制，困难第 28 章探索最多 200 次。</p>
           <p v-if="targetRunsError" id="target-runs-error" class="field-error" role="alert">{{ targetRunsError }}</p>
           <dl class="frame-meta">
-            <div><dt>任务状态</dt><dd>{{ appState.activitySession.status }}</dd></div>
+            <div><dt>任务状态</dt><dd>{{ taskStatusLabels[appState.activitySession.status] }}</dd></div>
             <div><dt>完成次数</dt><dd>{{ appState.activitySession.completedRuns }} / {{ appState.activitySession.targetRuns || targetRuns }}</dd></div>
             <div><dt>当前页面</dt><dd>{{ pageRefLabel(appState.activitySession.currentPage) }}</dd></div>
             <div><dt>页面跳转</dt><dd>{{ appState.activitySession.navigation ? `第 ${appState.activitySession.navigation.steps} 步 → ${pageRefLabel(appState.activitySession.navigation.expected)}` : '—' }}</dd></div>
