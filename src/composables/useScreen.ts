@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
 import { calculateContainedImageRect, mapClientPointToImage } from '../lib/coordinates'
 import { captureScreen, tapScreen, cancelPendingClick } from '../lib/device'
 import type { ClickTarget } from '../types/device'
-import { type AppCore } from './useAppCore'
+import type { AppCore } from './useAppCore'
 
 type ResizeHandle = 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w' | 'nw'
 

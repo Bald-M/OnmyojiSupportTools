@@ -4,7 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { captureScreen, advanceActivity, pauseActivity, previewActivityRecognition, readTicketGauge, resumeActivity, startActivity, startFarmingLoop, stopActivity } from '../lib/device'
 import type { ActivityConfig, ActivityKind, PageRef, PageState, RecognitionResult, TaskStatus, TicketGaugeReading, TicketUnknownReason } from '../types/device'
 import { normalizeError, type AppCore } from './useAppCore'
-import { type Screen } from './useScreen'
+import type { Screen } from './useScreen'
 
 const ticketReasonLabels: Record<TicketUnknownReason, string> = {
   frameMismatch: '截图尺寸或方向与配置不符',

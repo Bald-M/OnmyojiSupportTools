@@ -5,25 +5,6 @@ import type { AppError, AppState } from '../types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
-const emptyState: AppState = {
-  adbCandidates: [],
-  selectedAdb: null,
-  devices: [],
-  activeDeviceSerial: null,
-  lastFrame: null,
-  lastEndpoint: null,
-  previewDeviceSerial: null,
-  clickSettings: { delayMinimumMs: 300, delayMaximumMs: 900, pointRadius: 6, pressMinimumMs: 45, pressMaximumMs: 120 },
-  activityConfigs: [],
-  activitySession: { configId: '', status: 'idle', currentState: null, currentPage: null, navigation: null, targetRuns: 0, completedRuns: 0, nextOpponentIndex: 0, attemptedOpponents: [], failedOpponents: [], consecutiveFailures: 0, retryCount: 0, pauseReason: null, lastSafeAction: null, lastEvent: null },
-  deviceDiscoveryWarnings: [],
-  notification: {
-    settings: { enabled: false, smtpHost: '', smtpPort: 465, security: 'tls', username: '', recipient: '', delayMinutes: 3 },
-    hasPassword: false,
-    lastResult: null,
-  },
-}
-
 export function normalizeError(error: unknown): AppError {
   if (error && typeof error === 'object' && 'message' in error) {
     const candidate = error as Partial<AppError>
@@ -41,6 +22,25 @@ export function normalizeError(error: unknown): AppError {
 }
 
 export function useAppCore() {
+  const emptyState: AppState = {
+    adbCandidates: [],
+    selectedAdb: null,
+    devices: [],
+    activeDeviceSerial: null,
+    lastFrame: null,
+    lastEndpoint: null,
+    previewDeviceSerial: null,
+    clickSettings: { delayMinimumMs: 300, delayMaximumMs: 900, pointRadius: 6, pressMinimumMs: 45, pressMaximumMs: 120 },
+    activityConfigs: [],
+    activitySession: { configId: '', status: 'idle', currentState: null, currentPage: null, navigation: null, targetRuns: 0, completedRuns: 0, nextOpponentIndex: 0, attemptedOpponents: [], failedOpponents: [], consecutiveFailures: 0, retryCount: 0, pauseReason: null, lastSafeAction: null, lastEvent: null },
+    deviceDiscoveryWarnings: [],
+    notification: {
+      settings: { enabled: false, smtpHost: '', smtpPort: 465, security: 'tls', username: '', recipient: '', delayMinutes: 3 },
+      hasPassword: false,
+      lastResult: null,
+    },
+  }
+
   const appState = ref<AppState>(emptyState)
   const busy = ref<Operation | null>('initialize')
   const diagnosticsAvailable = ref<boolean | null>(null)

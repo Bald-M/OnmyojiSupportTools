@@ -4,9 +4,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { connectDevice, getAppAppState, getNotificationState, refreshDevices, selectDevice, setAdbPath, setClickSettings, setNotificationSettings, sendTestNotification } from '../lib/device'
 import type { AdbSource, AppState, DeviceStatus, NotificationSettings } from '../types/device'
 import { normalizeError, type AppCore } from './useAppCore'
-import { type Screen } from './useScreen'
-import { type ActivityTask } from './useActivityTask'
-import { type Preview } from './usePreview'
+import type { Screen } from './useScreen'
+import type { ActivityTask } from './useActivityTask'
+import type { Preview } from './usePreview'
 
 export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, preview: Preview) {
   const { appState, busy, setStatus, refreshDiagnosticsAvailability, runOperation } = core
@@ -206,5 +206,3 @@ export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, pre
     handleTestNotification,
   }
 }
-
-export type Device = ReturnType<typeof useDevice>

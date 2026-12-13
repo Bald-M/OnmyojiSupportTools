@@ -3,8 +3,8 @@ import { onBeforeUnmount, ref } from 'vue'
 import { getPreviewFault, startPreview, stopPreview, reportPreviewError, type PreviewEnd } from '../lib/device'
 import { H264CanvasDecoder } from '../lib/h264'
 import type { AppState, FrameSummary, PreviewFault } from '../types/device'
-import { type AppCore } from './useAppCore'
-import { type Screen } from './useScreen'
+import type { AppCore } from './useAppCore'
+import type { Screen } from './useScreen'
 
 export function usePreview(core: AppCore, screen: Screen, applyState: (state: AppState) => void) {
   const { appState, setStatus, runOperation } = core

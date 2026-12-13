@@ -7,7 +7,7 @@ import { calculateContainedImageRect } from '../lib/coordinates'
 import { getAppAppState, activityCalibrationChecklist, calibrateActivityFeature, saveActivityConfig, deleteActivityConfig, duplicateActivityConfig, exportActivityConfig, importActivityConfig } from '../lib/device'
 import type { ActivityConfig, ChecklistGroup, ChecklistItem, ActivityRect, PageRef, PageState, PopupScope, TicketGaugeSource } from '../types/device'
 import { normalizeError, type AppCore } from './useAppCore'
-import { type Screen } from './useScreen'
+import type { Screen } from './useScreen'
 import { labelsFor, pageRefKey, type ActivityTask } from './useActivityTask'
 
 const realmRaidStates: PageState[] = ['activityEntry', 'stageEntry', 'challenge', 'opponent', 'battleReady', 'battling', 'reward', 'defeat']
@@ -695,5 +695,3 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
     applyPopupTimingOverride,
   }
 }
-
-export type Calibration = ReturnType<typeof useCalibration>

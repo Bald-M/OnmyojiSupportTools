@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { onMounted } from 'vue'
 
-import NotificationSettingsCard from './components/NotificationSettings.vue'
 import AppHeader from './components/AppHeader.vue'
 import DeviceToolbar from './components/DeviceToolbar.vue'
 import ScreenPanel from './components/ScreenPanel.vue'
@@ -11,6 +10,7 @@ import TaskControlCard from './components/TaskControlCard.vue'
 import FarmingLoopCard from './components/FarmingLoopCard.vue'
 import TicketGaugeCard from './components/TicketGaugeCard.vue'
 import StatusBar from './components/StatusBar.vue'
+import NotificationSettingsCard from './components/NotificationSettings.vue'
 import { provideAppContext } from './composables/appContext'
 
 const { core, device } = provideAppContext()
