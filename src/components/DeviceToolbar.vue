@@ -3,9 +3,8 @@ import { FolderOpen, PlugZap, RefreshCw } from '@lucide/vue'
 
 import { useAppContext } from '../composables/appContext'
 
-const { core, screen, device } = useAppContext()
+const { core, device } = useAppContext()
 const { appState, busy } = core
-const { tapCountdown, handleCancelTap } = screen
 const { endpointHost, endpointPort, adbSourceLabels, deviceStatusLabels, onlineDevices, chooseAdb, handleAdbChange, handleDeviceChange, handleRefreshDevices, handleConnect } = device
 </script>
 
@@ -52,7 +51,6 @@ const { endpointHost, endpointPort, adbSourceLabels, deviceStatusLabels, onlineD
       >
         <RefreshCw :size="18" :class="{ spinning: busy === 'devices' }" aria-hidden="true" />
       </button>
-      <button v-if="busy === 'tap'" class="button secondary tap-button" type="button" @click="handleCancelTap">取消点击（最多 {{ tapCountdown }} ms）</button>
     </div>
 
     <form class="toolbar-field endpoint-field" @submit.prevent="handleConnect">

@@ -1,3 +1,42 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+
+/* Tailwind and shadcn-vue style the new shell; the rules below still style the existing panels.
+   Preflight is not imported because those panels rely on browser defaults, so the reset is
+   limited to shadcn-vue elements, which carry data-slot. */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--surface);
+  --color-card-foreground: var(--foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--surface-muted);
+  --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--surface-muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--surface-muted);
+  --color-accent-foreground: var(--foreground);
+  --color-destructive: var(--error);
+  --color-border: var(--border);
+  --color-input: var(--border-strong);
+  --color-ring: var(--focus);
+}
+
+@layer base {
+  [data-slot] {
+    margin: 0;
+    padding: 0;
+    border: 0 solid var(--border);
+  }
+
+  button[data-slot] {
+    background: transparent;
+    color: inherit;
+  }
+}
+
 :root {
   color-scheme: light dark;
   font-family:
@@ -72,7 +111,7 @@ body {
   color: var(--foreground);
 }
 
-button,
+button:where(:not([data-slot])),
 input,
 select {
   font: inherit;
@@ -90,7 +129,7 @@ input:disabled {
   opacity: 0.52;
 }
 
-button:focus-visible,
+button:where(:not([data-slot])):focus-visible,
 input:focus-visible,
 select:focus-visible,
 .screenshot-stage:focus-visible {

@@ -5,7 +5,7 @@ import { useAppContext } from '../composables/appContext'
 
 const { core, screen, device } = useAppContext()
 const { appState, busy } = core
-const { imageSize, selectedPoint, selectedTarget, hasVisualFrame, canTap, createRectFromPoint, normalizeKeyboardRect, handleTap } = screen
+const { imageSize, selectedPoint, selectedTarget, hasVisualFrame, canTap, tapCountdown, createRectFromPoint, normalizeKeyboardRect, handleTap, handleCancelTap } = screen
 const { saveClickConfiguration } = device
 </script>
 
@@ -87,6 +87,7 @@ const { saveClickConfiguration } = device
       <MousePointerClick :size="18" aria-hidden="true" />
       {{ busy === 'tap' ? '正在执行…' : '执行点击' }}
     </button>
+    <button v-if="busy === 'tap'" class="button secondary tap-button" type="button" @click="handleCancelTap">取消点击（最多 {{ tapCountdown }} ms）</button>
 
     <p class="safety-note">
       点击截图只会选择坐标；只有按下此按钮后才会操作设备。
