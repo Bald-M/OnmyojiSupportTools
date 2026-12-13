@@ -433,7 +433,7 @@ select:hover {
 
 .activity-panel { margin: 0 20px 20px; padding: 16px; }
 .activity-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.activity-card { display: grid; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-muted); }
+.activity-card { display: grid; align-content: start; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-muted); }
 .activity-card h3 { margin: 0 0 4px; font-size: 14px; }
 .activity-card label { color: var(--muted-foreground); font-size: 12px; font-weight: 650; }
 .activity-actions { display: flex; flex-wrap: wrap; gap: 8px; }
