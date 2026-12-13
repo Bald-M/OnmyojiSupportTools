@@ -1,6 +1,6 @@
 import { Channel, invoke } from '@tauri-apps/api/core'
 
-import type { ActivityConfig, ActivityRect, ActivitySession, AppState, ClickSettings, NotificationSettings, NotificationState, ClickTarget, ConnectEndpoint, FrameSummary, PreviewFault, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
+import type { ActivityConfig, ActivityRect, ChecklistItem, ActivitySession, AppState, ClickSettings, NotificationSettings, NotificationState, ClickTarget, ConnectEndpoint, FrameSummary, PreviewFault, RecognitionResult, TapReceipt, TicketGaugeReading, VisualFeature } from '@/types/device'
 
 function newTraceId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')
@@ -76,6 +76,7 @@ export function setNotificationSettings(settings: NotificationSettings, password
 export function sendTestNotification(): Promise<AppState> { return tracedInvoke('send_test_notification') }
 export function cancelPendingClick(): Promise<void> { return tracedInvoke('cancel_pending_click') }
 export function saveActivityConfig(config: ActivityConfig): Promise<ActivityConfig[]> { return tracedInvoke('save_activity_config', { config }) }
+export function activityCalibrationChecklist(config: ActivityConfig): Promise<ChecklistItem[]> { return invoke('activity_calibration_checklist', { config }) }
 export function deleteActivityConfig(id: string): Promise<ActivityConfig[]> { return tracedInvoke('delete_activity_config', { id }) }
 export function exportActivityConfig(id: string, path: string): Promise<void> { return tracedInvoke('export_activity_config', { id, path }) }
 export function importActivityConfig(path: string): Promise<ActivityConfig[]> { return tracedInvoke('import_activity_config', { path }) }
