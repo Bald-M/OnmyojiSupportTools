@@ -32,12 +32,15 @@ use crate::diagnostics;
 use crate::emulator_discovery::{
     DiscoveredMuMuInstance, LocalEmulatorDiscovery, MuMuDiscovery, SystemLocalEmulatorDiscovery,
 };
+use crate::notification::{
+    self, NotificationSettings, Notifier, PauseDetails, SecretStore, SmtpNotifier,
+};
 use crate::preview::{
     PreviewBackend, PreviewController, PreviewEndSink, PreviewLaunch, PreviewSessionSink,
     PreviewSink, PreviewSinks, ScrcpyPreviewBackend, validate_scrcpy_server,
 };
 use crate::process::background_command;
-use crate::timeline::{ActivityTimeline, TimelineStep};
+use crate::timeline::{ActivityTimeline, TimelineStep, safe_reason};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
 const ADB_TIMEOUT: Duration = Duration::from_secs(8);
@@ -230,7 +233,52 @@ pub struct AppState {
     pub activity_configs: Vec<ActivityConfig>,
     pub activity_session: ActivitySession,
     pub device_discovery_warnings: Vec<String>,
+    pub notification: NotificationState,
 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationState {
+    pub settings: NotificationSettings,
+    /// Whether an SMTP authorization code is stored. The code itself never leaves the backend.
+    pub has_password: bool,
+    pub last_result: Option<NotificationResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationResult {
+    pub success: bool,
+    pub message: String,
+    /// Unix time in milliseconds.
+    pub at_ms: u64,
+}
+
+impl NotificationResult {
+    fn now(success: bool, message: impl Into<String>) -> Self {
+        Self {
+            success,
+            message: message.into(),
+            at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64),
+        }
+    }
+}
+
+/// A safety pause that may still need a mail. Pauses the user caused clear it.
+struct PauseNotice {
+    /// Distinguishes this pause from a later one, so a slow delivery never acts on a newer pause.
+    id: u64,
+    /// Runtime clock when the dispatcher first saw this pause.
+    first_seen: Option<tokio::time::Instant>,
+    failed_attempts: u8,
+    next_attempt_at: Option<tokio::time::Instant>,
+}
+
+/// Automatic deliveries per pause before giving up, so a transient SMTP error is retried.
+const PAUSE_NOTICE_ATTEMPTS: u8 = 3;
+const PAUSE_NOTICE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, thiserror::Error)]
 #[error("{message}")]
@@ -371,6 +419,8 @@ struct StoredConfig {
     click_settings: ClickSettings,
     #[serde(default)]
     activity_configs: Vec<ActivityConfig>,
+    #[serde(default)]
+    notification: NotificationSettings,
 }
 
 #[derive(Deserialize)]
@@ -451,6 +501,10 @@ struct RuntimeState {
     loop_deadline: Option<tokio::time::Instant>,
     /// Consecutive polls at the explore map whose ticket reading awaited confirmation.
     ticket_waits: u8,
+    notification_has_password: bool,
+    notification_last_result: Option<NotificationResult>,
+    pause_notice: Option<PauseNotice>,
+    last_pause_notice_id: u64,
 }
 
 /// Polls a farming loop may wait at the explore map for a confirmed ticket reading.
@@ -636,6 +690,13 @@ impl RuntimeState {
         self.navigation_deadline = None;
         self.activity_timeline
             .paused(&self.activity_session, reason);
+        self.last_pause_notice_id = self.last_pause_notice_id.wrapping_add(1);
+        self.pause_notice = Some(PauseNotice {
+            id: self.last_pause_notice_id,
+            first_seen: None,
+            failed_attempts: 0,
+            next_attempt_at: None,
+        });
     }
 
     /// Only a newly observed defeat consumes a failure, including the first frame on resume.
@@ -683,6 +744,8 @@ pub struct DeviceManager {
     preview: PreviewController,
     activity_runtime: Arc<dyn ActivityRuntime>,
     emulator_discovery: Arc<dyn LocalEmulatorDiscovery>,
+    notifier: Arc<dyn Notifier>,
+    secret_store: Arc<dyn SecretStore>,
 }
 
 impl DeviceManager {
@@ -788,6 +851,8 @@ impl DeviceManager {
             preview: PreviewController::new(preview_backend),
             activity_runtime: Arc::new(SystemActivityRuntime),
             emulator_discovery: Arc::new(SystemLocalEmulatorDiscovery),
+            notifier: Arc::new(SmtpNotifier),
+            secret_store: notification::system_secret_store(),
         }
     }
 
@@ -857,6 +922,7 @@ impl DeviceManager {
         }
 
         let selected_adb = select_initial_adb(&candidates, config.adb_path.as_deref());
+        let has_password = matches!(self.secret_store.read(), Ok(Some(_)));
 
         {
             let mut state = self.state.write().await;
@@ -865,6 +931,7 @@ impl DeviceManager {
             state.adb_candidates = candidates;
             state.selected_adb = selected_adb;
             state.config = config;
+            state.notification_has_password = has_password;
         }
 
         if self.state.read().await.selected_adb.is_some() {
@@ -1219,6 +1286,8 @@ impl DeviceManager {
 
         if state.active_device_serial.as_deref() != Some(&serial) {
             state.invalidate_device_context("活动设备已切换");
+            // The user switched devices at the computer: no mail.
+            state.pause_notice = None;
         }
         state.active_device_serial = Some(serial.clone());
         state.config.active_device_serial = Some(serial);
@@ -1458,6 +1527,143 @@ impl DeviceManager {
         Ok(self.snapshot().await)
     }
 
+    /// Saves the mail settings. `password` replaces the stored code when non-empty, deletes it
+    /// when empty and keeps it when `None`.
+    pub async fn set_notification_settings(
+        &self,
+        settings: NotificationSettings,
+        password: Option<String>,
+    ) -> Result<AppState, AppError> {
+        let settings = settings.validate()?;
+        let mut state = self.state.write().await;
+        let has_password = match password.as_deref() {
+            Some(code) => !code.is_empty(),
+            None => state.notification_has_password,
+        };
+        if settings.enabled && !has_password {
+            return Err(AppError::new(
+                "NOTIFICATION_SETTINGS_INVALID",
+                "请填写邮箱的 SMTP 授权码",
+                "授权码在邮箱网页版的 SMTP 设置中生成",
+            ));
+        }
+        match password.as_deref() {
+            Some("") => self.secret_store.delete()?,
+            Some(code) => self.secret_store.write(code)?,
+            None => {}
+        }
+        state.notification_has_password = has_password;
+        state.config.notification = settings;
+        self.save_config(&state.config)?;
+        drop(state);
+        Ok(self.snapshot().await)
+    }
+
+    /// Sends a test mail with the saved settings right away.
+    pub async fn send_test_notification(&self) -> Result<AppState, AppError> {
+        let settings = self.state.read().await.config.notification.clone();
+        let result = self.deliver(&settings, &notification::test_message()).await;
+        self.state.write().await.notification_last_result = Some(match &result {
+            Ok(()) => NotificationResult::now(true, "测试邮件已发送"),
+            Err(error) => NotificationResult::now(false, error.message.clone()),
+        });
+        result?;
+        Ok(self.snapshot().await)
+    }
+
+    /// Cheap read of the notification state, polled by Vue while a session is paused so the
+    /// last delivery result shows without a full state refresh.
+    pub async fn notification_state(&self) -> NotificationState {
+        notification_state_from(&*self.state.read().await)
+    }
+
+    /// Called on a fixed timer. Sends one mail for a safety pause that has lasted the
+    /// configured delay without the session being resumed or stopped.
+    pub async fn dispatch_pause_notification(&self) {
+        let now = self.activity_runtime.now();
+        let (notice_id, settings, message) = {
+            let mut state = self.state.write().await;
+            let state = &mut *state;
+            let Some(notice) = state.pause_notice.as_mut() else {
+                return;
+            };
+            if state.activity_session.status != TaskStatus::Paused
+                || !state.config.notification.enabled
+            {
+                state.pause_notice = None;
+                return;
+            }
+            let first_seen = *notice.first_seen.get_or_insert(now);
+            let paused_for = now.saturating_duration_since(first_seen);
+            let settings = state.config.notification.clone();
+            if paused_for < Duration::from_secs(u64::from(settings.delay_minutes) * 60)
+                || notice.next_attempt_at.is_some_and(|at| now < at)
+            {
+                return;
+            }
+            let notice_id = notice.id;
+            let session = &state.activity_session;
+            let config_name = state
+                .config
+                .activity_configs
+                .iter()
+                .find(|config| config.id == session.config_id)
+                .map_or("未知配置", |config| config.name.as_str());
+            // Device errors after the colon may name serials, addresses or paths.
+            let reason = session
+                .pause_reason
+                .as_ref()
+                .map_or_else(|| "未知原因".into(), |reason| safe_reason(&reason.message));
+            let message = notification::pause_message(&PauseDetails {
+                config_name,
+                reason: &reason,
+                page: session.current_state.map(crate::activity::page_state_label),
+                completed_runs: session.completed_runs,
+                target_runs: session.target_runs,
+                paused_for,
+            });
+            (notice_id, settings, message)
+        };
+        // Delivery runs outside the state lock: device work never waits for SMTP.
+        let result = self.deliver(&settings, &message).await;
+        let mut state = self.state.write().await;
+        state.notification_last_result = Some(match &result {
+            Ok(()) => NotificationResult::now(true, "暂停通知邮件已发送"),
+            Err(error) => NotificationResult::now(false, error.message.clone()),
+        });
+        // Meanwhile the user may have paused, resumed or the session paused again: only the
+        // notice this delivery was for may be settled or retried.
+        let Some(notice) = state
+            .pause_notice
+            .as_mut()
+            .filter(|notice| notice.id == notice_id)
+        else {
+            return;
+        };
+        notice.failed_attempts = notice.failed_attempts.saturating_add(1);
+        if result.is_ok() || notice.failed_attempts >= PAUSE_NOTICE_ATTEMPTS {
+            state.pause_notice = None;
+        } else {
+            notice.next_attempt_at = Some(now + PAUSE_NOTICE_RETRY_INTERVAL);
+        }
+    }
+
+    async fn deliver(
+        &self,
+        settings: &NotificationSettings,
+        message: &notification::NotificationMessage,
+    ) -> Result<(), AppError> {
+        settings.require_complete()?;
+        let password = self.secret_store.read()?.ok_or_else(|| {
+            AppError::new(
+                "NOTIFICATION_SETTINGS_INVALID",
+                "尚未保存邮箱的 SMTP 授权码",
+                "请在暂停通知设置中填写授权码后保存",
+            )
+        })?;
+        self.notifier.send(settings, &password, message).await
+    }
+
     pub async fn cancel_pending_click(&self) {
         let mut state = self.state.write().await;
         state.click_generation = state.click_generation.wrapping_add(1);
@@ -1480,6 +1686,8 @@ impl DeviceManager {
         state.config_revision = state.config_revision.wrapping_add(1);
         if changed_active {
             state.pause_activity_session("正在使用的活动配置已修改");
+            // The user is at the computer editing it: no mail.
+            state.pause_notice = None;
             state.click_generation = state.click_generation.wrapping_add(1);
         }
         self.save_config(&state.config)?;
@@ -1492,12 +1700,77 @@ impl DeviceManager {
             && state.activity_session.status != TaskStatus::Idle
         {
             state.pause_activity_session("正在使用的活动配置已删除");
+            state.pause_notice = None;
             state.click_generation = state.click_generation.wrapping_add(1);
         }
         state.config.activity_configs.retain(|item| item.id != id);
         state.ticket_gauge = None;
         state.config_revision = state.config_revision.wrapping_add(1);
         self.save_config(&state.config)?;
+        Ok(state.config.activity_configs.clone())
+    }
+
+    /// Writes one activity configuration to a user-chosen file. The file holds only the
+    /// configuration itself; app-level settings such as ADB paths or devices stay local.
+    pub async fn export_activity_config(&self, id: &str, path: &Path) -> Result<(), AppError> {
+        let state = self.state.read().await;
+        let config = find_activity_config(&state.config.activity_configs, id)?;
+        let bytes = serde_json::to_vec_pretty(config).map_err(activity_export_error)?;
+        drop(state);
+        fs::write(path, bytes).map_err(activity_export_error)
+    }
+
+    /// Adds a configuration read from an exported file. It never replaces an existing one, so
+    /// a running session keeps its configuration untouched.
+    pub async fn import_activity_config(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<ActivityConfig>, AppError> {
+        let bytes = fs::read(path).map_err(|error| {
+            AppError::new(
+                "ACTIVITY_IMPORT_FAILED",
+                format!("无法读取配置文件：{error}"),
+                "请确认文件存在且可以读取",
+            )
+        })?;
+        let mut config = ActivityConfig::from_export(&bytes)?;
+        let mut state = self.state.write().await;
+        let existing = &state.config.activity_configs;
+        if existing
+            .iter()
+            .any(|item| item.id == config.id || item.name == config.name)
+        {
+            config.id = new_activity_config_id(existing);
+            config.name = unique_activity_config_name(existing, &config.name, "（导入）");
+        }
+        self.add_activity_config(&mut state, config)
+    }
+
+    /// Adds a copy of a saved configuration under a new id and a "副本" name.
+    pub async fn duplicate_activity_config(
+        &self,
+        id: &str,
+    ) -> Result<Vec<ActivityConfig>, AppError> {
+        let mut state = self.state.write().await;
+        let existing = &state.config.activity_configs;
+        let mut config = find_activity_config(existing, id)?.clone();
+        config.id = new_activity_config_id(existing);
+        config.name = unique_activity_config_name(existing, &config.name, " 副本");
+        self.add_activity_config(&mut state, config)
+    }
+
+    /// Appends a configuration with a fresh id. The active session is left alone: its
+    /// configuration and recognition revision do not change.
+    fn add_activity_config(
+        &self,
+        state: &mut RuntimeState,
+        config: ActivityConfig,
+    ) -> Result<Vec<ActivityConfig>, AppError> {
+        let mut stored = state.config.clone();
+        stored.activity_configs.push(config);
+        // Keep the in-memory list unchanged unless the file write succeeds.
+        self.save_config(&stored)?;
+        state.config = stored;
         Ok(state.config.activity_configs.clone())
     }
 
@@ -1756,9 +2029,18 @@ impl DeviceManager {
         Ok(state.activity_session.clone())
     }
 
+    /// Safety pause raised by the activity runtime itself; it may send a pause notification.
     pub async fn pause_activity(&self, reason: &str) -> ActivitySession {
         let mut state = self.state.write().await;
         state.pause_and_cancel_input(reason);
+        state.activity_session.clone()
+    }
+
+    /// The pause button. The user is at the computer, so no mail is sent.
+    pub async fn pause_activity_by_user(&self) -> ActivitySession {
+        let mut state = self.state.write().await;
+        state.pause_and_cancel_input("用户暂停");
+        state.pause_notice = None;
         state.activity_session.clone()
     }
 
@@ -3502,7 +3784,68 @@ fn snapshot_from(state: &RuntimeState) -> AppState {
         activity_configs: state.config.activity_configs.clone(),
         activity_session: state.activity_session.clone(),
         device_discovery_warnings: state.device_discovery_warnings.clone(),
+        notification: notification_state_from(state),
     }
+}
+
+fn notification_state_from(state: &RuntimeState) -> NotificationState {
+    NotificationState {
+        settings: state.config.notification.clone(),
+        has_password: state.notification_has_password,
+        last_result: state.notification_last_result.clone(),
+    }
+}
+
+fn find_activity_config<'a>(
+    configs: &'a [ActivityConfig],
+    id: &str,
+) -> Result<&'a ActivityConfig, AppError> {
+    configs.iter().find(|item| item.id == id).ok_or_else(|| {
+        AppError::new(
+            "ACTIVITY_CONFIG_NOT_FOUND",
+            "找不到该活动配置",
+            "请重新选择活动配置",
+        )
+    })
+}
+
+fn new_activity_config_id(configs: &[ActivityConfig]) -> String {
+    loop {
+        let value = rand::random::<u128>();
+        let hex = format!("{value:032x}");
+        let id = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
+        if configs.iter().all(|item| item.id != id) {
+            return id;
+        }
+    }
+}
+
+/// Appends `suffix` to `name`, then a counter when that name is also taken.
+fn unique_activity_config_name(configs: &[ActivityConfig], name: &str, suffix: &str) -> String {
+    let taken = |candidate: &str| configs.iter().any(|item| item.name == candidate);
+    let base = format!("{name}{suffix}");
+    if !taken(&base) {
+        return base;
+    }
+    (2..)
+        .map(|index| format!("{base} {index}"))
+        .find(|candidate| !taken(candidate))
+        .expect("an unused name exists")
+}
+
+fn activity_export_error(error: impl std::fmt::Display) -> AppError {
+    AppError::new(
+        "ACTIVITY_EXPORT_FAILED",
+        format!("无法导出活动配置：{error}"),
+        "请选择可写入的位置后重试",
+    )
 }
 
 fn config_write_error(error: impl std::fmt::Display) -> AppError {
@@ -11628,5 +11971,625 @@ mod tests {
             session.farming_loop.unwrap().ticket_verdict,
             Some(TicketVerdict::NotFull)
         );
+    }
+
+    fn config_manager(directory: &tempfile::TempDir) -> DeviceManager {
+        DeviceManager::with_runner(
+            directory.path().join("config.json"),
+            Arc::new(FakeRunner::with_outputs(Vec::new())),
+        )
+    }
+
+    #[tokio::test]
+    async fn exported_activity_config_holds_only_the_config_and_imports_unchanged() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = config_manager(&source_dir);
+        let original = ActivityConfig::example_for_test();
+        source.save_activity_config(original.clone()).await.unwrap();
+        let file = source_dir.path().join("export.json");
+        source
+            .export_activity_config("config", &file)
+            .await
+            .unwrap();
+
+        let exported: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let mut keys: Vec<_> = exported.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "clickDelay",
+                "exploration",
+                "frame",
+                "id",
+                "kind",
+                "knownPopups",
+                "matching",
+                "name",
+                "navigation",
+                "pressDuration",
+                "realmRaid",
+                "states",
+                "ticketGauge",
+                "version",
+            ]
+        );
+        let text = exported.to_string().to_lowercase();
+        for private in ["adb", "serial", "endpoint", "127.0.0.1", "png"] {
+            assert!(!text.contains(private), "export contains {private}");
+        }
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target = config_manager(&target_dir);
+        let configs = target.import_activity_config(&file).await.unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&configs[0]).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
+        let stored = config_manager(&target_dir).load_config().unwrap();
+        assert_eq!(stored.activity_configs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn imports_and_copies_get_new_ids_and_never_replace_saved_configs() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        manager
+            .save_activity_config(ActivityConfig::example_for_test())
+            .await
+            .unwrap();
+        let file = directory.path().join("export.json");
+        manager
+            .export_activity_config("config", &file)
+            .await
+            .unwrap();
+
+        manager.import_activity_config(&file).await.unwrap();
+        manager.import_activity_config(&file).await.unwrap();
+        manager.duplicate_activity_config("config").await.unwrap();
+        let configs = manager.duplicate_activity_config("config").await.unwrap();
+
+        let names: Vec<_> = configs.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "test",
+                "test（导入）",
+                "test（导入） 2",
+                "test 副本",
+                "test 副本 2"
+            ]
+        );
+        let ids: std::collections::HashSet<_> =
+            configs.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(configs[0].id, "config");
+
+        // Either an id or a name clash alone is enough to get a new id and a suffix.
+        let exported: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for (name, id, field, value) in [
+            ("same-id", "config", "name", "另一个名称"),
+            ("same-name", "other-id", "id", "other-id"),
+        ] {
+            let mut variant = exported.clone();
+            variant[field] = value.into();
+            let path = directory.path().join(format!("{name}.json"));
+            std::fs::write(&path, variant.to_string()).unwrap();
+            let configs = manager.import_activity_config(&path).await.unwrap();
+            let added = configs.last().unwrap();
+            assert_ne!(added.id, id, "{name}");
+            assert!(added.name.contains("（导入）"), "{name}: {}", added.name);
+        }
+        assert!(
+            manager
+                .duplicate_activity_config("missing")
+                .await
+                .is_err_and(|error| error.code == "ACTIVITY_CONFIG_NOT_FOUND")
+        );
+    }
+
+    #[tokio::test]
+    async fn importing_during_a_running_session_leaves_the_session_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        manager
+            .save_activity_config(ActivityConfig::example_for_test())
+            .await
+            .unwrap();
+        let file = directory.path().join("export.json");
+        manager
+            .export_activity_config("config", &file)
+            .await
+            .unwrap();
+        let session = ActivitySession::start("config".into(), 1).unwrap();
+        let revision = {
+            let mut state = manager.state.write().await;
+            state.activity_session = session.clone();
+            state.config_revision
+        };
+
+        manager.import_activity_config(&file).await.unwrap();
+        manager.duplicate_activity_config("config").await.unwrap();
+
+        let state = manager.state.read().await;
+        assert_eq!(state.activity_session.status, session.status);
+        assert_eq!(state.activity_session.config_id, "config");
+        assert_eq!(state.config_revision, revision);
+    }
+
+    #[tokio::test]
+    async fn rejected_imports_explain_why_and_keep_saved_configs() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        manager
+            .save_activity_config(ActivityConfig::example_for_test())
+            .await
+            .unwrap();
+        let saved = std::fs::read(directory.path().join("config.json")).unwrap();
+        let valid = serde_json::to_value(ActivityConfig::example_for_test()).unwrap();
+        let mut unknown_version = valid.clone();
+        unknown_version["version"] = (crate::activity::ACTIVITY_CONFIG_VERSION + 1).into();
+        let mut missing_version = valid.clone();
+        missing_version.as_object_mut().unwrap().remove("version");
+        let mut missing_field = valid.clone();
+        missing_field.as_object_mut().unwrap().remove("states");
+        let mut out_of_bounds = valid.clone();
+        out_of_bounds["states"][0]["features"][0]["region"]["left"] = 5000.into();
+
+        let cases: [(&str, Vec<u8>, &str); 5] = [
+            ("broken", b"{not json".to_vec(), "ACTIVITY_IMPORT_INVALID"),
+            (
+                "unknown",
+                unknown_version.to_string().into_bytes(),
+                "ACTIVITY_CONFIG_VERSION",
+            ),
+            (
+                "no-version",
+                missing_version.to_string().into_bytes(),
+                "ACTIVITY_IMPORT_INVALID",
+            ),
+            (
+                "no-states",
+                missing_field.to_string().into_bytes(),
+                "ACTIVITY_IMPORT_INVALID",
+            ),
+            (
+                "bounds",
+                out_of_bounds.to_string().into_bytes(),
+                "ACTIVITY_REGION_INVALID",
+            ),
+        ];
+        for (name, bytes, code) in cases {
+            let file = directory.path().join(format!("{name}.json"));
+            std::fs::write(&file, bytes).unwrap();
+            let error = manager.import_activity_config(&file).await.unwrap_err();
+            assert_eq!(error.code, code, "{name}: {}", error.message);
+            assert!(!error.message.is_empty());
+        }
+        let missing = manager
+            .import_activity_config(&directory.path().join("absent.json"))
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "ACTIVITY_IMPORT_FAILED");
+        assert_eq!(manager.state.read().await.config.activity_configs.len(), 1);
+        assert_eq!(
+            std::fs::read(directory.path().join("config.json")).unwrap(),
+            saved
+        );
+    }
+
+    #[tokio::test]
+    async fn version_one_files_are_upgraded_on_import() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = config_manager(&directory);
+        let mut legacy = serde_json::to_value(ActivityConfig::example_for_test()).unwrap();
+        legacy["version"] = 1.into();
+        legacy.as_object_mut().unwrap().remove("navigation");
+        let file = directory.path().join("legacy.json");
+        std::fs::write(&file, legacy.to_string()).unwrap();
+
+        let configs = manager.import_activity_config(&file).await.unwrap();
+        assert_eq!(configs[0].version, crate::activity::ACTIVITY_CONFIG_VERSION);
+    }
+
+    mod pause_notification {
+        use super::*;
+        use crate::notification::{
+            MemorySecretStore, NotificationMessage, NotificationSettings, Notifier, SecretStore,
+        };
+
+        #[derive(Default)]
+        struct FakeNotifier {
+            sent: std::sync::Mutex<Vec<(String, NotificationMessage)>>,
+            attempts: AtomicUsize,
+            fail: std::sync::atomic::AtomicBool,
+            /// When set, each delivery waits for `release` after signalling `started`.
+            gated: std::sync::atomic::AtomicBool,
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        impl FakeNotifier {
+            fn sent(&self) -> Vec<(String, NotificationMessage)> {
+                self.sent.lock().unwrap().clone()
+            }
+        }
+
+        #[async_trait]
+        impl Notifier for FakeNotifier {
+            async fn send(
+                &self,
+                _settings: &NotificationSettings,
+                password: &str,
+                message: &NotificationMessage,
+            ) -> Result<(), AppError> {
+                self.attempts.fetch_add(1, Ordering::SeqCst);
+                if self.gated.load(Ordering::SeqCst) {
+                    self.started.notify_one();
+                    self.release.notified().await;
+                }
+                if self.fail.load(Ordering::SeqCst) {
+                    return Err(AppError::new(
+                        "NOTIFICATION_SEND_FAILED",
+                        "连接超时",
+                        "重试",
+                    ));
+                }
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push((password.to_owned(), message.clone()));
+                Ok(())
+            }
+        }
+
+        struct Harness {
+            _directory: tempfile::TempDir,
+            config_path: PathBuf,
+            manager: DeviceManager,
+            runtime: Arc<FakeActivityRuntime>,
+            notifier: Arc<FakeNotifier>,
+            store: Arc<MemorySecretStore>,
+        }
+
+        fn enabled_settings() -> NotificationSettings {
+            NotificationSettings {
+                enabled: true,
+                smtp_host: "smtp.example.com".into(),
+                username: "sender@example.com".into(),
+                recipient: "me@example.com".into(),
+                delay_minutes: 3,
+                ..NotificationSettings::default()
+            }
+        }
+
+        async fn running_session() -> Harness {
+            let directory = tempfile::tempdir().unwrap();
+            let adb_path = directory.path().join("adb.exe");
+            std::fs::write(&adb_path, []).unwrap();
+            let runner = Arc::new(FakeRunner::with_outputs(vec![
+                success("Android Debug Bridge version 1.0.41\nVersion 35.0.2"),
+                success("List of devices attached\nemulator-5554 device model:MuMu_12\n"),
+            ]));
+            let runtime = Arc::new(FakeActivityRuntime::new(1));
+            let config_path = directory.path().join("config.json");
+            let mut manager = DeviceManager::with_runner_and_activity_runtime(
+                config_path.clone(),
+                runner,
+                runtime.clone(),
+            );
+            let notifier = Arc::new(FakeNotifier::default());
+            let store = Arc::new(MemorySecretStore::default());
+            manager.notifier = notifier.clone();
+            manager.secret_store = store.clone();
+            manager.set_adb_path(adb_path).await.unwrap();
+            let pages: Vec<_> = [
+                (PageState::ActivityEntry, [240, 10, 10]),
+                (PageState::StageEntry, [10, 240, 10]),
+                (PageState::Challenge, [10, 10, 240]),
+                (PageState::Battling, [240, 240, 10]),
+                (PageState::Reward, [240, 10, 240]),
+                (PageState::ReturnChallenge, [10, 240, 240]),
+            ]
+            .into_iter()
+            .map(|(state, color)| (state, solid_png(color)))
+            .collect();
+            manager
+                .save_activity_config(activity_config(&pages))
+                .await
+                .unwrap();
+            manager.start_activity("config".into(), 5).await.unwrap();
+            Harness {
+                _directory: directory,
+                config_path,
+                manager,
+                runtime,
+                notifier,
+                store,
+            }
+        }
+
+        /// The step deadline passes, as when a page never changes: a safety pause.
+        async fn time_out(harness: &Harness) {
+            harness.manager.state.write().await.activity_deadline = Some(harness.runtime.now());
+            let session = harness.manager.advance_activity().await.unwrap();
+            assert_eq!(session.status, TaskStatus::Paused);
+        }
+
+        async fn enable(harness: &Harness) {
+            harness
+                .manager
+                .set_notification_settings(enabled_settings(), Some("auth-code".into()))
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_safety_pause_sends_one_mail_once_the_delay_has_passed() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            time_out(&harness).await;
+
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(179));
+            harness.manager.dispatch_pause_notification().await;
+            assert!(harness.notifier.sent().is_empty());
+
+            harness.runtime.advance(Duration::from_secs(1));
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(600));
+            harness.manager.dispatch_pause_notification().await;
+
+            let sent = harness.notifier.sent();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, "auth-code");
+            assert!(sent[0].1.body.contains("暂停原因：等待页面状态转换超时"));
+            assert!(sent[0].1.body.contains("完成次数：0 / 5"));
+        }
+
+        #[tokio::test]
+        async fn the_notification_state_reports_a_pause_mail_without_a_full_refresh() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            assert!(
+                harness
+                    .manager
+                    .notification_state()
+                    .await
+                    .last_result
+                    .is_none()
+            );
+
+            harness.runtime.advance(Duration::from_secs(180));
+            harness.manager.dispatch_pause_notification().await;
+
+            let state = harness.manager.notification_state().await;
+            let result = state.last_result.unwrap();
+            assert!(result.success);
+            assert_eq!(result.message, "暂停通知邮件已发送");
+            assert!(state.has_password);
+        }
+
+        #[tokio::test]
+        async fn the_mail_drops_device_details_from_the_pause_reason() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness
+                .manager
+                .state
+                .write()
+                .await
+                .pause_activity_session("截图连续失败：emulator-5554 192.168.1.9");
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            harness.manager.dispatch_pause_notification().await;
+            let body = &harness.notifier.sent()[0].1.body;
+            assert!(body.contains("暂停原因：截图连续失败"));
+            assert!(!body.contains("emulator-5554"));
+            assert!(!body.contains("192.168.1.9"));
+            let state = harness.manager.snapshot().await;
+            assert!(state.notification.last_result.unwrap().success);
+        }
+
+        #[tokio::test]
+        async fn manual_pauses_stopped_sessions_and_disabled_settings_send_nothing() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness.manager.pause_activity_by_user().await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(3600));
+            harness.manager.dispatch_pause_notification().await;
+
+            let harness = running_session().await;
+            enable(&harness).await;
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.manager.stop_activity().await;
+            harness.runtime.advance(Duration::from_secs(3600));
+            harness.manager.dispatch_pause_notification().await;
+            assert!(harness.notifier.sent().is_empty());
+
+            let harness = running_session().await;
+            harness
+                .manager
+                .set_notification_settings(
+                    NotificationSettings {
+                        enabled: false,
+                        ..enabled_settings()
+                    },
+                    Some("auth-code".into()),
+                )
+                .await
+                .unwrap();
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(3600));
+            harness.manager.dispatch_pause_notification().await;
+            assert!(harness.notifier.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_safety_pause_raised_inside_the_runtime_also_sends_a_mail() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness
+                .manager
+                .pause_activity("当前页面没有通往任务所需页面的跳转")
+                .await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            harness.manager.dispatch_pause_notification().await;
+            let sent = harness.notifier.sent();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0]
+                    .1
+                    .body
+                    .contains("当前页面没有通往任务所需页面的跳转")
+            );
+        }
+
+        #[tokio::test]
+        async fn a_retry_waits_a_minute_and_reports_the_whole_pause() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness.notifier.fail.store(true, Ordering::SeqCst);
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            harness.manager.dispatch_pause_notification().await;
+            assert_eq!(harness.notifier.attempts.load(Ordering::SeqCst), 1);
+
+            harness.notifier.fail.store(false, Ordering::SeqCst);
+            harness.runtime.advance(Duration::from_secs(30));
+            harness.manager.dispatch_pause_notification().await;
+            assert_eq!(harness.notifier.attempts.load(Ordering::SeqCst), 1);
+            harness.runtime.advance(Duration::from_secs(30));
+            harness.manager.dispatch_pause_notification().await;
+            let sent = harness.notifier.sent();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].1.body.contains("已暂停：约 4 分钟"));
+        }
+
+        #[tokio::test]
+        async fn a_user_pause_during_a_failing_delivery_is_never_retried() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness.notifier.fail.store(true, Ordering::SeqCst);
+            harness.notifier.gated.store(true, Ordering::SeqCst);
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            tokio::join!(harness.manager.dispatch_pause_notification(), async {
+                harness.notifier.started.notified().await;
+                harness.manager.pause_activity_by_user().await;
+                harness.notifier.release.notify_one();
+            });
+            assert!(harness.manager.state.read().await.pause_notice.is_none());
+
+            harness.notifier.gated.store(false, Ordering::SeqCst);
+            harness.notifier.fail.store(false, Ordering::SeqCst);
+            harness.runtime.advance(Duration::from_secs(3600));
+            harness.manager.dispatch_pause_notification().await;
+            assert!(harness.notifier.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_failed_delivery_is_retried_a_bounded_number_of_times() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            harness.notifier.fail.store(true, Ordering::SeqCst);
+            time_out(&harness).await;
+            harness.manager.dispatch_pause_notification().await;
+            harness.runtime.advance(Duration::from_secs(180));
+            for _ in 0..10 {
+                harness.manager.dispatch_pause_notification().await;
+                harness.runtime.advance(Duration::from_secs(180));
+            }
+            let state = harness.manager.snapshot().await;
+            let result = state.notification.last_result.unwrap();
+            assert!(!result.success);
+            assert_eq!(result.message, "连接超时");
+            assert_eq!(harness.notifier.attempts.load(Ordering::SeqCst), 3);
+            assert!(harness.manager.state.read().await.pause_notice.is_none());
+
+            harness.notifier.fail.store(false, Ordering::SeqCst);
+            harness.manager.dispatch_pause_notification().await;
+            assert!(harness.notifier.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn the_authorization_code_stays_out_of_config_and_app_state() {
+            let harness = running_session().await;
+            let error = harness
+                .manager
+                .set_notification_settings(enabled_settings(), None)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "NOTIFICATION_SETTINGS_INVALID");
+
+            let state = harness
+                .manager
+                .set_notification_settings(enabled_settings(), Some("secret-code".into()))
+                .await
+                .unwrap();
+            assert!(state.notification.has_password);
+            assert_eq!(
+                harness.store.read().unwrap().as_deref(),
+                Some("secret-code")
+            );
+            let config = std::fs::read_to_string(&harness.config_path).unwrap();
+            assert!(config.contains("smtp.example.com"));
+            assert!(!config.contains("secret-code"));
+            assert!(
+                !serde_json::to_string(&state)
+                    .unwrap()
+                    .contains("secret-code")
+            );
+
+            // `None` keeps the stored code, an empty string deletes it.
+            let state = harness
+                .manager
+                .set_notification_settings(enabled_settings(), None)
+                .await
+                .unwrap();
+            assert!(state.notification.has_password);
+            let state = harness
+                .manager
+                .set_notification_settings(
+                    NotificationSettings {
+                        enabled: false,
+                        ..enabled_settings()
+                    },
+                    Some(String::new()),
+                )
+                .await
+                .unwrap();
+            assert!(!state.notification.has_password);
+            assert_eq!(harness.store.read().unwrap(), None);
+        }
+
+        #[tokio::test]
+        async fn a_test_mail_reports_success_and_failure() {
+            let harness = running_session().await;
+            enable(&harness).await;
+            let state = harness.manager.send_test_notification().await.unwrap();
+            assert!(state.notification.last_result.unwrap().success);
+            assert_eq!(
+                harness.notifier.sent()[0].1.subject,
+                "OnmyojiSupportTools：测试邮件"
+            );
+
+            harness.notifier.fail.store(true, Ordering::SeqCst);
+            let error = harness.manager.send_test_notification().await.unwrap_err();
+            assert_eq!(error.code, "NOTIFICATION_SEND_FAILED");
+            let state = harness.manager.snapshot().await;
+            assert!(!state.notification.last_result.unwrap().success);
+        }
     }
 }
