@@ -17,6 +17,7 @@ tauri-build = { version = "2.5.6", features = [] }
 [dependencies]
 async-trait = "0.1.92"
 image = { version = "0.25.9", default-features = false, features = ["png"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls-tls"] }
 prost = "0.14.4"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
@@ -29,7 +30,7 @@ thiserror = "2.0.18"
 tokio = { version = "1.53.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Console", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security_Credentials", "Win32_System_Console", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3.23.0"

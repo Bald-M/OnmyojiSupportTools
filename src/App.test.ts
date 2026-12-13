@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { confirm, save } from '@tauri-apps/plugin-dialog'
+import { confirm, open, save } from '@tauri-apps/plugin-dialog'
 
 import App from './App.vue'
 import type { ActivityConfig, AppState, FrameSummary, PageState } from './types/device'
@@ -17,7 +17,7 @@ const device = vi.hoisted(() => ({
   startPreview: vi.fn(),
   stopPreview: vi.fn(),
   diagnosticsStatus: vi.fn(), openDiagnosticsDirectory: vi.fn(), exportDiagnostics: vi.fn(), reportPreviewError: vi.fn(),
-  setClickSettings: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
+  setClickSettings: vi.fn(), setNotificationSettings: vi.fn(), sendTestNotification: vi.fn(), getNotificationState: vi.fn(), cancelPendingClick: vi.fn(), saveActivityConfig: vi.fn(), deleteActivityConfig: vi.fn(), duplicateActivityConfig: vi.fn(), exportActivityConfig: vi.fn(), importActivityConfig: vi.fn(), calibrateActivityFeature: vi.fn(), previewActivityRecognition: vi.fn(), startActivity: vi.fn(), startFarmingLoop: vi.fn(), pauseActivity: vi.fn(), resumeActivity: vi.fn(), stopActivity: vi.fn(), advanceActivity: vi.fn(), readTicketGauge: vi.fn(),
 }))
 
 vi.mock('./lib/device', () => device)
@@ -43,6 +43,11 @@ const readyState: AppState = {
   activityConfigs: [],
   activitySession: { configId: '', status: 'idle', currentState: null, currentPage: null, navigation: null, targetRuns: 0, completedRuns: 0, nextOpponentIndex: 0, attemptedOpponents: [], failedOpponents: [], consecutiveFailures: 0, retryCount: 0, pauseReason: null, lastSafeAction: null, lastEvent: null },
   deviceDiscoveryWarnings: [],
+  notification: {
+    settings: { enabled: false, smtpHost: '', smtpPort: 465, security: 'tls', username: '', recipient: '', delayMinutes: 3 },
+    hasPassword: false,
+    lastResult: null,
+  },
 }
 
 async function pointer(element: Element, type: string, x: number, y: number) {
@@ -545,6 +550,8 @@ describe('desktop device workflow', () => {
     await wrapper.get('[data-testid="activity-start"]').trigger('click')
     await flushPromises()
     expect(device.startActivity).toHaveBeenCalledWith('activity-1', 1)
+    expect(wrapper.text()).toContain('任务状态已完成')
+    expect(wrapper.text()).not.toContain('completed')
 
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig], activitySession: { ...readyState.activitySession, configId: 'activity-1', status: 'paused', pauseReason: { code: 'timeout', message: '超时' } } })
     const paused = mount(App)
@@ -700,7 +707,7 @@ describe('desktop device workflow', () => {
       await wrapper.get('#loop-raid-config').setValue(raid.id)
       await wrapper.get('[data-testid="farming-loop-start"]').trigger('click')
       await flushPromises()
-      expect(wrapper.text()).toContain('任务状态navigating')
+      expect(wrapper.text()).toContain('任务状态导航中')
 
       const bound = configId !== activityConfig.id
       const pauseReason = { code: 'safetyPause', message: '正在使用的活动配置已修改' }
@@ -711,14 +718,14 @@ describe('desktop device workflow', () => {
       expect(device.saveActivityConfig).toHaveBeenCalledWith(expect.objectContaining({ id: configId }))
       expect(device.pauseActivity).not.toHaveBeenCalled()
       if (bound) {
-        expect(wrapper.text()).toContain('任务状态paused')
+        expect(wrapper.text()).toContain('任务状态已暂停')
         expect(wrapper.text()).toContain(`暂停原因${pauseReason.message}`)
         await wrapper.findAll('button').find((button) => button.text() === '重新识别')!.trigger('click')
         await flushPromises()
         expect(device.previewActivityRecognition).toHaveBeenCalledWith(exploration.id)
         expect(wrapper.text()).toContain('确认恢复')
       } else {
-        expect(wrapper.text()).toContain('任务状态navigating')
+        expect(wrapper.text()).toContain('任务状态导航中')
       }
       await vi.advanceTimersByTimeAsync(2400)
       expect(device.advanceActivity).toHaveBeenCalledTimes(bound ? 0 : 1)
@@ -846,6 +853,30 @@ describe('desktop device workflow', () => {
     wrapper.unmount()
   })
 
+  it('shows the calibration hint for the current page and switches it with the page and activity kind', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+    const hint = () => wrapper.get('[data-testid="page-hint"]')
+
+    await wrapper.get('#calibration-state').setValue('opponent')
+    expect(hint().text()).toContain('被压暗的标题')
+    expect(hint().text()).toContain('“消耗 1”')
+    expect(hint().find('details').exists()).toBe(true)
+    await wrapper.get('#calibration-state').setValue('challenge')
+    expect(hint().text()).toContain('“可挑战”')
+    expect(hint().text()).not.toContain('被压暗的标题')
+
+    await wrapper.get('#activity-kind').setValue('hardExploration')
+    await wrapper.get('#calibration-state').setValue('reward')
+    expect(hint().text()).toContain('不要只框“点击屏幕继续”')
+    await wrapper.get('#calibration-state').setValue('chapterMap')
+    expect(hint().text()).toContain('添加目标标志')
+    expect(hint().findAll('li').length).toBeLessThanOrEqual(3)
+
+    expect(wrapper.get('[data-testid="ticket-gauge-hint"]').text()).toContain('不要带上“/30”')
+    wrapper.unmount()
+  })
+
   it('starts new calibration with all eight realm-raid states, then loads and manages a generic config', async () => {
     device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
     device.previewActivityRecognition.mockResolvedValueOnce({ matchedPage: null, matchedState: null, scores: pageStates.map((state) => ({ page: { kind: 'state' as const, value: state }, score: 0.5 })), reason: 'ambiguous' })
@@ -874,6 +905,61 @@ describe('desktop device workflow', () => {
     await remove.trigger('click')
     await flushPromises()
     expect(device.deleteActivityConfig).toHaveBeenCalledWith('activity-1')
+  })
+
+  it('copies, exports and imports activity configs without replacing saved ones', async () => {
+    const copy = { ...activityConfig, id: 'activity-2', name: '测试活动 副本' }
+    const imported = { ...activityConfig, id: 'activity-3', name: '测试活动（导入）' }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
+    device.duplicateActivityConfig.mockResolvedValueOnce([activityConfig, copy])
+    device.importActivityConfig.mockResolvedValueOnce([activityConfig, copy, imported])
+    vi.mocked(save).mockResolvedValueOnce('D:\\backup\\测试活动.json')
+    vi.mocked(open).mockResolvedValueOnce('D:\\backup\\测试活动.json')
+    const wrapper = mount(App)
+    await flushPromises()
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+
+    expect(button('复制配置').attributes('disabled')).toBeDefined()
+    expect(button('导出配置').attributes('disabled')).toBeDefined()
+    expect(button('导入配置').attributes('disabled')).toBeUndefined()
+    await wrapper.get('#activity-config').setValue('activity-1')
+    await wrapper.get('#activity-config').trigger('change')
+    expect(button('复制配置').attributes('disabled')).toBeUndefined()
+    expect(button('导出配置').attributes('disabled')).toBeUndefined()
+
+    await button('复制配置').trigger('click')
+    await flushPromises()
+    expect(device.duplicateActivityConfig).toHaveBeenCalledWith('activity-1')
+    expect((wrapper.get('#activity-config').element as HTMLSelectElement).value).toBe('activity-1')
+    expect(wrapper.text()).toContain('已复制活动配置“测试活动 副本”')
+
+    await button('导出配置').trigger('click')
+    await flushPromises()
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ defaultPath: '测试活动.json' }))
+    expect(device.exportActivityConfig).toHaveBeenCalledWith('activity-1', 'D:\\backup\\测试活动.json')
+
+    await button('导入配置').trigger('click')
+    await flushPromises()
+    expect(device.importActivityConfig).toHaveBeenCalledWith('D:\\backup\\测试活动.json')
+    expect((wrapper.get('#activity-config').element as HTMLSelectElement).value).toBe('activity-1')
+    expect(wrapper.findAll('#activity-config option').map((option) => option.text())).toContain('测试活动（导入）')
+  })
+
+  it('keeps the running selection when a config is imported during a task', async () => {
+    const imported = { ...activityConfig, id: 'activity-3', name: '测试活动（导入）' }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig], activitySession: { ...readyState.activitySession, configId: 'activity-1', status: 'running' } })
+    device.importActivityConfig.mockResolvedValueOnce([activityConfig, imported])
+    vi.mocked(open).mockResolvedValueOnce('D:\\backup\\测试活动.json')
+    const wrapper = mount(App)
+    await flushPromises()
+    const importButton = wrapper.findAll('button').find((item) => item.text() === '导入配置')!
+    expect(importButton.attributes('disabled')).toBeUndefined()
+
+    await importButton.trigger('click')
+    await flushPromises()
+    expect(device.importActivityConfig).toHaveBeenCalled()
+    expect((wrapper.get('#activity-config').element as HTMLSelectElement).value).not.toBe('activity-3')
+    expect(device.pauseActivity).not.toHaveBeenCalled()
   })
 
   it('calibrates a navigation page, a page jump and a page-scoped popup', async () => {
@@ -1273,7 +1359,7 @@ describe('desktop device workflow', () => {
       device.getAppAppState.mockResolvedValueOnce({ ...state, activitySession: { ...running, status: 'paused', pauseReason } })
       await wrapper.findAll('button').find((button) => button.text() === '保存配置')!.trigger('click')
       await flushPromises()
-      expect(wrapper.text()).toContain('任务状态paused')
+      expect(wrapper.text()).toContain('任务状态已暂停')
       rejectPoll({ code: 'ACTIVITY_NOT_RUNNING', message: '活动任务当前未运行' })
       await flushPromises()
       expect(wrapper.get('.status-bar').text()).toContain(pauseReason.message)
@@ -1441,6 +1527,84 @@ describe('desktop device workflow', () => {
     expect(panel.text()).toContain('已过期，请重新读取')
     expect(panel.text()).toContain('可切换到结界突破否')
     expect(device.tapScreen).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('saves pause notification settings without echoing a stored authorization code', async () => {
+    const saved: AppState = {
+      ...readyState,
+      notification: {
+        settings: { enabled: true, smtpHost: 'smtp.example.com', smtpPort: 587, security: 'startTls', username: 'sender@example.com', recipient: 'me@example.com', delayMinutes: 5 },
+        hasPassword: true,
+        lastResult: null,
+      },
+    }
+    device.setNotificationSettings.mockResolvedValue(saved)
+    device.sendTestNotification.mockResolvedValue({ ...saved, notification: { ...saved.notification, lastResult: { success: true, message: '测试邮件已发送', atMs: 1 } } })
+    const wrapper = mount(App)
+    await flushPromises()
+    const card = wrapper.get('[data-testid="notification-settings"]')
+    expect(card.get('[data-testid="notification-test"]').attributes('disabled')).toBeDefined()
+
+    await card.get('input[type="checkbox"]').setValue(true)
+    await card.get('select').setValue('startTls')
+    const inputs = card.findAll('input:not([type="checkbox"]):not([type="password"])')
+    const field = (index: number) => inputs[index]!
+    expect((field(1).element as HTMLInputElement).value).toBe('587')
+    await field(0).setValue('smtp.example.com')
+    await field(2).setValue(5)
+    await field(3).setValue('sender@example.com')
+    await field(4).setValue('me@example.com')
+    await field(1).setValue('')
+    await card.get('[data-testid="notification-save"]').trigger('click')
+    expect(card.get('[role="alert"]').text()).toContain('SMTP 端口')
+    expect(device.setNotificationSettings).not.toHaveBeenCalled()
+    await field(1).setValue(587)
+    await card.get('[data-testid="notification-password"]').setValue('auth-code')
+    await card.get('[data-testid="notification-save"]').trigger('click')
+    await flushPromises()
+
+    expect(device.setNotificationSettings).toHaveBeenCalledWith(saved.notification.settings, 'auth-code')
+    expect((card.get('[data-testid="notification-password"]').element as HTMLInputElement).value).toBe('')
+    expect(card.get('[data-testid="notification-password"]').attributes('placeholder')).toContain('已保存')
+
+    await card.get('[data-testid="notification-save"]').trigger('click')
+    await flushPromises()
+    expect(device.setNotificationSettings).toHaveBeenLastCalledWith(saved.notification.settings, null)
+
+    await card.get('[data-testid="notification-test"]').trigger('click')
+    await flushPromises()
+    expect(device.sendTestNotification).toHaveBeenCalledOnce()
+    expect(card.text()).toContain('测试邮件已发送')
+  })
+
+  it('shows a pause mail sent after the task paused, and stops checking once it resumes', async () => {
+    vi.useFakeTimers()
+    try {
+      const notification = { ...readyState.notification, settings: { ...readyState.notification.settings, enabled: true }, hasPassword: true }
+      const paused: AppState = {
+        ...readyState,
+        notification,
+        activitySession: { ...readyState.activitySession, configId: 'activity-1', status: 'paused', pauseReason: { code: 'lowConfidence', message: 'lowConfidence' } },
+      }
+      device.getAppAppState.mockResolvedValue(paused)
+      device.getNotificationState.mockResolvedValue({ ...notification, lastResult: { success: true, message: '暂停通知邮件已发送', atMs: 1 } })
+      const wrapper = mount(App)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="notification-settings"]').text()).not.toContain('暂停通知邮件已发送')
+
+      await vi.advanceTimersByTimeAsync(15000)
+      expect(device.getNotificationState).toHaveBeenCalledOnce()
+      expect(wrapper.get('[data-testid="notification-settings"]').text()).toContain('暂停通知邮件已发送')
+
+      device.stopActivity.mockResolvedValue({ ...paused.activitySession, status: 'idle', pauseReason: null })
+      const stop = wrapper.findAll('button').find((button) => button.text() === '停止')!
+      await stop.trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(30000)
+      expect(device.getNotificationState).toHaveBeenCalledOnce()
     } finally {
       vi.useRealTimers()
     }

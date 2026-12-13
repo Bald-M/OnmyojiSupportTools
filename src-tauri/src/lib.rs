@@ -3,6 +3,7 @@ mod click;
 mod device;
 mod diagnostics;
 mod emulator_discovery;
+mod notification;
 mod preview;
 mod process;
 mod timeline;
@@ -12,11 +13,16 @@ use std::path::{Path, PathBuf};
 use activity::{ActivityConfig, ActivitySession, RecognitionResult, Rect, VisualFeature};
 use click::ClickTarget;
 use device::{
-    AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary, TapReceipt,
-    TicketGaugeReading,
+    AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary,
+    NotificationState, TapReceipt, TicketGaugeReading,
 };
+use notification::NotificationSettings;
 use preview::PreviewEnd;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How often a safety pause is checked for a due notification mail.
+const PAUSE_NOTIFICATION_TICK: Duration = Duration::from_secs(15);
 
 use tauri::{
     Manager, State,
@@ -107,6 +113,41 @@ async fn set_click_settings(
 }
 
 #[tauri::command]
+async fn set_notification_settings(
+    settings: NotificationSettings,
+    password: Option<String>,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<AppState, AppError> {
+    diagnostics::operation(
+        "set_notification_settings",
+        trace_id,
+        manager.set_notification_settings(settings, password),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn send_test_notification(
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<AppState, AppError> {
+    diagnostics::operation(
+        "send_test_notification",
+        trace_id,
+        manager.send_test_notification(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn notification_state(
+    manager: State<'_, DeviceManager>,
+) -> Result<NotificationState, AppError> {
+    Ok(manager.notification_state().await)
+}
+
+#[tauri::command]
 async fn cancel_pending_click(
     trace_id: Option<String>,
     manager: State<'_, DeviceManager>,
@@ -142,6 +183,49 @@ async fn delete_activity_config(
         "delete_activity_config",
         trace_id,
         manager.delete_activity_config(&id),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn export_activity_config(
+    id: String,
+    path: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<(), AppError> {
+    diagnostics::operation(
+        "export_activity_config",
+        trace_id,
+        manager.export_activity_config(&id, Path::new(&path)),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn import_activity_config(
+    path: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<Vec<ActivityConfig>, AppError> {
+    diagnostics::operation(
+        "import_activity_config",
+        trace_id,
+        manager.import_activity_config(Path::new(&path)),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn duplicate_activity_config(
+    id: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<Vec<ActivityConfig>, AppError> {
+    diagnostics::operation(
+        "duplicate_activity_config",
+        trace_id,
+        manager.duplicate_activity_config(&id),
     )
     .await
 }
@@ -233,7 +317,7 @@ async fn pause_activity(
     manager: State<'_, DeviceManager>,
 ) -> Result<ActivitySession, AppError> {
     diagnostics::operation("pause_activity", trace_id, async {
-        Ok(manager.pause_activity("用户暂停").await)
+        Ok(manager.pause_activity_by_user().await)
     })
     .await
 }
@@ -369,6 +453,18 @@ pub fn run() {
                 DeviceManager::new(config_path, bundled_adb_path, scrcpy_server_path)
                     .with_timeline_directory(diagnostics::directory().ok().map(Path::to_path_buf)),
             );
+            // Pause notifications run on their own timer: once paused, Vue stops polling.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut ticker = tokio::time::interval(PAUSE_NOTIFICATION_TICK);
+                loop {
+                    ticker.tick().await;
+                    handle
+                        .state::<DeviceManager>()
+                        .dispatch_pause_notification()
+                        .await;
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -380,9 +476,15 @@ pub fn run() {
             capture_screen,
             tap_screen,
             set_click_settings,
+            set_notification_settings,
+            send_test_notification,
+            notification_state,
             cancel_pending_click,
             save_activity_config,
             delete_activity_config,
+            export_activity_config,
+            import_activity_config,
+            duplicate_activity_config,
             calibrate_activity_feature,
             preview_activity_recognition,
             read_ticket_gauge,
