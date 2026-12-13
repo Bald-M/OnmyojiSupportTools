@@ -30,6 +30,7 @@ import {
   stopPreview,
   tapScreen,
   cancelPendingClick,
+  activityCalibrationChecklist,
   advanceActivity,
   calibrateActivityFeature,
   pauseActivity,
@@ -44,6 +45,9 @@ import {
   setNotificationSettings,
   sendTestNotification,
   deleteActivityConfig,
+  duplicateActivityConfig,
+  exportActivityConfig,
+  importActivityConfig,
   diagnosticsStatus,
   openDiagnosticsDirectory,
   exportDiagnostics,
@@ -52,7 +56,7 @@ import {
 } from './lib/device'
 import { H264CanvasDecoder } from './lib/h264'
 import NotificationSettingsCard from './components/NotificationSettings.vue'
-import type { ActivityConfig, ActivityKind, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, NotificationSettings, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TaskStatus, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
+import type { ActivityConfig, ActivityKind, ChecklistGroup, ChecklistItem, ActivityRect, AdbSource, AppError, AppState, ClickTarget, DeviceStatus, FrameSummary, NotificationSettings, PageRef, PageState, PopupScope, PreviewFault, RecognitionResult, TaskStatus, TicketGaugeReading, TicketGaugeSource, TicketUnknownReason } from './types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
@@ -136,6 +140,47 @@ const draftConfig = ref<ActivityConfig | null>(null)
 watch(() => [draftConfig.value?.id, draftConfig.value?.realmRaid?.opponents.length ?? 0] as const, ([, count], previous) => {
   if (draftConfig.value?.id !== previous?.[0] || detailOpponentIndex.value >= count) detailOpponentIndex.value = 0
 })
+// Same rules as the save check: the backend derives the checklist from the draft.
+const checklist = ref<ChecklistItem[]>([])
+let checklistRequest = 0
+watch(draftConfig, (draft) => {
+  const request = ++checklistRequest
+  if (!draft) { checklist.value = []; return }
+  activityCalibrationChecklist(draft).then(
+    (items) => { if (request === checklistRequest) checklist.value = items },
+    () => { if (request === checklistRequest) checklist.value = [] },
+  )
+}, { deep: true, immediate: true })
+const checklistGroupLabels: Record<ChecklistGroup, string> = { required: '必需（保存前完成）', optional: '可选', farmingLoop: '绘卷循环需要（不影响保存）' }
+const checklistGroups = computed(() => (Object.keys(checklistGroupLabels) as ChecklistGroup[])
+  .map((key) => ({ key, label: checklistGroupLabels[key], items: checklist.value.filter((item) => item.group === key) }))
+  .filter((group) => group.items.length))
+const checklistProgress = computed(() => {
+  const required = checklist.value.filter((item) => item.group === 'required')
+  return `${required.filter((item) => item.status === 'done').length} / ${required.length} 项必需已完成`
+})
+// Required and started optional items block saving, so they come before farming-loop items.
+// Items without a page (the ticket gauge) are calibrated in their own card and cannot be jumped to.
+const nextChecklistItem = computed(() => {
+  const missing = checklist.value.filter((item) => item.status === 'missing' && item.page)
+  return missing.find((item) => item.group !== 'farmingLoop') ?? missing[0] ?? null
+})
+function checklistStatusText(item: ChecklistItem): string {
+  if (item.status === 'missing') return `缺 ${item.missing.join('、')}`
+  if (item.status === 'notSet') return `可选 · ${item.note ?? ''}`
+  return item.group === 'required' ? '已完成' : '已设置'
+}
+function isCurrentChecklistItem(item: ChecklistItem): boolean {
+  return item.page === selectedCalibrationState.value && (item.opponent === null || item.opponent === detailOpponentIndex.value)
+}
+function selectChecklistItem(item: ChecklistItem) {
+  if (!item.page || !calibrationStates.value.includes(item.page)) return
+  const opponents = draftConfig.value?.realmRaid?.opponents.length ?? 0
+  // An opponent that is not on the grid yet is added on the grid page first.
+  if (item.opponent !== null && item.opponent >= opponents) { selectedCalibrationState.value = 'challenge'; return }
+  selectedCalibrationState.value = item.page
+  if (item.opponent !== null) detailOpponentIndex.value = item.opponent
+}
 const gaugeSourceName = ref('探索地图')
 const ticketReading = ref<TicketGaugeReading | null>(null)
 const nowMs = ref(Date.now())
@@ -822,6 +867,54 @@ function deleteCalibration() {
     ticketReading.value = null
     setStatus('success', '活动配置已删除。')
   })
+}
+
+// Import and copy never replace a saved configuration, so a running session is unaffected.
+// The selection and any unsaved draft stay as they are; the user picks the new entry.
+function addActivityConfigs(configs: ActivityConfig[], message: string) {
+  const known = new Set(appState.value.activityConfigs.map((item) => item.id))
+  appState.value = { ...appState.value, activityConfigs: configs }
+  const added = configs.find((item) => !known.has(item.id))
+  setStatus('success', added ? `${message}“${added.name}”，可在活动配置中选择。` : message)
+}
+
+function duplicateCalibration() {
+  const id = selectedConfigId.value
+  if (!id) return
+  void runOperation('activity', () => duplicateActivityConfig(id), (configs) => addActivityConfigs(configs, '已复制活动配置'))
+}
+
+async function exportCalibration() {
+  const config = selectedConfig.value
+  if (!config) return
+  let path: string | null
+  try {
+    // Config names are free text; keep characters Windows rejects in file names out of the default.
+    path = await save({ defaultPath: `${config.name.replace(/[\\/:*?"<>|]/g, '_')}.json`, filters: [{ name: '活动配置', extensions: ['json'] }] })
+  } catch (error) {
+    const appError = normalizeError(error)
+    setStatus('error', appError.message, appError.recovery ?? null)
+    return
+  }
+  if (!path) return
+  const target = path
+  await runOperation('activity', () => exportActivityConfig(config.id, target), () => {
+    setStatus('success', '已导出已保存的活动配置（不含未保存的修改）；文件不含 ADB、设备或截图。')
+  })
+}
+
+async function importCalibration() {
+  let result: string | string[] | null
+  try {
+    result = await open({ multiple: false, directory: false, filters: [{ name: '活动配置', extensions: ['json'] }] })
+  } catch (error) {
+    const appError = normalizeError(error)
+    setStatus('error', appError.message, appError.recovery ?? null)
+    return
+  }
+  if (typeof result !== 'string') return
+  const path = result
+  await runOperation('activity', () => importActivityConfig(path), (configs) => addActivityConfigs(configs, '已导入活动配置'))
 }
 
 function previewCalibration() {
@@ -1618,6 +1711,24 @@ onBeforeUnmount(() => {
       <div class="activity-grid">
         <div class="activity-card">
           <h3>本机校准</h3>
+          <section v-if="draftConfig && checklist.length" class="calibration-checklist" aria-label="校准清单">
+            <div class="checklist-header">
+              <strong>校准清单</strong>
+              <span>{{ checklistProgress }}</span>
+              <button class="button secondary" type="button" :disabled="!nextChecklistItem" @click="nextChecklistItem && selectChecklistItem(nextChecklistItem)">{{ nextChecklistItem ? '下一个未完成项' : '已全部完成' }}</button>
+            </div>
+            <template v-for="group in checklistGroups" :key="group.key">
+              <p class="checklist-group">{{ group.label }}</p>
+              <ul>
+                <li v-for="item in group.items" :key="item.title">
+                  <button type="button" class="checklist-item" :data-status="item.status" :aria-current="isCurrentChecklistItem(item) ? 'step' : undefined" :disabled="!item.page" @click="selectChecklistItem(item)">
+                    <span class="checklist-title">{{ item.title }}</span>
+                    <span class="checklist-state">{{ checklistStatusText(item) }}</span>
+                  </button>
+                </li>
+              </ul>
+            </template>
+          </section>
           <label for="activity-name">配置名称</label>
           <input id="activity-name" v-model="activityName" type="text" />
           <label for="activity-kind">新建类型</label>
@@ -1728,6 +1839,9 @@ onBeforeUnmount(() => {
           <div class="activity-actions">
             <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="previewCalibration">预览识别评分</button>
             <button class="button secondary" type="button" :disabled="!selectedConfigId || appState.activitySession.status !== 'idle' || Boolean(busy)" @click="deleteCalibration">删除配置</button>
+            <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="duplicateCalibration">复制配置</button>
+            <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="exportCalibration">导出配置</button>
+            <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="importCalibration">导入配置</button>
           </div>
           <ul v-if="recognitionPreview" class="calibration-summary">
             <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page, selectedConfig) }}：{{ (score.score * 100).toFixed(1) }}%</li>

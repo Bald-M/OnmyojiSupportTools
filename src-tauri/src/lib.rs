@@ -1,4 +1,5 @@
 mod activity;
+mod checklist;
 mod click;
 mod device;
 mod diagnostics;
@@ -11,6 +12,7 @@ mod timeline;
 use std::path::{Path, PathBuf};
 
 use activity::{ActivityConfig, ActivitySession, RecognitionResult, Rect, VisualFeature};
+use checklist::ChecklistItem;
 use click::ClickTarget;
 use device::{
     AppError, AppState, ClickSettings, ConnectEndpoint, DeviceManager, FrameSummary,
@@ -173,6 +175,13 @@ async fn save_activity_config(
     .await
 }
 
+/// Read-only: what the given (possibly unsaved) configuration still needs before it can be saved
+/// or used in a farming loop.
+#[tauri::command]
+fn activity_calibration_checklist(config: ActivityConfig) -> Vec<ChecklistItem> {
+    config.calibration_checklist()
+}
+
 #[tauri::command]
 async fn delete_activity_config(
     id: String,
@@ -183,6 +192,49 @@ async fn delete_activity_config(
         "delete_activity_config",
         trace_id,
         manager.delete_activity_config(&id),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn export_activity_config(
+    id: String,
+    path: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<(), AppError> {
+    diagnostics::operation(
+        "export_activity_config",
+        trace_id,
+        manager.export_activity_config(&id, Path::new(&path)),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn import_activity_config(
+    path: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<Vec<ActivityConfig>, AppError> {
+    diagnostics::operation(
+        "import_activity_config",
+        trace_id,
+        manager.import_activity_config(Path::new(&path)),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn duplicate_activity_config(
+    id: String,
+    trace_id: Option<String>,
+    manager: State<'_, DeviceManager>,
+) -> Result<Vec<ActivityConfig>, AppError> {
+    diagnostics::operation(
+        "duplicate_activity_config",
+        trace_id,
+        manager.duplicate_activity_config(&id),
     )
     .await
 }
@@ -438,7 +490,11 @@ pub fn run() {
             notification_state,
             cancel_pending_click,
             save_activity_config,
+            activity_calibration_checklist,
             delete_activity_config,
+            export_activity_config,
+            import_activity_config,
+            duplicate_activity_config,
             calibrate_activity_feature,
             preview_activity_recognition,
             read_ticket_gauge,
