@@ -1662,4 +1662,76 @@ describe('desktop device workflow', () => {
       vi.useRealTimers()
     }
   })
+
+  it('opens on the run view and switches views without unmounting the device screen', async () => {
+    const wrapper = mount(App)
+    await flushPromises()
+    const tab = (label: string) => wrapper.findAll('[role="tab"]').find((item) => item.text() === label)!
+    const panelOf = (selector: string) => wrapper.get(selector).element.closest('[role="tabpanel"]')!
+
+    expect(tab('运行').attributes('aria-selected')).toBe('true')
+    expect(panelOf('[data-testid="activity-start"]').getAttribute('data-state')).toBe('active')
+    expect(panelOf('#calibration-state').getAttribute('data-state')).toBe('inactive')
+    expect(panelOf('[data-testid="tap-button"]').getAttribute('data-state')).toBe('inactive')
+    expect(panelOf('#device-select').getAttribute('data-state')).toBe('inactive')
+    // Every view stays mounted; only this class hides the inactive ones.
+    for (const panel of wrapper.findAll('[role="tabpanel"]')) expect(panel.classes()).toContain('data-[state=inactive]:hidden')
+
+    await tab('设置').trigger('mousedown', { button: 0 })
+    expect(tab('设置').attributes('aria-selected')).toBe('true')
+    expect(panelOf('#device-select').getAttribute('data-state')).toBe('active')
+    expect(panelOf('[data-testid="notification-settings"]').getAttribute('data-state')).toBe('active')
+    expect(panelOf('[data-testid="activity-start"]').getAttribute('data-state')).toBe('inactive')
+    const stage = wrapper.get('[data-testid="screenshot-stage"]').element
+    expect((stage.closest('.screenshot-panel') as HTMLElement).style.display).toBe('none')
+
+    await tab('调试').trigger('mousedown', { button: 0 })
+    expect(panelOf('[data-testid="tap-button"]').getAttribute('data-state')).toBe('active')
+    expect(wrapper.get('[data-testid="screenshot-stage"]').element).toBe(stage)
+    expect((stage.closest('.screenshot-panel') as HTMLElement).style.display).toBe('')
+  })
+
+  it('shows the active device and task state in the top bar and stops the task from there', async () => {
+    const battling = { ...readyState.activitySession, configId: 'activity-1', status: 'battling' as const, targetRuns: 5, completedRuns: 2 }
+    device.getAppAppState.mockResolvedValue({ ...readyState, activitySession: battling })
+    device.advanceActivity.mockResolvedValue(battling)
+    const wrapper = mount(App)
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="top-bar-device"]').text()).toBe('MuMu安卓设备')
+    expect(wrapper.get('[data-testid="top-bar-task"]').text()).toBe('战斗中 · 2 / 5')
+
+    await wrapper.get('[data-testid="emergency-stop"]').trigger('click')
+    await flushPromises()
+    expect(device.stopActivity).toHaveBeenCalledOnce()
+    expect(wrapper.get('[data-testid="top-bar-task"]').text()).toBe('空闲')
+    expect(wrapper.get('[data-testid="emergency-stop"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('leads to the settings view from the top bar when no device is selected', async () => {
+    device.getAppAppState.mockResolvedValue({ ...readyState, devices: [], activeDeviceSerial: null })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    await wrapper.get('[data-testid="top-bar-device"]').trigger('click')
+    expect(wrapper.findAll('[role="tab"]').find((item) => item.text() === '设置')!.attributes('aria-selected')).toBe('true')
+  })
+
+  it('offers to cancel a pending tap next to the tap button', async () => {
+    device.tapScreen.mockReturnValue(new Promise(() => {}))
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('[data-testid="capture-button"]').trigger('click')
+    await flushPromises()
+    Object.defineProperties(wrapper.get('img').element, { naturalWidth: { configurable: true, value: 1280 }, naturalHeight: { configurable: true, value: 720 } })
+    await wrapper.get('img').trigger('load')
+    await wrapper.get('#coordinate-x').setValue(640)
+    await wrapper.get('#coordinate-y').setValue(360)
+    await wrapper.get('[data-testid="tap-button"]').trigger('click')
+
+    const cancel = wrapper.findAll('button').find((button) => button.text().startsWith('取消点击'))!
+    expect(cancel.element.closest('[role="tabpanel"]')).toBe(wrapper.get('[data-testid="tap-button"]').element.closest('[role="tabpanel"]'))
+    wrapper.unmount()
+  })
 })

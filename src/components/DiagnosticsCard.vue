@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { MonitorSmartphone } from '@lucide/vue'
 import { confirm, save } from '@tauri-apps/plugin-dialog'
 import { ref } from 'vue'
 
@@ -40,19 +39,12 @@ async function handleExportDiagnostics() {
 </script>
 
 <template>
-  <header class="app-header">
-    <div class="brand-mark" aria-hidden="true">
-      <MonitorSmartphone :size="23" :stroke-width="1.8" />
-    </div>
-    <div>
-      <h1>OnmyojiSupportTools</h1>
-      <p>Android 模拟器坐标调试工具</p>
-    </div>
-    <div class="diagnostics-actions" aria-label="诊断日志">
-      <span v-if="diagnosticsAvailable === false" role="status">诊断日志不可用；设备功能仍可使用</span>
+  <div class="activity-card">
+    <h3>诊断日志</h3>
+    <p v-if="diagnosticsAvailable === false" class="field-error" role="status">诊断日志不可用；设备功能仍可使用</p>
+    <div class="activity-actions">
       <button class="button secondary" type="button" :disabled="!diagnosticsAvailable || diagnosticsBusy" @click="handleOpenDiagnostics">打开日志目录</button>
       <button class="button secondary" type="button" :disabled="!diagnosticsAvailable || diagnosticsBusy" @click="handleExportDiagnostics">导出诊断日志</button>
-      <span class="version-badge">0.1.0 · 开发版</span>
     </div>
-  </header>
+  </div>
 </template>
