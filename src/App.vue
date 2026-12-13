@@ -47,7 +47,7 @@ onMounted(() => {
         v-for="item in views"
         :key="item.value"
         :value="item.value"
-        class="h-auto flex-none flex-col gap-1 px-3 py-2.5 text-xs data-[state=active]:bg-secondary data-[state=active]:text-primary data-[state=active]:shadow-none"
+        class="h-auto flex-none flex-col gap-1 px-3 py-2.5 text-xs data-[state=active]:bg-secondary data-[state=active]:text-primary data-[state=active]:shadow-none dark:data-[state=active]:border-transparent dark:data-[state=active]:bg-secondary dark:data-[state=active]:text-primary"
       >
         <component :is="item.icon" aria-hidden="true" />
         {{ item.label }}

@@ -1674,6 +1674,8 @@ describe('desktop device workflow', () => {
     expect(panelOf('#calibration-state').getAttribute('data-state')).toBe('inactive')
     expect(panelOf('[data-testid="tap-button"]').getAttribute('data-state')).toBe('inactive')
     expect(panelOf('#device-select').getAttribute('data-state')).toBe('inactive')
+    // Every view stays mounted; only this class hides the inactive ones.
+    for (const panel of wrapper.findAll('[role="tabpanel"]')) expect(panel.classes()).toContain('data-[state=inactive]:hidden')
 
     await tab('设置').trigger('mousedown', { button: 0 })
     expect(tab('设置').attributes('aria-selected')).toBe('true')

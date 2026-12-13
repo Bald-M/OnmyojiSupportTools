@@ -1,6 +1,7 @@
 @layer theme, base, components, utilities;
 @import "tailwindcss/theme.css" layer(theme);
-@import "tailwindcss/utilities.css" layer(utilities);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "./";
 
 /* Tailwind and shadcn-vue style the new shell; the rules below still style the existing panels.
    Preflight is not imported because those panels rely on browser defaults, so the reset is
@@ -34,6 +35,7 @@
   button[data-slot] {
     background: transparent;
     color: inherit;
+    font-family: inherit;
   }
 }
 
@@ -137,38 +139,12 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
-.app-shell {
-  display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
-  min-height: 100vh;
-  background:
-    radial-gradient(circle at 20% 0%, color-mix(in srgb, var(--primary) 6%, transparent), transparent 34%),
-    var(--background);
-}
-
-.app-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 68px;
-  padding: 12px 20px;
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-}
-
-.app-header h1,
 .panel h2,
 .inspector-heading h2 {
   margin: 0;
   letter-spacing: -0.02em;
 }
 
-.app-header h1 {
-  font-size: 17px;
-  line-height: 1.25;
-}
-
-.app-header p,
 .panel-header p,
 .inspector-heading p {
   margin: 3px 0 0;
@@ -176,7 +152,6 @@ select:focus-visible,
   font-size: 12px;
 }
 
-.brand-mark,
 .icon-tile {
   display: grid;
   place-items: center;
@@ -184,36 +159,6 @@ select:focus-visible,
   color: var(--primary);
   background: color-mix(in srgb, var(--primary) 12%, var(--surface));
   border: 1px solid color-mix(in srgb, var(--primary) 24%, var(--border));
-}
-
-.brand-mark {
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
-}
-
-.version-badge {
-  padding: 5px 9px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  color: var(--muted-foreground);
-  background: var(--surface-muted);
-  font-size: 11px;
-  font-weight: 600;
-}
-
-.diagnostics-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-left: auto;
-  color: var(--error);
-  font-size: 12px;
-}
-
-.diagnostics-actions .button {
-  padding: 7px 9px;
-  white-space: nowrap;
 }
 
 .device-toolbar {
@@ -325,14 +270,6 @@ select:hover {
 .button:active:not(:disabled),
 .icon-button:active:not(:disabled) {
   opacity: 0.78;
-}
-
-.workspace {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 272px;
-  gap: 14px;
-  min-height: 0;
-  padding: 14px 20px;
 }
 
 .panel {
@@ -470,8 +407,6 @@ select:hover {
 .handle-nw, .handle-se { cursor: nwse-resize; }
 .selection-label { position: absolute; top: 0; left: 0; padding: 2px 4px; background: black; color: white; font-size: 12px; pointer-events: none; white-space: nowrap; }
 
-.activity-panel { margin: 0 20px 20px; padding: 16px; }
-.activity-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
 .activity-card { display: grid; align-content: start; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-muted); }
 .activity-card h3 { margin: 0 0 4px; font-size: 14px; }
 .activity-card label { color: var(--muted-foreground); font-size: 12px; font-weight: 650; }
@@ -642,10 +577,6 @@ select:hover {
 }
 
 @media (max-width: 1000px) {
-  .workspace {
-    grid-template-columns: minmax(0, 1fr) 246px;
-  }
-
   .device-toolbar {
     grid-template-columns: 1fr;
   }
@@ -654,7 +585,6 @@ select:hover {
   .endpoint-field {
     grid-column: 1;
   }
-  .activity-grid { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {
