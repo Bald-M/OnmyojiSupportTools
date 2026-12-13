@@ -1,8 +1,8 @@
 import { open } from '@tauri-apps/plugin-dialog'
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
-import { connectDevice, getAppAppState, refreshDevices, selectDevice, setAdbPath, setClickSettings } from '../lib/device'
-import type { AdbSource, AppState, DeviceStatus } from '../types/device'
+import { connectDevice, getAppAppState, getNotificationState, refreshDevices, selectDevice, setAdbPath, setClickSettings, setNotificationSettings, sendTestNotification } from '../lib/device'
+import type { AdbSource, AppState, DeviceStatus, NotificationSettings } from '../types/device'
 import { normalizeError, type AppCore } from './useAppCore'
 import { type Screen } from './useScreen'
 import { type ActivityTask } from './useActivityTask'
@@ -12,9 +12,10 @@ export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, pre
   const { appState, busy, setStatus, refreshDiagnosticsAvailability, runOperation } = core
   const { clearScreenshot } = screen
   const { ticketReading, cancelActivityStep } = task
-  const { loadPreviewFault, closePreviewDecoder } = preview
+  const { closePreviewDecoder, loadPreviewFault } = preview
   const endpointHost = ref('127.0.0.1')
   const endpointPort = ref('')
+
   const adbSourceLabels: Record<AdbSource, string> = {
     bundled: '应用内置',
     saved: '上次使用',
@@ -23,6 +24,7 @@ export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, pre
     path: '系统 PATH',
     manual: '手动选择',
   }
+
   const deviceStatusLabels: Record<DeviceStatus, string> = {
     online: '在线',
     offline: '离线',
@@ -33,6 +35,28 @@ export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, pre
   const onlineDevices = computed(() =>
     appState.value.devices.filter((device) => device.status === 'online'),
   )
+
+  // The pause notification is sent by a backend timer after the session paused, when Vue no
+  // longer polls; this keeps the card's last result current without a full state refresh.
+  const notificationWatchActive = computed(() => appState.value.activitySession.status === 'paused' && appState.value.notification.settings.enabled)
+
+  let notificationTimer: number | null = null
+
+  function stopNotificationWatch() {
+    if (notificationTimer !== null) window.clearInterval(notificationTimer)
+    notificationTimer = null
+  }
+
+  watch(notificationWatchActive, (active) => {
+    stopNotificationWatch()
+    if (!active) return
+    notificationTimer = window.setInterval(async () => {
+      try {
+        const notification = await getNotificationState()
+        if (notificationWatchActive.value) appState.value.notification = notification
+      } catch { /* The next tick retries; a read failure must not interrupt device work. */ }
+    }, 15000)
+  }, { immediate: true })
 
   function applyState(nextState: AppState) {
     const deviceChanged = appState.value.activeDeviceSerial !== nextState.activeDeviceSerial
@@ -150,6 +174,20 @@ export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, pre
     })
   }
 
+  function saveNotificationSettings(settings: NotificationSettings, password: string | null) {
+    void runOperation('activity', () => setNotificationSettings(settings, password), (state) => {
+      applyState(state); setStatus('success', '暂停通知设置已保存。')
+    })
+  }
+
+  function handleTestNotification() {
+    void runOperation('activity', () => sendTestNotification(), (state) => {
+      applyState(state); setStatus('success', '测试邮件已发送，请到收件邮箱查收。')
+    })
+  }
+
+  onBeforeUnmount(stopNotificationWatch)
+
   return {
     endpointHost,
     endpointPort,
@@ -164,6 +202,8 @@ export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, pre
     handleRefreshDevices,
     handleConnect,
     saveClickConfiguration,
+    saveNotificationSettings,
+    handleTestNotification,
   }
 }
 

@@ -1,8 +1,12 @@
+import { open, save } from '@tauri-apps/plugin-dialog'
 import { computed, ref, shallowRef, watch } from 'vue'
 
-import { calibrateActivityFeature, deleteActivityConfig, getAppAppState, saveActivityConfig } from '../lib/device'
-import type { ActivityConfig, ActivityRect, PageRef, PageState, PopupScope, TicketGaugeSource } from '../types/device'
-import { type AppCore } from './useAppCore'
+import { pageCalibrationHint } from '../lib/calibration-hints'
+import { calibrationGroups, type CalibrationItem } from '../lib/calibration-items'
+import { calculateContainedImageRect } from '../lib/coordinates'
+import { getAppAppState, activityCalibrationChecklist, calibrateActivityFeature, saveActivityConfig, deleteActivityConfig, duplicateActivityConfig, exportActivityConfig, importActivityConfig } from '../lib/device'
+import type { ActivityConfig, ChecklistGroup, ChecklistItem, ActivityRect, PageRef, PageState, PopupScope, TicketGaugeSource } from '../types/device'
+import { normalizeError, type AppCore } from './useAppCore'
 import { type Screen } from './useScreen'
 import { labelsFor, pageRefKey, type ActivityTask } from './useActivityTask'
 
@@ -12,7 +16,7 @@ const explorationStates: PageState[] = ['activityEntry', 'stageEntry', 'chapterE
 
 export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask) {
   const { appState, setStatus, runOperation } = core
-  const { imageSize, selectedRect } = screen
+  const { imageSize, stageSize, selectedRect } = screen
   const { selectedConfigId, resumePreview, recognitionPreview, ticketReading, selectedConfig, pageRefLabel, scheduleActivityStep } = task
   const activityName = ref('结界突破')
   const newConfigKind = ref<'realmRaid' | 'hardExploration'>('realmRaid')
@@ -29,13 +33,68 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
   const overridePressMinimum = ref<number | null>(null)
   const overridePressMaximum = ref<number | null>(null)
   const draftConfig = ref<ActivityConfig | null>(null)
+
   watch(() => [draftConfig.value?.id, draftConfig.value?.realmRaid?.opponents.length ?? 0] as const, ([, count], previous) => {
     if (draftConfig.value?.id !== previous?.[0] || detailOpponentIndex.value >= count) detailOpponentIndex.value = 0
   })
+
+  // Same rules as the save check: the backend derives the checklist from the draft.
+  const checklist = ref<ChecklistItem[]>([])
+
+  let checklistRequest = 0
+
+  watch(draftConfig, (draft) => {
+    const request = ++checklistRequest
+    if (!draft) { checklist.value = []; return }
+    activityCalibrationChecklist(draft).then(
+      (items) => { if (request === checklistRequest) checklist.value = items },
+      () => { if (request === checklistRequest) checklist.value = [] },
+    )
+  }, { deep: true, immediate: true })
+
+  const checklistGroupLabels: Record<ChecklistGroup, string> = { required: '必需（保存前完成）', optional: '可选', farmingLoop: '绘卷循环需要（不影响保存）' }
+
+  const checklistGroups = computed(() => (Object.keys(checklistGroupLabels) as ChecklistGroup[])
+    .map((key) => ({ key, label: checklistGroupLabels[key], items: checklist.value.filter((item) => item.group === key) }))
+    .filter((group) => group.items.length))
+
+  const checklistProgress = computed(() => {
+    const required = checklist.value.filter((item) => item.group === 'required')
+    return `${required.filter((item) => item.status === 'done').length} / ${required.length} 项必需已完成`
+  })
+
+  // Required and started optional items block saving, so they come before farming-loop items.
+  // Items without a page (the ticket gauge) are calibrated in their own card and cannot be jumped to.
+  const nextChecklistItem = computed(() => {
+    const missing = checklist.value.filter((item) => item.status === 'missing' && item.page)
+    return missing.find((item) => item.group !== 'farmingLoop') ?? missing[0] ?? null
+  })
+
+  function checklistStatusText(item: ChecklistItem): string {
+    if (item.status === 'missing') return `缺 ${item.missing.join('、')}`
+    if (item.status === 'notSet') return `可选 · ${item.note ?? ''}`
+    return item.group === 'required' ? '已完成' : '已设置'
+  }
+
+  function isCurrentChecklistItem(item: ChecklistItem): boolean {
+    return item.page === selectedCalibrationState.value && (item.opponent === null || item.opponent === detailOpponentIndex.value)
+  }
+
+  function selectChecklistItem(item: ChecklistItem) {
+    if (!item.page || !calibrationStates.value.includes(item.page)) return
+    const opponents = draftConfig.value?.realmRaid?.opponents.length ?? 0
+    // An opponent that is not on the grid yet is added on the grid page first.
+    if (item.opponent !== null && item.opponent >= opponents) { selectedCalibrationState.value = 'challenge'; return }
+    selectedCalibrationState.value = item.page
+    if (item.opponent !== null) detailOpponentIndex.value = item.opponent
+  }
+
   const gaugeSourceName = ref('探索地图')
   const draftKind = computed(() => draftConfig.value?.kind ?? newConfigKind.value)
   const calibrationStates = computed(() => ({ generic: genericStates, realmRaid: realmRaidStates, hardExploration: explorationStates })[draftKind.value])
   const currentPageLabels = computed(() => labelsFor(draftKind.value))
+  const currentPageHint = computed(() => pageCalibrationHint(draftKind.value, selectedCalibrationState.value))
+
   // Every calibrated page of the draft: flow page states first, then navigation-only pages.
   const pageOptions = computed(() => {
     const draft = draftConfig.value
@@ -46,19 +105,25 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
     ]
     return pages.map((page) => ({ key: pageRefKey(page), page, label: pageRefLabel(page, draft) }))
   })
+
   // Jumps never start at or lead to battle and settlement pages.
   const jumpOptions = computed(() => pageOptions.value.filter((option) => option.page.kind === 'custom' || !['battling', 'reward', 'defeat'].includes(option.page.value)))
+
   // Existing rules edit the draft directly. A new rule has no owner until its first region is set.
   const editingPopup = computed(() => draftConfig.value?.knownPopups.find((item) => item.name === popupName.value.trim()))
+
   const refreshScopeLabel = '仅点击结界刷新后'
   watch([popupName, draftConfig], () => { newPopupScopeKey.value = '' })
+
   function popupScopeFromKey(key: string): PopupScope | null {
     return key === 'afterRaidRefresh' ? { kind: 'afterRaidRefresh' } : pageFromKey(key)
   }
+
   function popupScopeLabel(scope: PopupScope | null, config: ActivityConfig): string {
     if (!scope) return '全局'
     return scope.kind === 'afterRaidRefresh' ? refreshScopeLabel : pageRefLabel(scope, config)
   }
+
   const popupScopeKey = computed({
     get() {
       const popup = editingPopup.value
@@ -71,9 +136,24 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
       else newPopupScopeKey.value = key
     },
   })
+
   function pageFromKey(key: string): PageRef | null {
     return pageOptions.value.find((option) => option.key === key)?.page ?? null
   }
+
+  // Calibrated regions of the draft, listed so a wrong or outdated one can be removed or replaced alone.
+  const editableGroups = computed(() => draftConfig.value ? calibrationGroups(draftConfig.value, currentPageLabels.value, (page) => pageRefLabel(page, draftConfig.value)) : [])
+
+  const highlightedItemKey = ref<string | null>(null)
+  const highlightedItem = computed(() => editableGroups.value.flatMap((group) => group.items).find((item) => item.key === highlightedItemKey.value) ?? null)
+  watch(() => draftConfig.value?.id, () => { highlightedItemKey.value = null })
+
+  const highlightStyle = computed(() => {
+    const region = highlightedItem.value?.region
+    if (!region || !imageSize.width || !imageSize.height || !stageSize.width || !stageSize.height) return { display: 'none' }
+    const fitted = calculateContainedImageRect({ left: 0, top: 0, width: stageSize.width, height: stageSize.height }, imageSize)
+    return { left: `${fitted.left + region.left / imageSize.width * fitted.width}px`, top: `${fitted.top + region.top / imageSize.height * fitted.height}px`, width: `${region.width / imageSize.width * fitted.width}px`, height: `${region.height / imageSize.height * fitted.height}px` }
+  })
 
   function ensureDraft(): ActivityConfig | null {
     if (draftConfig.value) return draftConfig.value
@@ -377,6 +457,24 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
     draftConfig.value?.navigation.edges.splice(index, 1)
   }
 
+  function toggleCalibrationHighlight(item: CalibrationItem) {
+    highlightedItemKey.value = highlightedItemKey.value === item.key ? null : item.key
+  }
+
+  function removeCalibrationItem(group: string, item: CalibrationItem) {
+    item.remove()
+    highlightedItemKey.value = null
+    setStatus('neutral', `已从草稿删除${group}的${item.label}；点“保存配置”后生效。`)
+  }
+
+  function replaceCalibrationItem(group: string, item: CalibrationItem) {
+    const rect = selectedRect()
+    if (!rect || !item.replace) { setStatus('error', '请先在当前截图上框选新的区域。'); return }
+    item.replace(rect)
+    highlightedItemKey.value = item.key
+    setStatus('neutral', `已用当前选区替换${group}的${item.label}；点“保存配置”后生效。`)
+  }
+
   function saveCalibration() {
     const draft = ensureDraft(); if (!draft) return
     draft.name = activityName.value.trim()
@@ -448,6 +546,54 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
     })
   }
 
+  // Import and copy never replace a saved configuration, so a running session is unaffected.
+  // The selection and any unsaved draft stay as they are; the user picks the new entry.
+  function addActivityConfigs(configs: ActivityConfig[], message: string) {
+    const known = new Set(appState.value.activityConfigs.map((item) => item.id))
+    appState.value = { ...appState.value, activityConfigs: configs }
+    const added = configs.find((item) => !known.has(item.id))
+    setStatus('success', added ? `${message}“${added.name}”，可在活动配置中选择。` : message)
+  }
+
+  function duplicateCalibration() {
+    const id = selectedConfigId.value
+    if (!id) return
+    void runOperation('activity', () => duplicateActivityConfig(id), (configs) => addActivityConfigs(configs, '已复制活动配置'))
+  }
+
+  async function exportCalibration() {
+    const config = selectedConfig.value
+    if (!config) return
+    let path: string | null
+    try {
+      // Config names are free text; keep characters Windows rejects in file names out of the default.
+      path = await save({ defaultPath: `${config.name.replace(/[\\/:*?"<>|]/g, '_')}.json`, filters: [{ name: '活动配置', extensions: ['json'] }] })
+    } catch (error) {
+      const appError = normalizeError(error)
+      setStatus('error', appError.message, appError.recovery ?? null)
+      return
+    }
+    if (!path) return
+    const target = path
+    await runOperation('activity', () => exportActivityConfig(config.id, target), () => {
+      setStatus('success', '已导出已保存的活动配置（不含未保存的修改）；文件不含 ADB、设备或截图。')
+    })
+  }
+
+  async function importCalibration() {
+    let result: string | string[] | null
+    try {
+      result = await open({ multiple: false, directory: false, filters: [{ name: '活动配置', extensions: ['json'] }] })
+    } catch (error) {
+      const appError = normalizeError(error)
+      setStatus('error', appError.message, appError.recovery ?? null)
+      return
+    }
+    if (typeof result !== 'string') return
+    const path = result
+    await runOperation('activity', () => importActivityConfig(path), (configs) => addActivityConfigs(configs, '已导入活动配置'))
+  }
+
   function applyActionTimingOverride() {
     const draft = ensureDraft(); const profile = draft?.states.find((item) => item.state === selectedCalibrationState.value)
     if (!profile) return
@@ -486,14 +632,26 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
     overridePressMinimum,
     overridePressMaximum,
     draftConfig,
+    checklist,
+    checklistGroups,
+    checklistProgress,
+    nextChecklistItem,
+    checklistStatusText,
+    isCurrentChecklistItem,
+    selectChecklistItem,
     gaugeSourceName,
     calibrationStates,
     currentPageLabels,
+    currentPageHint,
     pageOptions,
     jumpOptions,
     refreshScopeLabel,
     popupScopeLabel,
     popupScopeKey,
+    editableGroups,
+    highlightedItemKey,
+    highlightedItem,
+    highlightStyle,
     addCalibrationFeature,
     setCalibrationAction,
     addRealmRaidOpponentAction,
@@ -522,10 +680,16 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
     removeNavigationPage,
     setNavigationJump,
     removeNavigationJump,
+    toggleCalibrationHighlight,
+    removeCalibrationItem,
+    replaceCalibrationItem,
     saveCalibration,
     handleConfigSelection,
     newCalibration,
     deleteCalibration,
+    duplicateCalibration,
+    exportCalibration,
+    importCalibration,
     applyActionTimingOverride,
     setRequireStable,
     applyPopupTimingOverride,

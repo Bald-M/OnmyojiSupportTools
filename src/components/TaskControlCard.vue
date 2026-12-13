@@ -4,8 +4,8 @@ import { pageRefKey } from '../composables/useActivityTask'
 
 const { core, task, calibration } = useAppContext()
 const { appState, busy } = core
-const { selectedConfigId, targetRuns, resumePreview, recognitionPreview, explorationPreview, selectedConfig, sessionConfig, pageRefLabel, maxTargetRuns, targetRunsError, previewCalibration, handleStartActivity, handlePauseActivity, handleStopActivity, handleResumePreview, handleResumeConfirm } = task
-const { handleConfigSelection, deleteCalibration } = calibration
+const { selectedConfigId, targetRuns, resumePreview, recognitionPreview, explorationPreview, selectedConfig, sessionConfig, pageRefLabel, maxTargetRuns, targetRunsError, taskStatusLabels, previewCalibration, handleStartActivity, handlePauseActivity, handleStopActivity, handleResumePreview, handleResumeConfirm } = task
+const { handleConfigSelection, deleteCalibration, duplicateCalibration, exportCalibration, importCalibration } = calibration
 </script>
 
 <template>
@@ -22,6 +22,9 @@ const { handleConfigSelection, deleteCalibration } = calibration
     <div class="activity-actions">
       <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="previewCalibration">预览识别评分</button>
       <button class="button secondary" type="button" :disabled="!selectedConfigId || appState.activitySession.status !== 'idle' || Boolean(busy)" @click="deleteCalibration">删除配置</button>
+      <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="duplicateCalibration">复制配置</button>
+      <button class="button secondary" type="button" :disabled="!selectedConfigId || Boolean(busy)" @click="exportCalibration">导出配置</button>
+      <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="importCalibration">导入配置</button>
     </div>
     <ul v-if="recognitionPreview" class="calibration-summary">
       <li v-for="score in recognitionPreview.scores" :key="pageRefKey(score.page)">{{ pageRefLabel(score.page, selectedConfig) }}：{{ (score.score * 100).toFixed(1) }}%</li>
@@ -36,7 +39,7 @@ const { handleConfigSelection, deleteCalibration } = calibration
     <p id="target-runs-help" class="safety-note">按成功结算计数；失败不计次。结界突破受挑战券持有上限 30 限制，困难第 28 章探索最多 200 次。</p>
     <p v-if="targetRunsError" id="target-runs-error" class="field-error" role="alert">{{ targetRunsError }}</p>
     <dl class="frame-meta">
-      <div><dt>任务状态</dt><dd>{{ appState.activitySession.status }}</dd></div>
+      <div><dt>任务状态</dt><dd>{{ taskStatusLabels[appState.activitySession.status] }}</dd></div>
       <div><dt>完成次数</dt><dd>{{ appState.activitySession.completedRuns }} / {{ appState.activitySession.targetRuns || targetRuns }}</dd></div>
       <div><dt>当前页面</dt><dd>{{ pageRefLabel(appState.activitySession.currentPage) }}</dd></div>
       <div><dt>页面跳转</dt><dd>{{ appState.activitySession.navigation ? `第 ${appState.activitySession.navigation.steps} 步 → ${pageRefLabel(appState.activitySession.navigation.expected)}` : '—' }}</dd></div>

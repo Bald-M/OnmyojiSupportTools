@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatRect } from '../lib/calibration-items'
 import { useAppContext } from '../composables/appContext'
 import { pageRefKey } from '../composables/useActivityTask'
 
@@ -6,12 +7,30 @@ const { core, screen, task, calibration } = useAppContext()
 const { busy } = core
 const { selectedRect } = screen
 const { pageRefLabel } = task
-const { activityName, newConfigKind, popupName, markerName, navigationPageName, jumpFromKey, jumpToKey, selectedCalibrationState, detailOpponentIndex, overrideDelayMinimum, overrideDelayMaximum, overridePressMinimum, overridePressMaximum, draftConfig, calibrationStates, currentPageLabels, pageOptions, jumpOptions, refreshScopeLabel, popupScopeLabel, popupScopeKey, addCalibrationFeature, setCalibrationAction, addRealmRaidOpponentAction, setRealmRaidRefreshAction, addOpponentAvailabilityFeature, addRefreshAvailabilityFeature, addProgressRewardAction, addProgressRewardFeature, setOpponentAttackAction, addAttackRequirement, addExplorationChapterEntryFeature, addExplorationChapterRequirement, addExplorationTarget, addExplorationTargetFeature, addExplorationMarker, setExplorationSearchArea, addChapterEndFeature, setChapterEndAction, addPauseCondition, addPopupFeature, setPopupCloseAction, addNavigationPageFeature, removeNavigationPage, setNavigationJump, removeNavigationJump, saveCalibration, newCalibration, applyActionTimingOverride, setRequireStable, applyPopupTimingOverride } = calibration
+const { activityName, newConfigKind, popupName, markerName, navigationPageName, jumpFromKey, jumpToKey, selectedCalibrationState, detailOpponentIndex, overrideDelayMinimum, overrideDelayMaximum, overridePressMinimum, overridePressMaximum, draftConfig, checklist, checklistGroups, checklistProgress, nextChecklistItem, checklistStatusText, isCurrentChecklistItem, selectChecklistItem, calibrationStates, currentPageLabels, currentPageHint, pageOptions, jumpOptions, refreshScopeLabel, popupScopeLabel, popupScopeKey, editableGroups, highlightedItemKey, addCalibrationFeature, setCalibrationAction, addRealmRaidOpponentAction, setRealmRaidRefreshAction, addOpponentAvailabilityFeature, addRefreshAvailabilityFeature, addProgressRewardAction, addProgressRewardFeature, setOpponentAttackAction, addAttackRequirement, addExplorationChapterEntryFeature, addExplorationChapterRequirement, addExplorationTarget, addExplorationTargetFeature, addExplorationMarker, setExplorationSearchArea, addChapterEndFeature, setChapterEndAction, addPauseCondition, addPopupFeature, setPopupCloseAction, addNavigationPageFeature, removeNavigationPage, setNavigationJump, removeNavigationJump, toggleCalibrationHighlight, removeCalibrationItem, replaceCalibrationItem, saveCalibration, newCalibration, applyActionTimingOverride, setRequireStable, applyPopupTimingOverride } = calibration
 </script>
 
 <template>
   <div class="activity-card">
     <h3>本机校准</h3>
+    <section v-if="draftConfig && checklist.length" class="calibration-checklist" aria-label="校准清单">
+      <div class="checklist-header">
+        <strong>校准清单</strong>
+        <span>{{ checklistProgress }}</span>
+        <button class="button secondary" type="button" :disabled="!nextChecklistItem" @click="nextChecklistItem && selectChecklistItem(nextChecklistItem)">{{ nextChecklistItem ? '下一个未完成项' : '已全部完成' }}</button>
+      </div>
+      <template v-for="group in checklistGroups" :key="group.key">
+        <p class="checklist-group">{{ group.label }}</p>
+        <ul>
+          <li v-for="item in group.items" :key="item.title">
+            <button type="button" class="checklist-item" :data-status="item.status" :aria-current="isCurrentChecklistItem(item) ? 'step' : undefined" :disabled="!item.page" @click="selectChecklistItem(item)">
+              <span class="checklist-title">{{ item.title }}</span>
+              <span class="checklist-state">{{ checklistStatusText(item) }}</span>
+            </button>
+          </li>
+        </ul>
+      </template>
+    </section>
     <label for="activity-name">配置名称</label>
     <input id="activity-name" v-model="activityName" type="text" />
     <label for="activity-kind">新建类型</label>
@@ -25,8 +44,10 @@ const { activityName, newConfigKind, popupName, markerName, navigationPageName, 
       <option v-for="state in calibrationStates" :key="state" :value="state">{{ currentPageLabels[state] }}</option>
     </select>
     <p class="safety-note">先刷新截图并框选稳定区域。特征只有 4×4 色彩统计，无法还原画面。</p>
-    <p v-if="draftConfig?.kind === 'hardExploration' && selectedCalibrationState === 'reward'" class="safety-note">请框选只在胜利结算出现的内容（如掉落图标），避免失败页被识别为胜利。</p>
-    <p v-if="draftConfig?.kind === 'realmRaid' && selectedCalibrationState === 'opponent'" class="safety-note">详情面板会贴着被点的对手弹出：识别区域请选与面板位置无关的内容（如被压暗的标题）；再逐个点开九个对手，为每个对手设置进攻区域并添加目标详情和消耗 1 两项门禁。</p>
+    <div v-if="currentPageHint" class="calibration-hint" data-testid="page-hint">
+      <ul><li v-for="point in currentPageHint.points" :key="point">{{ point }}</li></ul>
+      <details v-if="currentPageHint.details"><summary>详细说明</summary><p>{{ currentPageHint.details }}</p></details>
+    </div>
     <div class="activity-actions">
       <button class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="addCalibrationFeature">添加识别区域</button>
       <button v-if="!['battling', 'challenge', 'chapterMap'].includes(selectedCalibrationState) && !(selectedCalibrationState === 'opponent' && draftConfig?.kind === 'realmRaid')" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="setCalibrationAction">设为动作区域</button>
@@ -106,5 +127,19 @@ const { activityName, newConfigKind, popupName, markerName, navigationPageName, 
       <li v-for="(edge, index) in draftConfig.navigation.edges" :key="`${pageRefKey(edge.from)}>${pageRefKey(edge.to)}`">跳转：{{ pageRefLabel(edge.from, draftConfig) }} → {{ pageRefLabel(edge.to, draftConfig) }} <button class="button secondary" type="button" @click="removeNavigationJump(index)">删除</button></li>
       <li v-for="popup in draftConfig.knownPopups" :key="popup.name">弹窗“{{ popup.name }}”：{{ popupScopeLabel(popup.page, draftConfig) }}</li>
     </ul>
+    <details v-if="editableGroups.length" class="calibration-editor" data-testid="calibration-editor">
+      <summary>编辑已添加的特征和区域（修改只作用于草稿，保存后生效）</summary>
+      <details v-for="group in editableGroups" :key="group.key" class="calibration-group" :data-group="group.key">
+        <summary>{{ group.title }}（{{ group.items.length }} 项）</summary>
+        <ul>
+          <li v-for="item in group.items" :key="item.key" :data-item="item.key" :class="{ highlighted: highlightedItemKey === item.key }">
+            <span>{{ item.label }} · {{ formatRect(item.region) }}</span>
+            <button class="button secondary" type="button" :aria-pressed="highlightedItemKey === item.key" @click="toggleCalibrationHighlight(item)">高亮</button>
+            <button v-if="item.replace" class="button secondary" type="button" :disabled="!selectedRect() || Boolean(busy)" @click="replaceCalibrationItem(group.title, item)">用当前选区替换</button>
+            <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="removeCalibrationItem(group.title, item)">{{ item.removeLabel }}</button>
+          </li>
+        </ul>
+      </details>
+    </details>
   </div>
 </template>

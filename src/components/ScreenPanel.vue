@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { Camera, MonitorSmartphone, Move, Square, Video } from '@lucide/vue'
+import { Camera, MonitorSmartphone, Video, Square, Move } from '@lucide/vue'
 import { onBeforeUnmount, onMounted } from 'vue'
 
 import { useAppContext } from '../composables/appContext'
 
-const { core, screen, preview } = useAppContext()
+const { core, screen, calibration, preview } = useAppContext()
 const { appState, busy } = core
 const { screenshotUrl, screenshotStage, selectedTarget, resizeHandles, selectionMode, canCapture, hasVisualFrame, markerStyle, selectionStyle, selectionControlsStyle, handleCapture, handleImageLoad, syncStageSize, handleStageClick, endSelectionEdit, handleStagePointerDown, handleStagePointerMove, handleStagePointerUp, changeSelectionMode } = screen
+const { highlightedItem, highlightStyle } = calibration
 const { previewCanvas, previewAverageFps, previewFrameCount, handlePreviewToggle } = preview
 
 let stageResizeObserver: ResizeObserver | null = null
@@ -96,6 +97,9 @@ onBeforeUnmount(() => {
         <span>选择在线设备，然后点击“刷新截图”。</span>
       </div>
       <span class="coordinate-marker" :style="markerStyle" aria-hidden="true" />
+      <span v-if="highlightedItem" class="highlight-rect" data-testid="calibration-highlight" :style="highlightStyle" aria-hidden="true">
+        <span class="selection-label">{{ highlightedItem.label }}</span>
+      </span>
       <span v-if="selectedTarget?.kind === 'rect'" class="selection-rect" :style="selectionStyle" aria-hidden="true">
         <span class="selection-label">{{ selectedTarget.width }} × {{ selectedTarget.height }} px</span>
       </span>

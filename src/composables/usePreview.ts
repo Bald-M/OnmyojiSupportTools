@@ -1,6 +1,6 @@
 import { onBeforeUnmount, ref } from 'vue'
 
-import { getPreviewFault, reportPreviewError, startPreview, stopPreview, type PreviewEnd } from '../lib/device'
+import { getPreviewFault, startPreview, stopPreview, reportPreviewError, type PreviewEnd } from '../lib/device'
 import { H264CanvasDecoder } from '../lib/h264'
 import type { AppState, FrameSummary, PreviewFault } from '../types/device'
 import { type AppCore } from './useAppCore'
@@ -15,12 +15,9 @@ export function usePreview(core: AppCore, screen: Screen, applyState: (state: Ap
   const previewAverageFps = ref<number | null>(null)
   const previewFrameCount = ref(0)
   let previewFailurePending = false
+
   // Frame events can still be queued after a stop; only the session being started or shown may set the surface.
   let previewSessionOpen = false
-
-  async function loadPreviewFault() {
-    previewFault = await getPreviewFault().catch(() => null)
-  }
 
   function closePreviewDecoder() {
     previewSessionOpen = false
@@ -110,15 +107,19 @@ export function usePreview(core: AppCore, screen: Screen, applyState: (state: Ap
     })
   }
 
+  async function loadPreviewFault() {
+    previewFault = await getPreviewFault().catch(() => null)
+  }
+
   onBeforeUnmount(closePreviewDecoder)
 
   return {
     previewCanvas,
     previewAverageFps,
     previewFrameCount,
-    loadPreviewFault,
     closePreviewDecoder,
     handlePreviewToggle,
+    loadPreviewFault,
   }
 }
 

@@ -167,6 +167,33 @@ export interface AppState {
   activityConfigs: ActivityConfig[]
   activitySession: ActivitySession
   deviceDiscoveryWarnings: string[]
+  notification: NotificationState
+}
+
+export type SmtpSecurity = 'tls' | 'startTls'
+
+export interface NotificationSettings {
+  enabled: boolean
+  smtpHost: string
+  smtpPort: number
+  security: SmtpSecurity
+  /** Login account, also used as the sender address. */
+  username: string
+  recipient: string
+  delayMinutes: number
+}
+
+export interface NotificationResult {
+  success: boolean
+  message: string
+  atMs: number
+}
+
+export interface NotificationState {
+  settings: NotificationSettings
+  /** Whether an SMTP authorization code is stored; the code itself never reaches the frontend. */
+  hasPassword: boolean
+  lastResult: NotificationResult | null
 }
 
 /** Test-only preview fault from the `ONMYOJI_PREVIEW_FAULT` environment variable. */
@@ -176,4 +203,17 @@ export interface AppError {
   code: string
   message: string
   recovery?: string | null
+}
+
+export type ChecklistGroup = 'required' | 'optional' | 'farmingLoop'
+export type ChecklistStatus = 'done' | 'missing' | 'notSet'
+
+export interface ChecklistItem {
+  group: ChecklistGroup
+  status: ChecklistStatus
+  title: string
+  page: PageState | null
+  opponent: number | null
+  missing: string[]
+  note: string | null
 }

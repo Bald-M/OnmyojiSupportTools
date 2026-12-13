@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted } from 'vue'
 
+import NotificationSettingsCard from './components/NotificationSettings.vue'
 import AppHeader from './components/AppHeader.vue'
 import DeviceToolbar from './components/DeviceToolbar.vue'
 import ScreenPanel from './components/ScreenPanel.vue'
@@ -13,7 +14,8 @@ import StatusBar from './components/StatusBar.vue'
 import { provideAppContext } from './composables/appContext'
 
 const { core, device } = provideAppContext()
-const { busy } = core
+const { appState, busy } = core
+const { saveNotificationSettings, handleTestNotification } = device
 
 onMounted(() => {
   void device.initialize()
@@ -42,6 +44,12 @@ onMounted(() => {
         <TaskControlCard />
         <FarmingLoopCard />
         <TicketGaugeCard />
+        <NotificationSettingsCard
+          :notification="appState.notification"
+          :disabled="Boolean(busy)"
+          @save="saveNotificationSettings"
+          @test="handleTestNotification"
+        />
       </div>
     </section>
 

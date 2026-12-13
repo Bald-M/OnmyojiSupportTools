@@ -5,6 +5,9 @@ use std::{
     io::Cursor,
 };
 
+use crate::checklist::{
+    has_full_ticket_pair, needs_fixed_action, required_states, returns_to_explore_map,
+};
 use crate::device::AppError;
 
 pub const ACTIVITY_CONFIG_VERSION: u32 = 2;
@@ -449,6 +452,46 @@ impl ActivityConfig {
         self
     }
 
+    /// Reads one exported configuration file: the version is checked before the fields so an
+    /// unknown version is reported as such, then the configuration is upgraded and validated.
+    pub fn from_export(bytes: &[u8]) -> Result<Self, AppError> {
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+            AppError::new(
+                "ACTIVITY_IMPORT_INVALID",
+                format!("配置文件不是有效的 JSON：{error}"),
+                "请选择本应用导出的活动配置文件",
+            )
+        })?;
+        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        match version {
+            None => {
+                return Err(AppError::new(
+                    "ACTIVITY_IMPORT_INVALID",
+                    "配置文件缺少有效的版本号",
+                    "请选择本应用导出的活动配置文件",
+                ));
+            }
+            Some(version) if version != 1 && version != u64::from(ACTIVITY_CONFIG_VERSION) => {
+                return Err(AppError::new(
+                    "ACTIVITY_CONFIG_VERSION",
+                    format!("不支持活动配置版本 {version}"),
+                    "请使用能识别该版本的应用导入，或重新校准",
+                ));
+            }
+            Some(_) => {}
+        }
+        let config: Self = serde_json::from_value(value).map_err(|error| {
+            AppError::new(
+                "ACTIVITY_IMPORT_INVALID",
+                format!("配置文件缺少必需项或格式错误：{error}"),
+                "请选择本应用导出的活动配置文件",
+            )
+        })?;
+        let config = config.migrate();
+        config.validate()?;
+        Ok(config)
+    }
+
     fn has_page(&self, page: &PageRef) -> bool {
         match page {
             PageRef::State(state) => self.states.iter().any(|profile| profile.state == *state),
@@ -548,37 +591,31 @@ impl ActivityConfig {
                 "请修正配置范围",
             ));
         }
-        let required: HashSet<_> = match self.kind {
-            ActivityKind::Generic => vec![
-                PageState::ActivityEntry,
-                PageState::StageEntry,
-                PageState::Challenge,
-                PageState::Battling,
-                PageState::Reward,
-                PageState::ReturnChallenge,
-            ],
-            ActivityKind::RealmRaid => vec![
-                PageState::ActivityEntry,
-                PageState::StageEntry,
-                PageState::Challenge,
-                PageState::Opponent,
-                PageState::BattleReady,
-                PageState::Battling,
-                PageState::Reward,
-                PageState::Defeat,
-            ],
-            ActivityKind::HardExploration => vec![
-                PageState::ActivityEntry,
-                PageState::StageEntry,
-                PageState::ChapterEntry,
-                PageState::ChapterMap,
-                PageState::BattleReady,
-                PageState::Battling,
-                PageState::Reward,
-            ],
+        let sections_match = matches!(
+            (self.kind, &self.realm_raid, &self.exploration),
+            (ActivityKind::Generic, None, None)
+                | (ActivityKind::RealmRaid, Some(_), None)
+                | (ActivityKind::HardExploration, None, Some(_))
+        );
+        // The calibration checklist decides what is missing, so the save check and the
+        // checklist the user follows cannot disagree; every missing item is listed at once.
+        let missing = if sections_match {
+            self.blocking_checklist_lines()
+        } else {
+            Vec::new()
+        };
+        if !missing.is_empty() {
+            return Err(AppError::new(
+                "ACTIVITY_CONFIG_INCOMPLETE",
+                format!(
+                    "还有 {} 项校准未完成：{}",
+                    missing.len(),
+                    missing.join("；")
+                ),
+                "请按校准清单补齐缺项后再保存",
+            ));
         }
-        .into_iter()
-        .collect();
+        let required: HashSet<_> = required_states(self.kind).iter().copied().collect();
         let mut present: HashSet<_> = self.states.iter().map(|profile| profile.state).collect();
         let mut expected_len = required.len();
         // The hard exploration defeat page is optional; without it a defeat stays unrecognized
@@ -614,17 +651,7 @@ impl ActivityConfig {
             if let Some(action) = profile.action {
                 action.validate(self.frame)?;
             }
-            let uses_dynamic_action = matches!(
-                (self.kind, profile.state),
-                (
-                    ActivityKind::RealmRaid,
-                    PageState::Challenge | PageState::Opponent
-                ) | (ActivityKind::HardExploration, PageState::ChapterMap)
-            );
-            if profile.state != PageState::Battling
-                && !uses_dynamic_action
-                && profile.action.is_none()
-            {
+            if needs_fixed_action(self.kind, profile.state) && profile.action.is_none() {
                 return Err(AppError::new(
                     "ACTIVITY_CONFIG_INCOMPLETE",
                     "可操作页面缺少安全动作区域",
@@ -1085,7 +1112,13 @@ fn decode_png(bytes: &[u8]) -> Result<image::DynamicImage, AppError> {
 }
 
 pub fn extract_feature(png: &[u8], region: Rect) -> Result<VisualFeature, AppError> {
-    let image = decode_png(png)?;
+    feature_from_image(&decode_png(png)?, region)
+}
+
+fn feature_from_image(
+    image: &image::DynamicImage,
+    region: Rect,
+) -> Result<VisualFeature, AppError> {
     let frame = FrameSpec {
         width: image.width(),
         height: image.height(),
@@ -1355,6 +1388,34 @@ pub fn regions_stable(
         })
 }
 
+/// The realm raid opponent detail page is calibrated on the dimmed grid around the panel,
+/// because the panel moves with the tapped card. Any popup that dims the screen scores high
+/// on such dark regions, so the page also needs an open detail panel: this returns the best
+/// opponent's mean attack-gate score, or `None` outside realm raid. The gates themselves are
+/// still checked one by one before the attack tap.
+fn opponent_panel_anchor(
+    image: &image::DynamicImage,
+    config: &ActivityConfig,
+) -> Result<Option<f32>, AppError> {
+    let Some(realm_raid) = &config.realm_raid else {
+        return Ok(None);
+    };
+    let mut best = 0.0f32;
+    for detail in realm_raid
+        .opponents
+        .iter()
+        .filter_map(|opponent| opponent.detail.as_ref())
+    {
+        let mut total = 0.0f32;
+        for expected in &detail.features {
+            let actual = feature_from_image(image, expected.region)?;
+            total += feature_score(&actual, expected);
+        }
+        best = best.max(total / detail.features.len().max(1) as f32);
+    }
+    Ok(Some(best))
+}
+
 pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResult, AppError> {
     config.validate()?;
     let image = decode_png(png)?;
@@ -1371,6 +1432,13 @@ pub fn recognize(png: &[u8], config: &ActivityConfig) -> Result<RecognitionResul
             page: PageRef::Custom(page.id.clone()),
             score: score_features(png, &page.features)?,
         });
+    }
+    if let Some(anchor) = opponent_panel_anchor(&image, config)? {
+        for candidate in &mut scores {
+            if candidate.page == PageRef::State(PageState::Opponent) {
+                candidate.score = candidate.score.min(anchor);
+            }
+        }
     }
     scores.sort_by(|a, b| b.score.total_cmp(&a.score));
     let best = scores.first();
@@ -2061,6 +2129,22 @@ pub struct NavigationProgress {
     pub steps: u8,
 }
 
+pub(crate) fn page_state_label(state: PageState) -> &'static str {
+    match state {
+        PageState::ActivityEntry => "庭院探索入口",
+        PageState::StageEntry => "探索地图结界突破入口",
+        PageState::Challenge => "结界突破九宫格",
+        PageState::Opponent => "对手详情",
+        PageState::BattleReady => "战斗准备",
+        PageState::Battling => "战斗中",
+        PageState::Reward => "胜利奖励",
+        PageState::Defeat => "失败结算",
+        PageState::ReturnChallenge => "返回挑战页",
+        PageState::ChapterEntry => "困难第 28 章探索",
+        PageState::ChapterMap => "章节内地图",
+    }
+}
+
 /// A click sent by the activity session: only the action category, never screenshot data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClickRecord {
@@ -2072,20 +2156,7 @@ pub enum ClickRecord {
 impl ClickRecord {
     fn label(&self) -> String {
         match self {
-            Self::Safe(SafeAction::Page(state)) => match state {
-                PageState::ActivityEntry => "庭院探索入口",
-                PageState::StageEntry => "探索地图结界突破入口",
-                PageState::Challenge => "结界突破九宫格",
-                PageState::Opponent => "对手详情",
-                PageState::BattleReady => "战斗准备",
-                PageState::Battling => "战斗中",
-                PageState::Reward => "胜利奖励",
-                PageState::Defeat => "失败结算",
-                PageState::ReturnChallenge => "返回挑战页",
-                PageState::ChapterEntry => "困难第 28 章探索",
-                PageState::ChapterMap => "章节内地图",
-            }
-            .into(),
+            Self::Safe(SafeAction::Page(state)) => page_state_label(*state).into(),
             Self::Safe(SafeAction::RealmRaidOpponent(index)) => {
                 format!("结界对手 {}", u32::from(*index) + 1)
             }
@@ -2241,12 +2312,7 @@ pub fn validate_farming_loop(
         );
     }
     // Partial references can be saved between calibrations, but a loop needs one complete pair.
-    if !exploration.ticket_gauge.as_ref().is_some_and(|gauge| {
-        gauge
-            .sources
-            .iter()
-            .any(|source| source.full.is_some() && source.one_below_full.is_some())
-    }) {
+    if !has_full_ticket_pair(exploration) {
         return invalid(
             "探索配置尚未完整校准挑战券门禁",
             "请在探索地图同一来源下记录 29/30 和 30/30 读数",
@@ -2264,16 +2330,13 @@ pub fn validate_farming_loop(
             "请在两份配置中校准探索地图",
         );
     }
-    let returns = |config: &ActivityConfig, from: PageState| {
-        next_navigation_step(config, &PageRef::State(from), &[PageState::StageEntry]).is_some()
-    };
-    if !returns(exploration, PageState::ChapterEntry) {
+    if !returns_to_explore_map(exploration, PageState::ChapterEntry) {
         return invalid(
             "探索配置缺少从章节弹窗回到探索地图的跳转",
             "请在探索配置中添加跳转：章节弹窗 → 探索地图（框选关闭按钮）",
         );
     }
-    if !returns(raid, PageState::Challenge) {
+    if !returns_to_explore_map(raid, PageState::Challenge) {
         return invalid(
             "结界突破配置缺少从九宫格回到探索地图的跳转",
             "请在结界突破配置中添加跳转：结界突破九宫格 → 探索地图（框选返回按钮）",
@@ -2750,7 +2813,7 @@ mod tests {
 
         assert_eq!(
             config.validate().unwrap_err().code,
-            "REALM_RAID_OPPONENTS_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
         config
             .realm_raid
@@ -2763,15 +2826,15 @@ mod tests {
                 detail: None,
             });
         let error = config.validate().unwrap_err();
-        assert_eq!(error.code, "REALM_RAID_ATTACK_INVALID");
-        assert!(error.message.contains("第 9 个对手"));
+        assert_eq!(error.code, "ACTIVITY_CONFIG_INCOMPLETE");
+        assert!(error.message.contains("对手 9 详情：缺进攻区域"));
         config.realm_raid.as_mut().unwrap().opponents[8].detail = Some(FeatureAction {
             features: vec![config.states[0].features[0].clone()],
             action: Some(config.states[0].features[0].region),
         });
         assert_eq!(
             config.validate().unwrap_err().code,
-            "REALM_RAID_ATTACK_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
         config.realm_raid.as_mut().unwrap().opponents[8]
             .detail
@@ -2893,14 +2956,14 @@ mod tests {
             .pop();
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_CHAPTER_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
 
         let mut config = exploration_config();
         config.exploration.as_mut().unwrap().chapter_entry.clear();
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_CHAPTER_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
 
         let mut config = exploration_config();
@@ -2923,7 +2986,7 @@ mod tests {
         config.exploration.as_mut().unwrap().targets.clear();
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_TARGETS_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
 
         let mut config = exploration_config();
@@ -3038,7 +3101,7 @@ mod tests {
         }
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_MARKERS_INVALID",
+            "ACTIVITY_CONFIG_INCOMPLETE",
             "markers need a search area"
         );
         config.exploration.as_mut().unwrap().search_area = Some(Rect {
@@ -3066,7 +3129,7 @@ mod tests {
         });
         assert_eq!(
             config.validate().unwrap_err().code,
-            "EXPLORATION_CHAPTER_END_INVALID"
+            "ACTIVITY_CONFIG_INCOMPLETE"
         );
         config.exploration.as_mut().unwrap().chapter_end = Some(FeatureAction {
             features: vec![feature.clone()],

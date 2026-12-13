@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
 
 import { calculateContainedImageRect, mapClientPointToImage } from '../lib/coordinates'
-import { cancelPendingClick, captureScreen, tapScreen } from '../lib/device'
+import { captureScreen, tapScreen, cancelPendingClick } from '../lib/device'
 import type { ClickTarget } from '../types/device'
 import { type AppCore } from './useAppCore'
 
@@ -13,10 +13,12 @@ export function useScreen(core: AppCore, onCleared: () => void) {
   const screenshotStage = ref<HTMLElement | null>(null)
   const imageSize = reactive({ width: 0, height: 0 })
   const stageSize = reactive({ width: 0, height: 0 })
+
   const selectedPoint = reactive<{ x: number | null; y: number | null }>({
     x: null,
     y: null,
   })
+
   const selectedTarget = ref<ClickTarget | null>(null)
   const resizeHandles: ResizeHandle[] = ['n', 'ne', 'e', 'se', 's', 'sw', 'w', 'nw']
   const selectionMode = ref<'point' | 'rect'>('point')
@@ -24,10 +26,13 @@ export function useScreen(core: AppCore, onCleared: () => void) {
   let suppressStageClick = false
   let tapCountdownTimer: number | null = null
   const tapCountdown = ref(0)
+
   const canCapture = computed(
     () => Boolean(appState.value.selectedAdb && appState.value.activeDeviceSerial) && !appState.value.previewDeviceSerial && !busy.value,
   )
+
   const hasVisualFrame = computed(() => Boolean(screenshotUrl.value || appState.value.previewDeviceSerial))
+
   const hasSelectedPoint = computed(
     () =>
       Boolean(hasVisualFrame.value && appState.value.activeDeviceSerial) &&
@@ -39,7 +44,9 @@ export function useScreen(core: AppCore, onCleared: () => void) {
       Number(selectedPoint.x) < imageSize.width &&
       Number(selectedPoint.y) < imageSize.height,
   )
+
   const canTap = computed(() => Boolean((hasSelectedPoint.value || selectedTarget.value?.kind === 'rect') && !busy.value))
+
   const markerStyle = computed(() => {
     if (!hasSelectedPoint.value || stageSize.width <= 0 || stageSize.height <= 0) {
       return { display: 'none' }
@@ -55,6 +62,7 @@ export function useScreen(core: AppCore, onCleared: () => void) {
       top: `${fitted.top + fitted.height * yRatio}px`,
     }
   })
+
   const selectionStyle = computed(() => {
     if (selectedTarget.value?.kind !== 'rect' || !stageSize.width || !stageSize.height) return { display: 'none' }
     const fitted = calculateContainedImageRect({ left: 0, top: 0, width: stageSize.width, height: stageSize.height }, imageSize)
@@ -253,6 +261,7 @@ export function useScreen(core: AppCore, onCleared: () => void) {
     screenshotUrl,
     screenshotStage,
     imageSize,
+    stageSize,
     selectedPoint,
     selectedTarget,
     resizeHandles,

@@ -3,9 +3,9 @@ import { MonitorSmartphone } from '@lucide/vue'
 import { confirm, save } from '@tauri-apps/plugin-dialog'
 import { ref } from 'vue'
 
-import { exportDiagnostics, openDiagnosticsDirectory } from '../lib/device'
-import { normalizeError } from '../composables/useAppCore'
+import { openDiagnosticsDirectory, exportDiagnostics } from '../lib/device'
 import { useAppContext } from '../composables/appContext'
+import { normalizeError } from '../composables/useAppCore'
 
 const { core } = useAppContext()
 const { diagnosticsAvailable, setStatus } = core
