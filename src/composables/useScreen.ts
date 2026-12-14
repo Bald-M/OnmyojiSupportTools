@@ -234,7 +234,7 @@ export function useScreen(core: AppCore, onCleared: () => void) {
     const target = selectedTarget.value?.kind === 'rect'
       ? selectedTarget.value
       : { kind: 'point' as const, x: Number(selectedPoint.x), y: Number(selectedPoint.y) }
-    tapCountdown.value = appState.value.clickSettings.delayMaximumMs
+    tapCountdown.value = appState.value.clickSettings.delayMaximumMs ?? 0
     tapCountdownTimer = window.setInterval(() => { tapCountdown.value = Math.max(0, tapCountdown.value - 100) }, 100)
     void runOperation('tap', async () => {
       try { return await tapScreen(target) }

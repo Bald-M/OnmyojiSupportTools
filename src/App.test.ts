@@ -1443,7 +1443,7 @@ describe('desktop device workflow', () => {
     await flushPromises()
     const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
     expect(saved.states.every((profile) => profile.clickDelay == null)).toBe(true)
-    expect(JSON.stringify(saved)).not.toContain('""')
+    expect(saved.clickDelay).toEqual({ minimumMs: 0, maximumMs: 900 })
     wrapper.unmount()
   })
 
