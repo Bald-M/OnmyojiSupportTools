@@ -19,7 +19,7 @@
 - Tailwind 的颜色直接映射到原有的 CSS 变量，明暗主题仍由 `prefers-color-scheme` 切换，两套写法共用同一组颜色。
 - Tailwind 只扫描 `src/`，避免从文档和脚本里的普通单词生成工具类，与原有类名相撞。
 - 生成的 `Input` 和 `NativeSelect` 用被动模式的 `useVModel`，值要到下一个更新周期才写回，元素上的 `@change` 处理函数会读到旧值。这两个组件改用 `defineModel` 同步更新。
-- 原有的全局 `button`、`input`、`select` 规则（字体、焦点、尺寸和边框）不在任何层内，会压过工具类，所以用 `:where(:not([data-slot]))` 排除 shadcn-vue 的按钮。
+- 原有的全局 `button`、`input`、`select` 规则（字体、焦点、尺寸和边框）不在任何层内，会压过工具类，所以用 `:where(:not([data-slot]))` 排除 shadcn-vue 的按钮、输入框和下拉框。
 
 ## 取舍
 

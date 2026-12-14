@@ -1755,4 +1755,17 @@ describe('desktop device workflow', () => {
     expect((wrapper.get('#activity-name').element as HTMLInputElement).value).toBe('测试活动')
     expect(wrapper.get('[data-testid="read-tickets"]').attributes('disabled')).toBeUndefined()
   })
+
+  it('loads the configuration chosen in the run view on a single change event', async () => {
+    const other = { ...activityConfig, id: 'activity-2', name: '另一个活动' }
+    device.getAppAppState.mockResolvedValue({ ...readyState, activityConfigs: [activityConfig, other] })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    // One change event only: the handler must already see the new selection.
+    await wrapper.get('#activity-config').setValue('activity-2')
+    await flushPromises()
+    expect((wrapper.get('#calibration-config').element as HTMLSelectElement).value).toBe('activity-2')
+    expect((wrapper.get('#activity-name').element as HTMLInputElement).value).toBe('另一个活动')
+  })
 })

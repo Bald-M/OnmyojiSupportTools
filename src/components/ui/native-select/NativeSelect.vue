@@ -17,7 +17,7 @@ const modelValue = defineModel<AcceptableValue | AcceptableValue[]>()
 
 <template>
   <div
-    class="group/native-select relative w-full has-[select:disabled]:opacity-50"
+    class="group/native-select relative w-full"
     data-slot="native-select-wrapper"
   >
     <select
