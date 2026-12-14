@@ -1,11 +1,9 @@
 @layer theme, base, components, utilities;
 @import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
 @import "tailwindcss/utilities.css" layer(utilities) source(none);
 @source "./";
 
-/* Tailwind and shadcn-vue style the new shell; the rules below still style the existing panels.
-   Preflight is not imported because those panels rely on browser defaults, so the reset is
-   limited to shadcn-vue elements, which carry data-slot. */
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -26,25 +24,6 @@
   --color-ring: var(--focus);
 }
 
-@layer base {
-  [data-slot] {
-    margin: 0;
-    padding: 0;
-    border: 0 solid var(--border);
-  }
-
-  button[data-slot] {
-    background: transparent;
-  }
-
-  button[data-slot],
-  input[data-slot],
-  select[data-slot] {
-    color: inherit;
-    font-family: inherit;
-  }
-}
-
 :root {
   color-scheme: light dark;
   font-family:
@@ -53,14 +32,12 @@
   text-rendering: optimizeLegibility;
   --background: #f5f7fb;
   --surface: #ffffff;
-  --surface-raised: #ffffff;
   --surface-muted: #eef2f8;
   --foreground: #172033;
   --muted-foreground: #56627a;
   --border: #d9e0eb;
   --border-strong: #b7c2d3;
   --primary: #2563eb;
-  --primary-hover: #1d4ed8;
   --primary-foreground: #ffffff;
   --accent: #f59e0b;
   --success: #087a55;
@@ -70,21 +47,18 @@
   --focus: #2563eb;
   --stage: #121827;
   --stage-grid: rgba(255, 255, 255, 0.045);
-  --shadow: 0 8px 28px rgba(26, 38, 61, 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
     --background: #0f1420;
     --surface: #171e2c;
-    --surface-raised: #1c2535;
     --surface-muted: #222c3e;
     --foreground: #eef3fb;
     --muted-foreground: #aab6ca;
     --border: #303b50;
     --border-strong: #46536b;
     --primary: #60a5fa;
-    --primary-hover: #7db7fa;
     --primary-foreground: #071426;
     --accent: #fbbf24;
     --success: #5ee0b0;
@@ -94,12 +68,7 @@
     --focus: #93c5fd;
     --stage: #090d16;
     --stage-grid: rgba(255, 255, 255, 0.04);
-    --shadow: 0 10px 32px rgba(0, 0, 0, 0.24);
   }
-}
-
-* {
-  box-sizing: border-box;
 }
 
 html,
@@ -119,198 +88,27 @@ body {
   color: var(--foreground);
 }
 
-button:where(:not([data-slot])),
-input:where(:not([data-slot])),
-select:where(:not([data-slot])) {
-  font: inherit;
+@layer base {
+  /* shadcn-vue components write `border` without a colour. */
+  *,
+  ::before,
+  ::after {
+    border-color: var(--border);
+  }
+
+  button,
+  select {
+    cursor: pointer;
+  }
 }
 
-button,
-select {
-  cursor: pointer;
-}
-
-button:disabled,
-select:disabled,
-input:disabled {
-  cursor: not-allowed;
-  opacity: 0.52;
-}
-
-button:where(:not([data-slot])):focus-visible,
-input:where(:not([data-slot])):focus-visible,
-select:where(:not([data-slot])):focus-visible,
+/* Geometry and state styles that belong to one component. In the components layer so utilities
+   on the same element win. */
+@layer components {
+.checklist-item:focus-visible,
 .screenshot-stage:focus-visible {
   outline: 3px solid color-mix(in srgb, var(--focus) 72%, transparent);
   outline-offset: 2px;
-}
-
-.panel h2,
-.inspector-heading h2 {
-  margin: 0;
-  letter-spacing: -0.02em;
-}
-
-.panel-header p,
-.inspector-heading p {
-  margin: 3px 0 0;
-  color: var(--muted-foreground);
-  font-size: 12px;
-}
-
-.icon-tile {
-  display: grid;
-  place-items: center;
-  flex: 0 0 auto;
-  color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 12%, var(--surface));
-  border: 1px solid color-mix(in srgb, var(--primary) 24%, var(--border));
-}
-
-.device-toolbar {
-  display: grid;
-  grid-template-columns: minmax(340px, 1.4fr) minmax(270px, 1fr);
-  gap: 10px 16px;
-  padding: 12px 20px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-
-.toolbar-field {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.toolbar-field-wide {
-  grid-column: 1;
-}
-
-.toolbar-field > label {
-  min-width: 68px;
-  color: var(--muted-foreground);
-  font-size: 12px;
-  font-weight: 650;
-}
-
-.endpoint-field {
-  grid-column: 1 / -1;
-  grid-template-columns: auto minmax(160px, 1fr) auto 100px auto;
-}
-
-.endpoint-separator {
-  color: var(--muted-foreground);
-}
-
-input:where(:not([data-slot])),
-select:where(:not([data-slot])) {
-  width: 100%;
-  min-width: 0;
-  height: 38px;
-  padding: 0 10px;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  color: var(--foreground);
-  background: var(--surface-raised);
-}
-
-input:where(:not([data-slot])):hover,
-select:where(:not([data-slot])):hover {
-  border-color: color-mix(in srgb, var(--primary) 45%, var(--border-strong));
-}
-
-.button,
-.icon-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  min-height: 38px;
-  border-radius: 8px;
-  font-weight: 650;
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease,
-    opacity 100ms ease;
-}
-
-.button {
-  padding: 0 13px;
-  border: 1px solid transparent;
-  white-space: nowrap;
-}
-
-.icon-button {
-  width: 38px;
-  padding: 0;
-  border: 1px solid var(--border-strong);
-  color: var(--foreground);
-  background: var(--surface-raised);
-}
-
-.button.primary {
-  color: var(--primary-foreground);
-  background: var(--primary);
-}
-
-.button.primary:hover:not(:disabled) {
-  background: var(--primary-hover);
-}
-
-.button.secondary {
-  border-color: var(--border-strong);
-  color: var(--foreground);
-  background: var(--surface-raised);
-}
-
-.button.secondary:hover:not(:disabled),
-.icon-button:hover:not(:disabled) {
-  border-color: var(--primary);
-  color: var(--primary);
-  background: color-mix(in srgb, var(--primary) 7%, var(--surface));
-}
-
-.button:active:not(:disabled),
-.icon-button:active:not(:disabled) {
-  opacity: 0.78;
-}
-
-.panel {
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: var(--shadow);
-}
-
-.screenshot-panel {
-  display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr);
-}
-
-.panel-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 62px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-}
-
-.frame-actions {
-  display: flex;
-  gap: 8px;
-}
-
-.panel h2,
-.inspector-heading h2 {
-  font-size: 15px;
 }
 
 .screenshot-stage {
@@ -394,8 +192,6 @@ select:where(:not([data-slot])):hover {
 }
 
 .selection-rect { position: absolute; z-index: 3; border: 1px solid white; outline: 1px solid black; background: color-mix(in srgb, var(--accent) 15%, transparent); cursor: move; }
-.selection-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px; }
-.selection-tools span { font-size: 12px; }
 .selection-tools [aria-pressed="true"] { outline: 2px solid var(--accent); }
 .screenshot-stage { touch-action: none; user-select: none; }
 .selection-controls { position: absolute; z-index: 4; pointer-events: none; }
@@ -413,11 +209,7 @@ select:where(:not([data-slot])):hover {
 .handle-nw, .handle-se { cursor: nwse-resize; }
 .selection-label { position: absolute; top: 0; left: 0; padding: 2px 4px; background: black; color: white; font-size: 12px; pointer-events: none; white-space: nowrap; }
 
-.activity-card { display: grid; align-content: start; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-muted); }
-.activity-card h3 { margin: 0 0 4px; font-size: 14px; }
-.activity-card label { color: var(--muted-foreground); font-size: 12px; font-weight: 650; }
-.activity-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.calibration-summary { margin: 4px 0 0; padding-left: 20px; color: var(--muted-foreground); font-size: 12px; line-height: 1.7; }
+.calibration-summary { margin: 4px 0 0; padding-left: 20px; list-style: disc; color: var(--muted-foreground); font-size: 12px; line-height: 1.7; }
 .highlight-rect { position: absolute; z-index: 2; border: 2px dashed #f59e0b; background: color-mix(in srgb, #f59e0b 18%, transparent); pointer-events: none; }
 .calibration-editor { font-size: 12px; }
 .calibration-editor > summary, .calibration-group > summary { cursor: pointer; font-weight: 650; }
@@ -436,89 +228,7 @@ select:where(:not([data-slot])):hover {
   height: 42px;
 }
 
-.inspector-panel {
-  display: flex;
-  flex-direction: column;
-  padding: 16px;
-}
-
-.inspector-heading {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.icon-tile {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-}
-
-.frame-meta {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-  margin: 18px 0;
-}
-
-.frame-meta > div {
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--surface-muted);
-}
-
-.frame-meta dt {
-  color: var(--muted-foreground);
-  font-size: 11px;
-}
-
-.frame-meta dd {
-  margin: 4px 0 0;
-  font-family: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
-  font-size: 12px;
-  font-weight: 650;
-}
-
-.frame-meta dd.online {
-  color: var(--success);
-}
-
-.coordinate-fields {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-
-.coordinate-fields label {
-  display: block;
-  margin-bottom: 6px;
-  color: var(--muted-foreground);
-  font-size: 12px;
-  font-weight: 650;
-}
-
-.coordinate-fields input {
-  font-family: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
-  font-variant-numeric: tabular-nums;
-}
-
-.click-settings { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
-.click-settings label { color: var(--muted-foreground); font-size: 11px; }
 .stable-toggle { display: flex; align-items: center; gap: 6px; color: var(--muted-foreground); font-size: 12px; }
-.click-settings input { margin-top: 4px; width: 100%; }
-
-.tap-button {
-  width: 100%;
-  margin-top: 14px;
-}
-
-.safety-note {
-  margin: 10px 2px 0;
-  color: var(--muted-foreground);
-  font-size: 11px;
-  line-height: 1.55;
-}
 
 .calibration-hint {
   margin: 10px 2px 0;
@@ -527,50 +237,10 @@ select:where(:not([data-slot])):hover {
   line-height: 1.55;
 }
 
-.calibration-hint ul { margin: 0; padding-left: 16px; }
+.calibration-hint ul { margin: 0; padding-left: 16px; list-style: disc; }
 .calibration-hint details { margin-top: 4px; }
 .calibration-hint summary { cursor: pointer; }
 .calibration-hint details p { margin: 4px 0 0; }
-
-.field-error {
-  margin: 6px 2px 0;
-  color: var(--error);
-  font-size: 12px;
-  line-height: 1.5;
-}
-
-.status-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 8px 20px;
-  border-top: 1px solid var(--border);
-  color: var(--muted-foreground);
-  background: var(--surface);
-  font-size: 12px;
-}
-
-.status-bar.status-success {
-  color: var(--success);
-  background: var(--success-surface);
-}
-
-.status-bar.status-error {
-  color: var(--error);
-  background: var(--error-surface);
-}
-
-.status-bar .recovery {
-  margin-left: auto;
-  color: inherit;
-  opacity: 0.86;
-}
-
-.status-bar span {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
 
 .spinning {
   animation: spin 850ms linear infinite;
@@ -579,17 +249,6 @@ select:where(:not([data-slot])):hover {
 @keyframes spin {
   to {
     rotate: 360deg;
-  }
-}
-
-@media (max-width: 1000px) {
-  .device-toolbar {
-    grid-template-columns: 1fr;
-  }
-
-  .toolbar-field-wide,
-  .endpoint-field {
-    grid-column: 1;
   }
 }
 
@@ -604,8 +263,6 @@ select:where(:not([data-slot])):hover {
   }
 }
 
-.target-editor { min-height: 180px; }
-
 .calibration-checklist { margin: 0 0 12px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-muted); }
 .calibration-checklist ul { margin: 0; padding: 0; list-style: none; }
 .checklist-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -613,7 +270,7 @@ select:where(:not([data-slot])):hover {
 .checklist-group { margin: 10px 0 4px; color: var(--muted-foreground); font-size: 11px; font-weight: 600; }
 .checklist-item { display: flex; width: 100%; gap: 8px; justify-content: space-between; padding: 4px 6px; border: 0; border-left: 3px solid var(--border-strong); border-radius: 4px; background: transparent; color: var(--foreground); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .checklist-item:hover:not(:disabled), .checklist-item[aria-current="step"] { background: var(--surface); }
-.checklist-item:disabled { cursor: default; }
+.checklist-item:disabled { cursor: default; opacity: 0.52; }
 .checklist-item[data-status="done"] { border-left-color: var(--success); }
 .checklist-item[data-status="missing"] { border-left-color: var(--error); }
 .checklist-item[data-status="done"] .checklist-state { color: var(--success); }
@@ -621,3 +278,4 @@ select:where(:not([data-slot])):hover {
 .checklist-item[data-status="notSet"] .checklist-state { color: var(--muted-foreground); }
 .checklist-title { flex: none; font-weight: 600; }
 .checklist-state { text-align: right; }
+}

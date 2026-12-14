@@ -2,6 +2,7 @@
 import { Camera, MonitorSmartphone, Video, Square, Move } from '@lucide/vue'
 import { onBeforeUnmount, onMounted } from 'vue'
 
+import { Button } from '@/components/ui/button'
 import { useAppContext } from '../composables/appContext'
 
 const { core, screen, calibration, preview } = useAppContext()
@@ -25,44 +26,43 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <article class="panel screenshot-panel">
-    <div class="panel-header">
+  <article class="screenshot-panel grid min-h-0 min-w-0 grid-rows-[auto_auto_minmax(0,1fr)] overflow-hidden rounded-xl border bg-card shadow-sm">
+    <div class="flex min-h-15 items-center justify-between gap-4 border-b px-3.5 py-2.5">
       <div>
-        <h2>设备画面</h2>
-        <p>{{ appState.activeDeviceSerial || '选择设备后获取截图' }}</p>
-        <p v-if="appState.previewDeviceSerial && previewAverageFps !== null" data-testid="preview-fps">
+        <h2 class="text-sm font-semibold">设备画面</h2>
+        <p class="mt-0.5 text-xs text-muted-foreground">{{ appState.activeDeviceSerial || '选择设备后获取截图' }}</p>
+        <p v-if="appState.previewDeviceSerial && previewAverageFps !== null" class="mt-0.5 text-xs text-muted-foreground" data-testid="preview-fps">
           已绘制 {{ previewFrameCount }} 帧 · 平均 {{ previewAverageFps.toFixed(1) }} FPS
         </p>
       </div>
-      <div class="frame-actions">
-        <button
+      <div class="flex gap-2">
+        <Button
           data-testid="preview-button"
-          class="button secondary"
+          variant="outline"
           type="button"
           :disabled="!appState.activeDeviceSerial || Boolean(busy)"
           @click="handlePreviewToggle"
         >
-          <Square v-if="appState.previewDeviceSerial" :size="16" aria-hidden="true" />
-          <Video v-else :size="18" aria-hidden="true" />
+          <Square v-if="appState.previewDeviceSerial" aria-hidden="true" />
+          <Video v-else aria-hidden="true" />
           {{ busy === 'preview' ? '处理中…' : appState.previewDeviceSerial ? '停止预览' : '实时预览' }}
-        </button>
-        <button
+        </Button>
+        <Button
           data-testid="capture-button"
-          class="button primary"
           type="button"
           :disabled="!canCapture"
           @click="handleCapture"
         >
-          <Camera :size="18" aria-hidden="true" />
+          <Camera aria-hidden="true" />
           {{ busy === 'capture' ? '正在截图…' : '刷新截图' }}
-        </button>
+        </Button>
       </div>
     </div>
 
-    <div class="selection-tools" aria-label="选区编辑模式">
-      <button class="button secondary" type="button" :aria-pressed="selectionMode === 'point'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('point')">选择单点</button>
-      <button class="button secondary" type="button" :aria-pressed="selectionMode === 'rect'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('rect')">创建区域</button>
-      <span>拖动画面框选；拖动区域或中心十字移动，边角手柄缩放。小选区手柄在外围。</span>
+    <div class="selection-tools flex flex-wrap items-center gap-2 p-2" aria-label="选区编辑模式">
+      <Button variant="outline" size="sm" type="button" :aria-pressed="selectionMode === 'point'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('point')">选择单点</Button>
+      <Button variant="outline" size="sm" type="button" :aria-pressed="selectionMode === 'rect'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('rect')">创建区域</Button>
+      <span class="text-xs text-muted-foreground">拖动画面框选；拖动区域或中心十字移动，边角手柄缩放。小选区手柄在外围。</span>
     </div>
     <div
       ref="screenshotStage"
