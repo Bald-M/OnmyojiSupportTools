@@ -81,9 +81,7 @@ onMounted(() => {
       </TabsContent>
 
       <TabsContent value="settings" force-mount :class="[sidePanel, 'mx-auto w-full max-w-3xl']">
-        <div class="overflow-hidden rounded-xl border border-border">
-          <DeviceToolbar />
-        </div>
+        <DeviceToolbar />
         <NotificationSettingsCard
           :notification="appState.notification"
           :disabled="Boolean(busy)"
