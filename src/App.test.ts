@@ -1408,6 +1408,45 @@ describe('desktop device workflow', () => {
     expect(editor.get('.status-bar').text()).toContain('修正范围')
   })
 
+  it('treats a cleared number field as not filled in instead of sending an empty string', async () => {
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, activityConfigs: [activityConfig] })
+    const wrapper = mount(App)
+    await flushPromises()
+    await wrapper.get('#activity-config').setValue('activity-1')
+    await wrapper.get('#activity-config').trigger('change')
+    const field = (label: string) => wrapper.findAll('label').find((item) => item.text() === label)!.get('input')
+    const button = (text: string) => wrapper.findAll('button').find((item) => item.text() === text)!
+
+    // A cleared required field is named before anything is sent.
+    await field('全局延时上限').setValue('')
+    await button('保存配置').trigger('click')
+    await flushPromises()
+    expect(device.saveActivityConfig).not.toHaveBeenCalled()
+    expect(wrapper.get('.status-bar').text()).toContain('全局延时上限')
+    await field('全局延时上限').setValue('900')
+
+    await field('延时下限').setValue('')
+    await button('保存随机点击配置').trigger('click')
+    await flushPromises()
+    expect(device.setClickSettings).not.toHaveBeenCalled()
+    expect(wrapper.get('.status-bar').text()).toContain('延时下限')
+
+    // Clearing an override goes back to inheriting the global timing.
+    await field('动作延时下限').setValue('200')
+    await field('动作延时上限').setValue('400')
+    await button('应用逐动作时序覆盖').trigger('click')
+    await field('动作延时下限').setValue('')
+    await field('动作延时上限').setValue('')
+    await button('应用逐动作时序覆盖').trigger('click')
+    device.saveActivityConfig.mockResolvedValueOnce([activityConfig])
+    await button('保存配置').trigger('click')
+    await flushPromises()
+    const saved = device.saveActivityConfig.mock.calls[0]![0] as ActivityConfig
+    expect(saved.states.every((profile) => profile.clickDelay == null)).toBe(true)
+    expect(saved.clickDelay).toEqual({ minimumMs: 0, maximumMs: 900 })
+    wrapper.unmount()
+  })
+
   it('keeps the configuration pause when an earlier activity poll reports ACTIVITY_NOT_RUNNING late', async () => {
     vi.useFakeTimers()
     try {

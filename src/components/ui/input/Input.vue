@@ -9,7 +9,11 @@ const props = defineProps<{
 
 // defineModel instead of the generated passive useVModel: the bound ref must be updated before
 // the element's other input/change listeners run.
-const modelValue = defineModel<string | number | null>()
+// With v-model.number an emptied field (or text the browser reports as empty because it is not a
+// number) becomes null, not "": a bound number must never hold a string.
+const [modelValue, modifiers] = defineModel<string | number | null, "number">({
+  set: (value) => (modifiers.number && value === "" ? null : value),
+})
 
 // When a parent listener corrects the value back to what the prop already was (for example a
 // clamp on @input), the prop does not change and this component does not re-render, so the

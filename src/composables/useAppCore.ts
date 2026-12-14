@@ -5,6 +5,11 @@ import type { AppError, AppState } from '../types/device'
 
 type Operation = 'initialize' | 'adb' | 'devices' | 'connect' | 'capture' | 'preview' | 'tap' | 'activity'
 type StatusTone = 'neutral' | 'success' | 'error'
+/** The label of the first field that does not hold a number, e.g. one the user emptied. */
+export function firstEmptyNumberField(fields: [label: string, value: unknown][]): string | null {
+  return fields.find(([, value]) => typeof value !== 'number' || !Number.isFinite(value))?.[0] ?? null
+}
+
 export function normalizeError(error: unknown): AppError {
   if (error && typeof error === 'object' && 'message' in error) {
     const candidate = error as Partial<AppError>
