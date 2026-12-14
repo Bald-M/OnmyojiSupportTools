@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { FolderOpen, PlugZap, RefreshCw } from '@lucide/vue'
+import { nextTick, useTemplateRef, watch } from 'vue'
 
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -11,10 +12,22 @@ import { useAppContext } from '../composables/appContext'
 const { core, device } = useAppContext()
 const { appState, busy } = core
 const { endpointHost, endpointPort, adbSourceLabels, deviceStatusLabels, onlineDevices, chooseAdb, handleAdbChange, handleDeviceChange, handleRefreshDevices, handleConnect } = device
+
+// A choice the backend rejected leaves the state unchanged, so nothing re-renders the selects:
+// put them back on the real ADB and active device once the operation ends.
+const root = useTemplateRef<HTMLElement>('root')
+watch(busy, async (operation) => {
+  if (operation) return
+  await nextTick()
+  const adb = root.value?.querySelector<HTMLSelectElement>('#adb-path')
+  const active = root.value?.querySelector<HTMLSelectElement>('#device-select')
+  if (adb) adb.value = appState.value.selectedAdb?.path ?? ''
+  if (active) active.value = appState.value.activeDeviceSerial ?? ''
+})
 </script>
 
 <template>
-  <section aria-label="设备连接">
+  <section ref="root" aria-label="设备连接">
     <Card class="gap-3 py-4">
       <CardHeader class="px-4">
         <CardTitle class="text-sm">ADB 与设备</CardTitle>

@@ -319,6 +319,22 @@ describe('desktop device workflow', () => {
     expect(wrapper.find('main').exists()).toBe(true)
   })
 
+  it('puts the device selector back on the active device when the switch fails', async () => {
+    const other = { ...readyState.devices[0]!, serial: 'second-device' }
+    device.getAppAppState.mockResolvedValueOnce({ ...readyState, devices: [readyState.devices[0]!, other] })
+    device.selectDevice.mockRejectedValueOnce({ code: 'DEVICE_OFFLINE', message: '设备已离线', recovery: '刷新设备列表' })
+    const wrapper = mount(App)
+    await flushPromises()
+    const select = wrapper.get('#device-select')
+
+    await select.setValue(other.serial)
+    await flushPromises()
+
+    expect(device.selectDevice).toHaveBeenCalledWith(other.serial)
+    expect((select.element as HTMLSelectElement).value).toBe(readyState.activeDeviceSerial)
+    wrapper.unmount()
+  })
+
   it('does not show unavailable devices in the active-device selector', async () => {
     device.getAppAppState.mockResolvedValueOnce({
       ...readyState,
