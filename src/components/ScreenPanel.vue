@@ -59,9 +59,9 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="selection-tools flex flex-wrap items-center gap-2 p-2" aria-label="选区编辑模式">
-      <Button variant="outline" size="sm" type="button" :aria-pressed="selectionMode === 'point'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('point')">选择单点</Button>
-      <Button variant="outline" size="sm" type="button" :aria-pressed="selectionMode === 'rect'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('rect')">创建区域</Button>
+    <div class="flex flex-wrap items-center gap-2 p-2" aria-label="选区编辑模式">
+      <Button variant="outline" size="sm" class="aria-pressed:outline-2 aria-pressed:outline-solid aria-pressed:outline-(--accent)" type="button" :aria-pressed="selectionMode === 'point'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('point')">选择单点</Button>
+      <Button variant="outline" size="sm" class="aria-pressed:outline-2 aria-pressed:outline-solid aria-pressed:outline-(--accent)" type="button" :aria-pressed="selectionMode === 'rect'" :disabled="!hasVisualFrame || Boolean(busy)" @click="changeSelectionMode('rect')">创建区域</Button>
       <span class="text-xs text-muted-foreground">拖动画面框选；拖动区域或中心十字移动，边角手柄缩放。小选区手柄在外围。</span>
     </div>
     <div
