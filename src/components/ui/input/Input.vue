@@ -8,7 +8,7 @@ const props = defineProps<{
 
 // defineModel instead of the generated passive useVModel: the bound ref must be updated before
 // the element's other input/change listeners run.
-const modelValue = defineModel<string | number>()
+const modelValue = defineModel<string | number | null>()
 </script>
 
 <template>
