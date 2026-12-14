@@ -4,6 +4,7 @@ import { onMounted, ref } from 'vue'
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import CalibrationCard from './components/CalibrationCard.vue'
+import ConfigCard from './components/ConfigCard.vue'
 import DeviceToolbar from './components/DeviceToolbar.vue'
 import DiagnosticsCard from './components/DiagnosticsCard.vue'
 import FarmingLoopCard from './components/FarmingLoopCard.vue'
@@ -13,6 +14,7 @@ import ScreenPanel from './components/ScreenPanel.vue'
 import StatusBar from './components/StatusBar.vue'
 import TaskControlCard from './components/TaskControlCard.vue'
 import TicketGaugeCard from './components/TicketGaugeCard.vue'
+import TicketReadingCard from './components/TicketReadingCard.vue'
 import TopBar from './components/TopBar.vue'
 import { provideAppContext } from './composables/appContext'
 
@@ -65,9 +67,11 @@ onMounted(() => {
       <TabsContent value="run" force-mount :class="sidePanel">
         <TaskControlCard />
         <FarmingLoopCard />
+        <TicketReadingCard />
       </TabsContent>
 
       <TabsContent value="calibration" force-mount :class="sidePanel">
+        <ConfigCard />
         <CalibrationCard />
         <TicketGaugeCard />
       </TabsContent>

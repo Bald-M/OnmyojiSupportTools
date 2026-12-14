@@ -1734,4 +1734,38 @@ describe('desktop device workflow', () => {
     expect(cancel.element.closest('[role="tabpanel"]')).toBe(wrapper.get('[data-testid="tap-button"]').element.closest('[role="tabpanel"]'))
     wrapper.unmount()
   })
+
+  it('keeps running in the run view and configuration management in the calibration view', async () => {
+    device.getAppAppState.mockResolvedValue({ ...readyState, activityConfigs: [activityConfig] })
+    const wrapper = mount(App)
+    await flushPromises()
+    const viewOf = (element: Element) => element.closest('[role="tabpanel"]')
+    const button = (label: string) => wrapper.findAll('button').find((item) => item.text() === label)!
+    const runView = viewOf(wrapper.get('[data-testid="activity-start"]').element)
+    const calibrationView = viewOf(wrapper.get('#calibration-state').element)
+
+    expect(viewOf(wrapper.get('[data-testid="read-tickets"]').element)).toBe(runView)
+    expect(viewOf(wrapper.get('#activity-config').element)).toBe(runView)
+    for (const label of ['预览识别评分', '删除配置', '复制配置', '导出配置', '导入配置']) expect(viewOf(button(label).element)).toBe(calibrationView)
+    expect(viewOf(wrapper.get('#gauge-source').element)).toBe(calibrationView)
+
+    await wrapper.get('#calibration-config').setValue('activity-1')
+    await flushPromises()
+    expect((wrapper.get('#activity-config').element as HTMLSelectElement).value).toBe('activity-1')
+    expect((wrapper.get('#activity-name').element as HTMLInputElement).value).toBe('测试活动')
+    expect(wrapper.get('[data-testid="read-tickets"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('loads the configuration chosen in the run view on a single change event', async () => {
+    const other = { ...activityConfig, id: 'activity-2', name: '另一个活动' }
+    device.getAppAppState.mockResolvedValue({ ...readyState, activityConfigs: [activityConfig, other] })
+    const wrapper = mount(App)
+    await flushPromises()
+
+    // One change event only: the handler must already see the new selection.
+    await wrapper.get('#activity-config').setValue('activity-2')
+    await flushPromises()
+    expect((wrapper.get('#calibration-config').element as HTMLSelectElement).value).toBe('activity-2')
+    expect((wrapper.get('#activity-name').element as HTMLInputElement).value).toBe('另一个活动')
+  })
 })

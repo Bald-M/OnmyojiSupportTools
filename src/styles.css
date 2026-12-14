@@ -34,6 +34,11 @@
 
   button[data-slot] {
     background: transparent;
+  }
+
+  button[data-slot],
+  input[data-slot],
+  select[data-slot] {
     color: inherit;
     font-family: inherit;
   }
@@ -114,8 +119,8 @@ body {
 }
 
 button:where(:not([data-slot])),
-input,
-select {
+input:where(:not([data-slot])),
+select:where(:not([data-slot])) {
   font: inherit;
 }
 
@@ -132,8 +137,8 @@ input:disabled {
 }
 
 button:where(:not([data-slot])):focus-visible,
-input:focus-visible,
-select:focus-visible,
+input:where(:not([data-slot])):focus-visible,
+select:where(:not([data-slot])):focus-visible,
 .screenshot-stage:focus-visible {
   outline: 3px solid color-mix(in srgb, var(--focus) 72%, transparent);
   outline-offset: 2px;
@@ -198,8 +203,8 @@ select:focus-visible,
   color: var(--muted-foreground);
 }
 
-input,
-select {
+input:where(:not([data-slot])),
+select:where(:not([data-slot])) {
   width: 100%;
   min-width: 0;
   height: 38px;
@@ -210,8 +215,8 @@ select {
   background: var(--surface-raised);
 }
 
-input:hover,
-select:hover {
+input:where(:not([data-slot])):hover,
+select:where(:not([data-slot])):hover {
   border-color: color-mix(in srgb, var(--primary) 45%, var(--border-strong));
 }
 

@@ -2,10 +2,9 @@
 import { ticketGaugeHint } from '../lib/calibration-hints'
 import { useAppContext } from '../composables/appContext'
 
-const { core, screen, task, calibration } = useAppContext()
+const { core, screen, calibration } = useAppContext()
 const { busy } = core
-const { canCapture, hasVisualFrame, selectedRect } = screen
-const { selectedConfigId, ticketReading, ticketVerdictText, ticketReadingExpired, ticketSwitchAllowed, handleReadTickets } = task
+const { hasVisualFrame, selectedRect } = screen
 const { draftConfig, gaugeSourceName, addGaugeFeature, recordGaugeReading, removeGaugeSource } = calibration
 </script>
 
@@ -31,13 +30,5 @@ const { draftConfig, gaugeSourceName, addGaugeFeature, recordGaugeReading, remov
         <button class="button secondary" type="button" :disabled="Boolean(busy)" @click="removeGaugeSource(source.name)">移除</button>
       </li>
     </ul>
-    <button data-testid="read-tickets" class="button primary" type="button" :disabled="!selectedConfigId || !canCapture || Boolean(busy)" @click="handleReadTickets">读取挑战券</button>
-    <dl v-if="ticketReading" class="frame-meta" data-testid="ticket-reading">
-      <div><dt>判定</dt><dd>{{ ticketVerdictText }}</dd></div>
-      <div><dt>来源页面</dt><dd>{{ ticketReading.source || '—' }}</dd></div>
-      <div><dt>证据</dt><dd>{{ ticketReadingExpired ? '已过期，请重新读取' : `有效至 ${new Date(ticketReading.expiresAt).toLocaleTimeString()}` }}</dd></div>
-      <div><dt>可切换到结界突破</dt><dd>{{ ticketSwitchAllowed ? '是' : '否' }}</dd></div>
-      <div v-if="ticketReading.fullDistance != null"><dt>距满额 / 距 29 / 参考间距</dt><dd>{{ (ticketReading.fullDistance * 100).toFixed(1) }}% / {{ (ticketReading.oneBelowDistance! * 100).toFixed(1) }}% / {{ (ticketReading.referenceGap! * 100).toFixed(1) }}%</dd></div>
-    </dl>
   </div>
 </template>
