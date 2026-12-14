@@ -6,7 +6,7 @@ import { calibrationGroups, type CalibrationItem } from '../lib/calibration-item
 import { calculateContainedImageRect } from '../lib/coordinates'
 import { getAppAppState, activityCalibrationChecklist, calibrateActivityFeature, saveActivityConfig, deleteActivityConfig, duplicateActivityConfig, exportActivityConfig, importActivityConfig } from '../lib/device'
 import type { ActivityConfig, ChecklistGroup, ChecklistItem, ActivityRect, PageRef, PageState, PopupScope, TicketGaugeSource } from '../types/device'
-import { normalizeError, type AppCore } from './useAppCore'
+import { firstEmptyNumberField, normalizeError, type AppCore } from './useAppCore'
 import type { Screen } from './useScreen'
 import { labelsFor, pageRefKey, type ActivityTask } from './useActivityTask'
 
@@ -477,6 +477,13 @@ export function useCalibration(core: AppCore, screen: Screen, task: ActivityTask
 
   function saveCalibration() {
     const draft = ensureDraft(); if (!draft) return
+    const empty = firstEmptyNumberField([
+      ['全局延时下限', draft.clickDelay.minimumMs], ['全局延时上限', draft.clickDelay.maximumMs],
+      ['全局按压下限', draft.pressDuration.minimumMs], ['全局按压上限', draft.pressDuration.maximumMs],
+      ...(draft.kind === 'realmRaid' && draft.realmRaid ? [['连续失败暂停上限', draft.realmRaid.failureLimit] as [string, unknown]] : []),
+      ...(draft.kind === 'hardExploration' && draft.exploration ? [['连续失败暂停上限', draft.exploration.failureLimit] as [string, unknown]] : []),
+    ])
+    if (empty) { setStatus('error', `“${empty}”未填写，配置没有保存。`, '填入数字后再保存'); return }
     draft.name = activityName.value.trim()
     // The hard exploration defeat page is optional; an uncalibrated one is left out of the saved
     // copy but stays in the draft so it can still be calibrated later.

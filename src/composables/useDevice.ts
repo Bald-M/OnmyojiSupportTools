@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { connectDevice, getAppAppState, getNotificationState, refreshDevices, selectDevice, setAdbPath, setClickSettings, setNotificationSettings, sendTestNotification } from '../lib/device'
 import type { AdbSource, AppState, DeviceStatus, NotificationSettings } from '../types/device'
-import { normalizeError, type AppCore } from './useAppCore'
+import { firstEmptyNumberField, normalizeError, type AppCore } from './useAppCore'
 import type { Screen } from './useScreen'
 import type { ActivityTask } from './useActivityTask'
 import type { Preview } from './usePreview'
@@ -169,6 +169,12 @@ export function useDevice(core: AppCore, screen: Screen, task: ActivityTask, pre
   }
 
   function saveClickConfiguration() {
+    const settings = appState.value.clickSettings
+    const empty = firstEmptyNumberField([
+      ['延时下限', settings.delayMinimumMs], ['延时上限', settings.delayMaximumMs], ['点偏移半径', settings.pointRadius],
+      ['按压下限', settings.pressMinimumMs], ['按压上限', settings.pressMaximumMs],
+    ])
+    if (empty) { setStatus('error', `“${empty}”未填写，随机点击配置没有保存。`, '填入数字后再保存'); return }
     void runOperation('activity', () => setClickSettings(appState.value.clickSettings), (state) => {
       applyState(state); setStatus('success', '随机点击配置已保存。')
     })
