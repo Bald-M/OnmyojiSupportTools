@@ -2,6 +2,8 @@
 import { confirm, save } from '@tauri-apps/plugin-dialog'
 import { ref } from 'vue'
 
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { openDiagnosticsDirectory, exportDiagnostics } from '../lib/device'
 import { useAppContext } from '../composables/appContext'
 import { normalizeError } from '../composables/useAppCore'
@@ -39,12 +41,16 @@ async function handleExportDiagnostics() {
 </script>
 
 <template>
-  <div class="activity-card">
-    <h3>诊断日志</h3>
-    <p v-if="diagnosticsAvailable === false" class="field-error" role="status">诊断日志不可用；设备功能仍可使用</p>
-    <div class="activity-actions">
-      <button class="button secondary" type="button" :disabled="!diagnosticsAvailable || diagnosticsBusy" @click="handleOpenDiagnostics">打开日志目录</button>
-      <button class="button secondary" type="button" :disabled="!diagnosticsAvailable || diagnosticsBusy" @click="handleExportDiagnostics">导出诊断日志</button>
-    </div>
-  </div>
+  <Card class="gap-3 py-4">
+    <CardHeader class="px-4">
+      <CardTitle class="text-sm">诊断日志</CardTitle>
+    </CardHeader>
+    <CardContent class="grid gap-3 px-4">
+      <p v-if="diagnosticsAvailable === false" class="m-0 text-xs text-destructive" role="status">诊断日志不可用；设备功能仍可使用</p>
+      <div class="flex flex-wrap gap-2">
+        <Button variant="outline" type="button" :disabled="!diagnosticsAvailable || diagnosticsBusy" @click="handleOpenDiagnostics">打开日志目录</Button>
+        <Button variant="outline" type="button" :disabled="!diagnosticsAvailable || diagnosticsBusy" @click="handleExportDiagnostics">导出诊断日志</Button>
+      </div>
+    </CardContent>
+  </Card>
 </template>

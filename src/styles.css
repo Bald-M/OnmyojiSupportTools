@@ -20,6 +20,7 @@
   --color-accent: var(--surface-muted);
   --color-accent-foreground: var(--foreground);
   --color-destructive: var(--error);
+  --color-success: var(--success);
   --color-border: var(--border);
   --color-input: var(--border-strong);
   --color-ring: var(--focus);
