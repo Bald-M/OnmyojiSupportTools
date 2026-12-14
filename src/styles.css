@@ -609,7 +609,6 @@ select:where(:not([data-slot])):hover {
 .calibration-checklist ul { margin: 0; padding: 0; list-style: none; }
 .checklist-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .checklist-header span { color: var(--muted-foreground); font-size: 12px; }
-.checklist-header .button { margin-left: auto; }
 .checklist-group { margin: 10px 0 4px; color: var(--muted-foreground); font-size: 11px; font-weight: 600; }
 .checklist-item { display: flex; width: 100%; gap: 8px; justify-content: space-between; padding: 4px 6px; border: 0; border-left: 3px solid var(--border-strong); border-radius: 4px; background: transparent; color: var(--foreground); font: inherit; font-size: 12px; text-align: left; cursor: pointer; }
 .checklist-item:hover:not(:disabled), .checklist-item[aria-current="step"] { background: var(--surface); }

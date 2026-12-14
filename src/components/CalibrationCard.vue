@@ -91,13 +91,13 @@ const { activityName, newConfigKind, popupName, markerName, navigationPageName, 
       <section class="grid gap-2 border-t border-border pt-3 first:border-t-0 first:pt-0 [&>button]:justify-self-start">
         <h4 class="m-0 text-xs font-semibold text-muted-foreground">逐动作时序</h4>
         <div class="grid grid-cols-2 gap-2">
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">动作延时下限<Input v-model.number="overrideDelayMinimum" type="number" min="0" placeholder="继承全局" /></Label>
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">动作延时上限<Input v-model.number="overrideDelayMaximum" type="number" min="0" placeholder="继承全局" /></Label>
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">动作按压下限<Input v-model.number="overridePressMinimum" type="number" min="1" placeholder="继承全局" /></Label>
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">动作按压上限<Input v-model.number="overridePressMaximum" type="number" min="1" placeholder="继承全局" /></Label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">动作延时下限<Input class="text-foreground" v-model.number="overrideDelayMinimum" type="number" min="0" placeholder="继承全局" /></label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">动作延时上限<Input class="text-foreground" v-model.number="overrideDelayMaximum" type="number" min="0" placeholder="继承全局" /></label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">动作按压下限<Input class="text-foreground" v-model.number="overridePressMinimum" type="number" min="1" placeholder="继承全局" /></label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">动作按压上限<Input class="text-foreground" v-model.number="overridePressMaximum" type="number" min="1" placeholder="继承全局" /></label>
         </div>
         <Button variant="outline" size="sm" type="button" :disabled="!draftConfig || selectedCalibrationState === 'battling'" @click="applyActionTimingOverride">应用逐动作时序覆盖</Button>
-        <label v-if="draftConfig && selectedCalibrationState !== 'battling'" class="stable-toggle"><input type="checkbox" :checked="draftConfig.states.find((item) => item.state === selectedCalibrationState)?.requireStable ?? false" @change="setRequireStable" />动作前等待画面稳定（连续两帧识别区域不变，最多 10 秒）</label>
+        <label v-if="draftConfig && selectedCalibrationState !== 'battling'" class="stable-toggle"><input data-slot="checkbox" class="size-4 shrink-0 accent-primary" type="checkbox" :checked="draftConfig.states.find((item) => item.state === selectedCalibrationState)?.requireStable ?? false" @change="setRequireStable" />动作前等待画面稳定（连续两帧识别区域不变，最多 10 秒）</label>
       </section>
       <section class="grid gap-2 border-t border-border pt-3 first:border-t-0 first:pt-0 [&>button]:justify-self-start">
         <h4 class="m-0 text-xs font-semibold text-muted-foreground">已知弹窗</h4>
@@ -137,10 +137,10 @@ const { activityName, newConfigKind, popupName, markerName, navigationPageName, 
       <section v-if="draftConfig" class="grid gap-2 border-t border-border pt-3 first:border-t-0 first:pt-0 [&>button]:justify-self-start">
         <h4 class="m-0 text-xs font-semibold text-muted-foreground">全局时序与失败上限</h4>
         <div v-if="draftConfig" class="grid grid-cols-2 gap-2">
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">全局延时下限<Input v-model.number="draftConfig.clickDelay.minimumMs" type="number" min="0" /></Label>
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">全局延时上限<Input v-model.number="draftConfig.clickDelay.maximumMs" type="number" min="0" /></Label>
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">全局按压下限<Input v-model.number="draftConfig.pressDuration.minimumMs" type="number" min="1" /></Label>
-          <Label class="grid gap-1.5 text-xs text-muted-foreground">全局按压上限<Input v-model.number="draftConfig.pressDuration.maximumMs" type="number" min="1" /></Label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">全局延时下限<Input class="text-foreground" v-model.number="draftConfig.clickDelay.minimumMs" type="number" min="0" /></label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">全局延时上限<Input class="text-foreground" v-model.number="draftConfig.clickDelay.maximumMs" type="number" min="0" /></label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">全局按压下限<Input class="text-foreground" v-model.number="draftConfig.pressDuration.minimumMs" type="number" min="1" /></label>
+          <label class="grid gap-1.5 text-xs text-muted-foreground">全局按压上限<Input class="text-foreground" v-model.number="draftConfig.pressDuration.maximumMs" type="number" min="1" /></label>
         </div>
         <Label v-if="draftConfig?.kind === 'realmRaid' && draftConfig.realmRaid" for="failure-limit">连续失败暂停上限</Label>
         <Input v-if="draftConfig?.kind === 'realmRaid' && draftConfig.realmRaid" id="failure-limit" v-model.number="draftConfig.realmRaid.failureLimit" type="number" min="1" max="9" step="1" />
